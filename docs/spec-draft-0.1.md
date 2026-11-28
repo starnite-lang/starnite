@@ -1252,7 +1252,7 @@ let first = next(mut it)        # Some(0)
 
 - An `Iter[T]` is owned by one holder. It is moved at its last use and cannot be copied (E0331): a second holder would see values go missing as the first asked for them. A function that reads an iterator takes it with `take`, and may then advance it though the parameter is not declared `var`.
 - A function that yields may fail: `fn numbers(text: Str) -> yield Int ! BadLine`. Its errors are listed or inferred as for any function (section 5.4). Calling it does not fail; asking its iterator for a value does, at `next` or at the `for`, where the failure is passed on, converted or caught as that of any call. After a failure the iterator gives `None`.
-- What asking for a value can fail with is part of an iterator's type. `Iter[T]` is one that cannot fail; `Iter[T] ! E | F` is one that can fail with `E` or `F`. The second form is written where an iterator is stored or annotated. A parameter written `Iter[T]` accepts an iterator whatever it can fail with, and a failure passes through the function to its caller, whose errors include those of the iterator it handed over; this is the rule of section 7.2 for a function-typed parameter. The iterator of a function that yields can fail with what the function lists, what the functions it was handed can fail with, and what the iterators it was handed can fail with.
+- What asking for a value can fail with is part of an iterator's type. `Iter[T]` is one that cannot fail; `Iter[T] ! E | F` is one that can fail with `E` or `F`. The second form is written where an iterator is stored or annotated. As the result of a function that does not yield it is written `Iter[T, E, F]`, since `!` after a result is what the function itself can fail with. A parameter written `Iter[T]` accepts an iterator whatever it can fail with, and a failure passes through the function to its caller, whose errors include those of the iterator it handed over; this is the rule of section 7.2 for a function-typed parameter. The iterator of a function that yields can fail with what the function lists, what the functions it was handed can fail with, and what the iterators it was handed can fail with.
 - An `Iter[T]` has no `Eq`, `Hash` or `Show`.
 - Releasing an iterator that has not ended releases what its function held where it stopped.
 
@@ -1267,7 +1267,6 @@ Limits in this version (E0330):
 - A function that yields cannot take a `mut` parameter: it runs on after the call that made it has returned.
 - `yield` cannot be inside a closure or inside `try`.
 - `noalloc`, `inplace` and a `unique` result are not allowed on a function that yields.
-- A function that does not yield cannot be declared to return an iterator that can fail: `! E` after its result is its own.
 - The frame is a heap block, not yet placed in its caller's frame or on the stack as section 14.5 and section 10.5 describe.
 
 ## 11. Runtime and C output
