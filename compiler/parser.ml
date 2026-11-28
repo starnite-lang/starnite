@@ -685,7 +685,16 @@ and parse_simple st : stmt =
       advance st;
       let m = accept_kw st "mut" in
       mks (Lend (m, parse_postfix st))
-  | KW "yield" -> advance st; mks (Yield (parse_expr st))
+  | KW "yield" ->
+      advance st;
+      (match (peek st, peek_at st 1) with
+       | IDENT "from", IDENT _ ->
+           (* `yield from e`: every value of the iterator e, as `for x in e: yield x` *)
+           advance st;
+           let e = parse_expr st in
+           let x = Printf.sprintf "__from_%d_%d" l.line l.col in
+           mks (For (false, { p = PVar x; ploc_ = l }, MBorrow, e, [ mks (Yield { d = Name x; loc = l }) ]))
+       | _ -> mks (Yield (parse_expr st)))
   | KW "resume" ->
       advance st;
       (match peek st with

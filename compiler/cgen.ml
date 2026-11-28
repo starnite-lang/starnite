@@ -4297,6 +4297,31 @@ and array_reduction fc p src body =
       Some (`Sum, lhs, array, add.l)
   | _ -> None
 
+(* `for x in e: yield x`, which is what `yield from e` stands for: the loop variable, if the loop
+   over an Iter that [wb] is the body of does nothing but yield it *)
+and hands_on_var (wb : texpr) : var option =
+  let rec strip (e : texpr) =
+    match e.e with
+    | XBlock ([ { st = SExpr x; _ } ], { e = XLit LUnit; _ }) -> strip x
+    | XBlock ([], x) -> strip x
+    | _ -> e in
+  match for_parts wb with
+  | Some (TPVar pv, body) -> (
+      match (strip body).e with
+      | XBlock ([ { st = SYield { e = XVar v; _ }; _ } ], _) when v.vid = pv.vid -> Some pv
+      | _ -> None)
+  | _ -> None
+
+(* whether a function hands on the values of another iterator anywhere: its resume can then
+   answer that it has, which only stn_iter_next understands *)
+and hands_on (body : texpr) : bool =
+  let found = ref false in
+  walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with
+      | SExpr { e = XBlock ([ { st = SVar (iv, _); _ }; { st = SWhile (_, wb); _ } ], _); _ }
+        when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && hands_on_var wb <> None -> found := true
+      | _ -> ()) body;
+  !found
+
 (* the pattern and the body of the loop that `for p in e: body` over an Iter stands for *)
 and for_parts (wb : texpr) : (tpat * texpr) option =
   let rec strip (e : texpr) =
@@ -4308,8 +4333,8 @@ and for_parts (wb : texpr) : (tpat * texpr) option =
   | XMatch ({ e = XCall (CBuiltin ("next@Iter", _), _, _); _ }, [ { pat = TPVariant (_, _, 1, [ p ]); guard = None; body }; _ ]) -> Some (p, body)
   | _ -> None
 
-(* What a loop over [src] can be written from: a call of a yielding function with one yield that
-   is not being written into itself, or a parameter that stands for such a call. None when an
+(* What a loop over [src] can be written from: a call of a yielding function with up to three yields
+   that is not being written into itself, or a parameter that stands for such a call. None when an
    iterator has to be made. *)
 and fuse_plan fc (src : texpr) : [ `Call of string * ty list * targ list | `Lazy of lazy_gen ] option =
   if env_on "STN_NO_FUSE" then None
@@ -4325,7 +4350,8 @@ and fusable_fn st (u : string) : bool =
   | Some tf when List.mem "yield" tf.fsig.smods ->
       let yields = ref 0 in
       walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with SYield _ -> incr yields | _ -> ()) tf.fbody;
-      !yields = 1 && List.for_all (fun (m, _, _, _) -> m <> MMut) tf.fsig.sparams
+      (* the body of the loop is written once at each yield: a few, so that code does not multiply *)
+      !yields >= 1 && !yields <= 3 && List.for_all (fun (m, _, _, _) -> m <> MMut) tf.fsig.sparams
   | _ -> false
 
 (* The arguments of a call that will be written in place, evaluated here, in their order: a
@@ -4436,7 +4462,7 @@ and stmt fc (s : tstmt) =
   (match s.st with
    | SVar (v, { e = XCall (CFn (u, tys), _, _); _ })
      when String.length v.vname > 7 && String.sub v.vname 0 7 = "__iter_"
-          && (match Hashtbl.find_opt fc.st.prog.fns u with Some f -> List.mem "yield" f.fsig.smods | None -> false) ->
+          && (match Hashtbl.find_opt fc.st.prog.fns u with Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody) | None -> false) ->
        Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_resume")
    | _ -> ());
   let saved = !(fc.st.cur) in
@@ -4620,6 +4646,26 @@ and stmt_at fc (s : tstmt) =
        incr u_depth;
        fuse_loop ~held:(fst plan) fc (snd plan) p body;
        decr u_depth
+   | SExpr { e = XBlock ([ ({ st = SVar (iv, _); _ } as make); { st = SWhile (_, wb); _ } ], _); _ }
+     when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && hands_on_var wb <> None
+          && !inl_ctx = None && (match !gen_mode with Some g -> g.gbuf == fc.b | None -> false) ->
+       (* in a function that is itself an iterator: the other iterator is handed to whoever asks
+          this one for values, and this function runs on when that one has ended *)
+       let g = Option.get !gen_mode in
+       line fc "{";
+       fc.ind <- fc.ind + 1;
+       push fc FScope;
+       stmt fc make;
+       g.gstates <- g.gstates + 1;
+       let k = g.gstates in
+       let before = Buffer.length fc.b in
+       drop_until fc (fun _ -> false);
+       g.grel <- (k, Buffer.sub fc.b before (Buffer.length fc.b - before)) :: g.grel;
+       Buffer.truncate fc.b before;
+       line fc "_f->h.delegate = %s; _f->h.state = %d; return 2; _y%d:;" (var_read fc iv) k k;
+       pop fc;
+       fc.ind <- fc.ind - 1;
+       line fc "}"
    | SExpr e -> discard_value fc e
    | SReturn e when (match !(st.dps) with Some (_, b, _) -> b == fc.b | None -> false) ->
        (* in a function that runs as a loop (section 9.5), what is returned is in tail position *)
@@ -4773,7 +4819,7 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let ok =
         match (arg 0).a.e with
         | XVar v when Hashtbl.mem gen_known v.vid -> tmp fc TBool (Printf.sprintf "%s(%s, &%s)" (Hashtbl.find gen_known v.vid) it x)
-        | _ -> tmp fc TBool (Printf.sprintf "%s->resume(%s, &%s)" it it x) in
+        | _ -> tmp fc TBool (Printf.sprintf "stn_iter_next(%s, &%s)" it x) in
       let res = fresh st "_r" in
       line fc "%s %s;" (ct fc t) res;
       line fc "if (%s) {" ok;
@@ -5247,6 +5293,8 @@ let compile_instance st cname uname tys =
   st.marks := []; st.excused := []; Hashtbl.reset st.from_take; st.trusted := [];
   st.cur := (sg.sloc, "this function");
   stmt_loc := None;
+  (* a function is not written in place inside its own code: its variables are named once *)
+  inl_open := [ uname ]; inl_stack := []; inl_ctx := None;
   (* what verify.ml reads of a noalloc or inplace function, once its code is written *)
   let looped = ref false in   (* the function was generated as a destination-passing loop *)
   let record () =
@@ -5373,7 +5421,7 @@ let compile_instance st cname uname tys =
       lent;
     List.iter (fun nme -> pr b "#undef %s\n" nme) names;
     (* the function the program calls only makes the frame *)
-    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n" header frame frame frame cname cname;
+    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL;\n" header frame frame frame cname cname;
     List.iter (fun (v, m, t) ->
         let nme = var_name v in
         pr b "  _f->%s = %s;\n" nme (if m = MBorrow then dup_expr st t nme else nme)) params;

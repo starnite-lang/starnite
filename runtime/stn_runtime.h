@@ -512,7 +512,33 @@ typedef struct StnIter {
     uint8_t (*resume)(struct StnIter* self, void* out);
     void (*release)(void* self);
     int32_t state;
+    /* A function that hands on every value of another iterator (`yield from`) does not run for
+       each of them. Its resume returns 2 with that iterator in [delegate]; whoever asked for the
+       value then asks the innermost such iterator directly, which the outermost keeps in
+       [active], and goes back up through [parent] as each one ends. */
+    struct StnIter* active;
+    struct StnIter* parent;
+    struct StnIter* delegate;
 } StnIter;
+
+/* the next value of an iterator: 1 with it in *out, or 0 when there are no more */
+static inline uint8_t stn_iter_next(StnIter* root, void* out) {
+    for (;;) {
+        StnIter* a = root->active ? root->active : root;
+        uint8_t r = a->resume(a, out);
+        if (r == 1) return 1;
+        if (r == 0) {
+            if (a == root) return 0;
+            root->active = a->parent == root ? NULL : a->parent;
+            continue;
+        }
+        /* a handed on to another: the innermost one that one was itself waiting on, if any */
+        StnIter* c = a->delegate;
+        c->parent = a;
+        while (c->active) { StnIter* inner = c->active; c->active = NULL; c = inner; }
+        root->active = c;
+    }
+}
 
 /* an iterator that was moved out of its variable leaves an odd pointer there, which is not read */
 static inline void stn_iter_drop(StnIter* it) { if (!((uintptr_t)it & 1)) stn_drop(it, it->release); }
