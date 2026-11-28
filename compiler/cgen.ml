@@ -106,6 +106,8 @@ let rec mangle_with (fine : bool) t =
   | TArray t -> "Arr_" ^ go t ^ "_E"
   | TTuple ts -> Printf.sprintf "Tup%d_%s_E" (List.length ts) (String.concat "_" (List.map go ts))
   | TNamed (n, []) -> mangle_name n
+  (* what an Iter can fail with is not part of what it is at run time *)
+  | TNamed ("Iter", t :: _) -> "Iter_" ^ go t ^ "_E"
   | TNamed (n, ts) -> mangle_name n ^ "_" ^ String.concat "_" (List.map go ts) ^ "_E"
   | TFn f -> if fine then "Fn" ^ fn_digest f else "Fn"
   | TErr _ -> "Err"
@@ -1096,16 +1098,24 @@ let drop_until fc stop =
   go fc.frames
 
 (* propagate a failure held in [e]: to the nearest try, or out of the function *)
+(* the labels of the frames that catch what a function written in place of a loop fails with,
+   while the body of that loop is written: a failure of the body is not the function's *)
+let try_skip : string list ref = ref []
+
 let propagate fc (e : string) =
   let rec find = function
     | [] -> None
-    | { fk = FTry (lbl, ev); _ } :: _ -> Some (lbl, ev)
+    | { fk = FTry (lbl, ev); _ } :: _ when not (List.mem lbl !try_skip) -> Some (lbl, ev)
     | _ :: rest -> find rest
   in
   match find fc.frames with
   | Some (lbl, ev) ->
-      drop_until fc (fun f -> match f.fk with FTry _ -> true | _ -> false);
+      drop_until fc (fun f -> match f.fk with FTry (l, _) -> not (List.mem l !try_skip) | _ -> false);
       line fc "%s = %s; goto %s;" ev e lbl
+  | None when (match !gen_mode with Some g -> g.gbuf == fc.b | None -> false) ->
+      (* a function that yields fails where its value was asked for, and has no more *)
+      drop_until fc (fun _ -> false);
+      line fc "stn_iter_err = %s; _f->h.state = -1; return 3;" e
   | None ->
       drop_until fc (fun _ -> false);
       if fc.can_fail then line fc "*_err = %s; return 1;" e
@@ -1121,16 +1131,29 @@ let apply_convs fc convs e =
       ignore (err_id fc.st target);
       let fn = !request_instance fc.st cv.cfn [] in
       let v = fresh fc.st "_cv" in
+      (* `from` is handed the error where it is unless it takes it over: the error is released
+         after the call either way, and a count raised for a parameter that is only read would
+         never be lowered *)
+      let takes = match Hashtbl.find_opt fc.st.prog.fns cv.cfn with
+        | Some tf -> (match tf.fsig.sparams with (MTake, _, _, _) :: _ -> not (Hashtbl.mem fc.st.demoted (cv.cfn, 0)) | _ -> false)
+        | None -> false in
+      let arg = if takes then dup_expr fc.st from (err_val fc.st from e) else err_val fc.st from e in
       line fc "if (%s.type_id == %d) { %s %s = %s(%s); stn_error_drop(%s); %s = errmake_%s(%s); }" e fid (cty fc.st target) v fn
-        (dup_expr fc.st from (err_val fc.st from e)) e e (mangle target) v)
+        arg e e (mangle target) v)
     convs
 
 (* ---------- signatures ---------- *)
 
-let is_poly_param t = match repr t with TFn f -> f.feff.poly | _ -> false
+(* a function, or an iterator, that fails with whatever the caller's does *)
+let is_poly_param t = match repr t with
+  | TFn f -> f.feff.poly
+  | TNamed ("Iter", [ _; e ]) -> (match repr e with TNamed ("#AnyErr", []) -> true | _ -> false)
+  | _ -> false
 
+(* a call of a function that yields only makes its iterator: it is asking that for a value that can fail *)
 let sig_can_fail (sg : fsig) =
-  sg.seff.errs <> [] || List.exists (fun (_, _, t, _) -> is_poly_param t) sg.sparams
+  (not (List.mem "yield" sg.smods))
+  && (sg.seff.errs <> [] || List.exists (fun (_, _, t, _) -> is_poly_param t) sg.sparams)
 
 let fn_can_fail_ty (f : fnty) = f.feff.errs <> [] || f.feff.poly
 
@@ -4323,6 +4346,16 @@ and hands_on (body : texpr) : bool =
   !found
 
 (* the pattern and the body of the loop that `for p in e: body` over an Iter stands for *)
+and for_convs (wb : texpr) : conv list =
+  let rec strip (e : texpr) =
+    match e.e with
+    | XBlock ([ { st = SExpr x; _ } ], { e = XLit LUnit; _ }) -> strip x
+    | XBlock ([], x) -> strip x
+    | _ -> e in
+  match (strip wb).e with
+  | XMatch ({ e = XCall (CBuiltin ("next@Iter", _), _, convs); _ }, _) -> convs
+  | _ -> []
+
 and for_parts (wb : texpr) : (tpat * texpr) option =
   let rec strip (e : texpr) =
     match e.e with
@@ -4386,7 +4419,7 @@ and fuse_args fc (u : string) (args : targ list) : lazy_arg list =
 (* [held]: the values of the arguments are owned by the loop this one is written inside of, which
    releases them whether or not this point is reached; this function takes over those that can be
    moved and counts the others once more *)
-and fuse_loop ?(held = false) fc (g : lazy_gen) (p : tpat) (body : texpr) =
+and fuse_loop ?(held = false) ?(convs = []) fc (g : lazy_gen) (p : tpat) (body : texpr) =
   let st = fc.st in
   let tf = Hashtbl.find st.prog.fns g.lu in
   let id = fresh st "_brk" in
@@ -4417,7 +4450,8 @@ and fuse_loop ?(held = false) fc (g : lazy_gen) (p : tpat) (body : texpr) =
       | LCode (c, code, t) -> bind pv c t; if not pv.vcell then Hashtbl.replace known_code pv.vid code)
     tf.fparams g.largs;
   note_moves st !owned tf.fbody;
-  let item_ty = match repr tf.fsig.sret with TNamed ("Iter", [ t ]) -> t | _ -> assert false in
+  let item_ty = match repr tf.fsig.sret with TNamed ("Iter", t :: _) -> t | _ -> assert false in
+  let catch = ref None in
   inl_stack := g.lu :: saved_stack;
   let saved_open = !inl_open in
   inl_open := g.lu :: saved_open;
@@ -4434,23 +4468,44 @@ and fuse_loop ?(held = false) fc (g : lazy_gen) (p : tpat) (body : texpr) =
       pass cur fc;
       let _, binds = pat_test fc (ts cur item_ty) p item in
       bind_pattern fc binds;
-      let here_ctx = !inl_ctx and here_stack = !inl_stack in
+      let here_ctx = !inl_ctx and here_stack = !inl_stack and here_skip = !try_skip in
       inl_ctx := saved_ctx; inl_stack := saved_stack;
+      (match !catch with Some l -> try_skip := l :: here_skip | None -> ());
       push fc FScope;
       discard fc body;
       pop fc;
-      inl_ctx := here_ctx; inl_stack := here_stack;
+      inl_ctx := here_ctx; inl_stack := here_stack; try_skip := here_skip;
       line fc "%s:;" cont;
       pop fc;
       fc.ind <- fc.ind - 1;
       line fc "}";
       pass fc cur) };
   pass fc fg;
+  (* What the function fails with is the failure of asking it for a value: it is caught here,
+     turned into what the loop's function can fail with as the call of next would have turned
+     it, and passed on from where the loop stands. *)
+  let may_fail = tf.fsig.seff.errs <> [] || List.exists (fun (_, _, t, _) -> is_poly_param t) tf.fsig.sparams in
+  let fail_lbl = fresh st "_fail" and fail_ev = fresh st "_fe" in
+  if may_fail then begin
+    line fg "StnError %s;" fail_ev;
+    push fg (FTry (fail_lbl, fail_ev))
+  end;
+  catch := (if may_fail then Some fail_lbl else None);
   push fg FScope;
   discard fg tf.fbody;
   pop fg;
+  if may_fail then pop fg;
   pass fg fc;
   inl_ctx := saved_ctx; inl_stack := saved_stack; inl_open := saved_open;
+  if may_fail then begin
+    line fc "if (0) {";
+    fc.ind <- fc.ind + 1;
+    line fc "%s:;" fail_lbl;
+    apply_convs fc convs fail_ev;
+    propagate fc fail_ev;
+    fc.ind <- fc.ind - 1;
+    line fc "}"
+  end;
   List.iter2 (fun (pv : var) (a : lazy_arg) -> match a with LGen _ -> Hashtbl.remove inl_lazy pv.vid | LCode _ -> Hashtbl.remove known_code pv.vid | LVal _ -> ()) tf.fparams g.largs;
   line fc "%s:;" id;
   pop fc;
@@ -4644,7 +4699,7 @@ and stmt_at fc (s : tstmt) =
        (* the body is the body of a loop, as it was when the loop was the while it stands for *)
        u_scan fc ~deep:false ~stmt:loop None;
        incr u_depth;
-       fuse_loop ~held:(fst plan) fc (snd plan) p body;
+       fuse_loop ~held:(fst plan) ~convs:(for_convs wb) fc (snd plan) p body;
        decr u_depth
    | SExpr { e = XBlock ([ ({ st = SVar (iv, _); _ } as make); { st = SWhile (_, wb); _ } ], _); _ }
      when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && hands_on_var wb <> None
@@ -4820,6 +4875,17 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
         match (arg 0).a.e with
         | XVar v when Hashtbl.mem gen_known v.vid -> tmp fc TBool (Printf.sprintf "%s(%s, &%s)" (Hashtbl.find gen_known v.vid) it x)
         | _ -> tmp fc TBool (Printf.sprintf "stn_iter_next(%s, &%s)" it x) in
+      (* an iterator that can fail: the failure is this call's *)
+      (match repr (ts fc (arg 0).a.ty) with
+       | TNamed ("Iter", [ _; e ]) when (match repr e with TErr [] -> false | _ -> true) ->
+           line fc "if (__builtin_expect(%s == 3, 0)) {" ok;
+           fc.ind <- fc.ind + 1;
+           let ev = tmp fc (TErr []) "stn_iter_err" in
+           apply_convs fc convs ev;
+           propagate fc ev;
+           fc.ind <- fc.ind - 1;
+           line fc "}"
+       | _ -> ());
       let res = fresh st "_r" in
       line fc "%s %s;" (ct fc t) res;
       line fc "if (%s) {" ok;
@@ -5318,7 +5384,6 @@ let compile_instance st cname uname tys =
   st.movable := [];
   note_moves st (List.filter_map (fun (v, m, _) -> if m = MTake then Some v else None) params) tf.fbody;
   let yields = List.mem "yield" sg.smods in
-  if yields && can_fail then raise (Syntax.Unsupported ("a function that yields cannot take a parameter whose effects are not known", sg.sloc));
   if yields then gen_mode := Some { gbuf = b; gfields = []; gstates = 0; grel = [] }
   else pr b "%s%s {\n" (if is_main then "" else "STN_HOT ") header;
   let body_start = Buffer.length b in
@@ -5378,7 +5443,7 @@ let compile_instance st cname uname tys =
       (List.combine params (u_needs fc uname sg tys));
   if yields then begin
     let g = match !gen_mode with Some g -> g | None -> assert false in
-    let item = match repr ret with TNamed ("Iter", [ t ]) -> t | _ -> assert false in
+    let item = match repr ret with TNamed ("Iter", t :: _) -> t | _ -> assert false in
     (* released before it was ever asked for a value, the function drops the parameters it owns *)
     let before = Buffer.length b in
     drop_until fc (fun _ -> false);
@@ -5421,7 +5486,7 @@ let compile_instance st cname uname tys =
       lent;
     List.iter (fun nme -> pr b "#undef %s\n" nme) names;
     (* the function the program calls only makes the frame *)
-    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL;\n" header frame frame frame cname cname;
+    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL; _f->h.failed = 0;\n" header frame frame frame cname cname;
     List.iter (fun (v, m, t) ->
         let nme = var_name v in
         pr b "  _f->%s = %s;\n" nme (if m = MBorrow then dup_expr st t nme else nme)) params;

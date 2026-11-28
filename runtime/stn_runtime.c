@@ -125,6 +125,9 @@ void stn_release_drain(int fresh) {
     if (stn_release_pending == 0) stn_release_left = stn_release_budget;
 }
 
+/* ---- iterators (section 10.6) ---- */
+StnError stn_iter_err;
+
 /* ---- copying deep structures (section 6.2) ---- */
 int32_t stn_copy_depth = 0;
 typedef struct { void* dst; const void* src; void (*copy)(void*, const void*); } StnCopyPending;

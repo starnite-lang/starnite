@@ -11,7 +11,7 @@ type ParseError* = InvalidNumber(text: Str) | OutOfRange(text: Str)
 type Map*[K, V]
 type Set*[K]
 # what a function declared `-> yield T` gives: its values, one at a time, as they are asked for
-type Iter*[T]
+type Iter*[T, E]
 
 trait Eq*:
     fn eq(a: Self, b: Self) -> Bool

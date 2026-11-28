@@ -1,0 +1,25 @@
+# An error turned into another by From (section 5.4) is released: the function is handed the
+# error where it is, and no count is raised for it that nothing would lower. The debug runtime
+# checks at exit that nothing is left.
+type BadLine = BadLine(line: Int, text: Str)
+type AnyBad = Line(b: BadLine) | Other(n: Int)
+impl From[BadLine] for AnyBad:
+    fn from(b: BadLine) -> AnyBad:
+        Line(b)
+
+fn plain(text: Str) -> Int ! BadLine:
+    let Some(n) = to_int(text) else fail(BadLine(0, text))
+    n
+
+fn conv(text: Str) -> Int ! AnyBad:
+    plain(text)
+
+fn show_bad(e: AnyBad) -> Str:
+    match e:
+        Line(BadLine(i, l)) -> f"line {i} '{l}'"
+        Other(n) -> f"{n}"
+
+fn main() ! io:
+    match try conv("z"):
+        Ok(x) -> print(f"ok {x}")
+        Err(e) -> print(f"failed: {show_bad(e)}")

@@ -519,14 +519,20 @@ typedef struct StnIter {
     struct StnIter* active;
     struct StnIter* parent;
     struct StnIter* delegate;
+    uint8_t failed;       /* a value was asked for and the function failed: it has no more */
 } StnIter;
+
 
 /* the next value of an iterator: 1 with it in *out, or 0 when there are no more */
 static inline uint8_t stn_iter_next(StnIter* root, void* out) {
+    if (__builtin_expect(root->failed, 0)) return 0;
     for (;;) {
         StnIter* a = root->active ? root->active : root;
         uint8_t r = a->resume(a, out);
         if (r == 1) return 1;
+        /* a failure anywhere down the line is the failure of the one that was asked, and ends it;
+           those in between stay as they stopped, and are released with it */
+        if (__builtin_expect(r == 3, 0)) { root->failed = 1; return 3; }
         if (r == 0) {
             if (a == root) return 0;
             root->active = a->parent == root ? NULL : a->parent;
@@ -556,6 +562,10 @@ static inline void stn_any_drop(StnAnyBox* b) { stn_drop(b, b->release); }
 /* ---- errors (section 5.4) ---- */
 typedef struct StnErrBox { stn_header h; void (*release)(void* self); } StnErrBox;
 typedef struct StnError { uint32_t type_id; StnErrBox* box; } StnError;
+
+/* what a function that yields failed with, when its resume returns 3: read at once by whoever
+   asked it for the value (section 10.6) */
+extern StnError stn_iter_err;
 static inline void stn_error_drop(StnError e) { if (e.box) stn_drop(e.box, e.box->release); }
 static inline StnError stn_error_dup(StnError e) { if (e.box) stn_dup(e.box); return e; }
 
