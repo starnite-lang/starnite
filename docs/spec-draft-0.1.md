@@ -1239,6 +1239,7 @@ let first = next(mut it)        # Some(0)
 - A function declared `-> yield T` returns an `Iter[T]`. Calling it evaluates its arguments and runs none of its body.
 - `next(mut it)` runs the body up to its next `yield e` and gives `Some(e)`, or runs it to its end and gives `None`. Once it has given `None` it gives `None` again.
 - `yield e` is a statement. `return` in such a function takes no value and ends it. Leaving the body by its end does the same.
+- `yield from e`, where `e` is an `Iter[T]`, yields every value of `e`: it stands for `for x in e: yield x`. A function that does this is not run for each of those values; the cost of a value does not grow with how many functions hand it on.
 - `for p in e: body`, where `e` is an `Iter[T]`, stands for
 
   ```
@@ -1250,21 +1251,23 @@ let first = next(mut it)        # Some(0)
   ```
 
 - An `Iter[T]` is owned by one holder. It is moved at its last use and cannot be copied (E0331): a second holder would see values go missing as the first asked for them. A function that reads an iterator takes it with `take`, and may then advance it though the parameter is not declared `var`.
+- A function that yields may fail: `fn numbers(text: Str) -> yield Int ! BadLine`. Its errors are listed or inferred as for any function (section 5.4). Calling it does not fail; asking its iterator for a value does, at `next` or at the `for`, where the failure is passed on, converted or caught as that of any call. After a failure the iterator gives `None`.
+- What asking for a value can fail with is part of an iterator's type. `Iter[T]` is one that cannot fail; `Iter[T] ! E | F` is one that can fail with `E` or `F`. The second form is written where an iterator is stored or annotated. A parameter written `Iter[T]` accepts an iterator whatever it can fail with, and a failure passes through the function to its caller, whose errors include those of the iterator it handed over; this is the rule of section 7.2 for a function-typed parameter. The iterator of a function that yields can fail with what the function lists, what the functions it was handed can fail with, and what the iterators it was handed can fail with.
 - An `Iter[T]` has no `Eq`, `Hash` or `Show`.
 - Releasing an iterator that has not ended releases what its function held where it stopped.
 
 Compilation. The function is written as three pieces: a frame holding its parameters and the variables that are alive across a `yield`, a resume function with a `switch` on the saved state that jumps to the statement after the `yield` it stopped at, and a release function with a `switch` on the same state. This is the state-machine transform that section 14.5 uses for `async`, and `-> yield T` is the first form of the suspending handler of section 7.3: `fn f() -> yield T` stands for `fn f() ! Yield[T]` handled by whoever asks for the next value.
 
-A `for` loop over a call of a yielding function may be compiled with the function's body in place of the loop and the loop's body in place of its `yield`, with no iterator made. What the program does is the same: the arguments of the call, and of the calls inside it, are evaluated once, in their order, before the first value. The bootstrap compiler does this for a function with one `yield` that is not being written into itself.
+A `for` loop over a call of a yielding function may be compiled with the function's body in place of the loop and the loop's body in place of its `yield`, with no iterator made. What the program does is the same: the arguments of the call, and of the calls inside it, are evaluated once, in their order, before the first value. The bootstrap compiler does this for a function with up to three `yield`s that is not being written into itself.
 
 A comprehension over an `Iter[T]` runs over the array of its values.
 
 Limits in this version (E0330):
 
-- A function that yields cannot fail, and cannot take a `mut` parameter: it runs on after the call that made it has returned.
-- A function-typed parameter of a function that yields must be a function that cannot fail.
+- A function that yields cannot take a `mut` parameter: it runs on after the call that made it has returned.
 - `yield` cannot be inside a closure or inside `try`.
 - `noalloc`, `inplace` and a `unique` result are not allowed on a function that yields.
+- A function that does not yield cannot be declared to return an iterator that can fail: `! E` after its result is its own.
 - The frame is a heap block, not yet placed in its caller's frame or on the stack as section 14.5 and section 10.5 describe.
 
 ## 11. Runtime and C output
