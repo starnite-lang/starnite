@@ -11,4 +11,6 @@ r: Some(7) Some(8)
 bad 2 q
 3
 ok 1
+ok [3, 4]
+bad 1 w
 exit 0

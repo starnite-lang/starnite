@@ -4518,7 +4518,7 @@ and stmt fc (s : tstmt) =
    | SVar (v, { e = XCall (CFn (u, tys), _, _); _ })
      when String.length v.vname > 7 && String.sub v.vname 0 7 = "__iter_"
           && (match Hashtbl.find_opt fc.st.prog.fns u with Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody) | None -> false) ->
-       Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_resume")
+       Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_step")
    | _ -> ());
   let saved = !(fc.st.cur) in
   (match s.st with
@@ -5470,14 +5470,17 @@ let compile_instance st cname uname tys =
       (String.concat " " (List.map (fun (v, _, t) -> Printf.sprintf "%s %s;" (cty st t) (var_name v)) params))
       (String.concat " " (List.filter_map (fun (t, nme) -> if List.mem nme pnames then None else Some (Printf.sprintf "%s %s;" t nme)) fields));
     let names = pnames @ List.filter (fun nme -> not (List.mem nme pnames)) (List.map snd fields) in
-    pr st.protos "static uint8_t %s_resume(StnIter* _it, void* _outv);\nstatic void %s_release(void* _p);\n" cname cname;
+    (* the code is in _step, which a loop that knows the function calls by name, so that the C
+       compiler can write it into the loop; _resume is the same behind a pointer *)
+    pr st.protos "static inline uint8_t %s_step(StnIter* _it, void* _outv);\nstatic uint8_t %s_resume(StnIter* _it, void* _outv);\nstatic void %s_release(void* _p);\n" cname cname cname;
     List.iter (fun nme -> pr b "#define %s (_f->%s)\n" nme nme) names;
-    pr b "STN_HOT static uint8_t %s_resume(StnIter* _it, void* _outv) {\n" cname;
+    pr b "STN_HOT static inline uint8_t %s_step(StnIter* _it, void* _outv) {\n" cname;
     pr b "  struct %s* _f = (struct %s*)_it; %s* _out = (%s*)_outv; (void)_out;\n" frame frame (cty st item) (cty st item);
     pr b "  switch (_f->h.state) { case 0: break;%s default: return 0; }\n"
       (String.concat "" (List.init g.gstates (fun i -> Printf.sprintf " case %d: goto _y%d;" (i + 1) (i + 1))));
     Buffer.add_string b body;
     pr b "  _gen_done:;\n  _f->h.state = -1;\n  return 0;\n}\n";
+    pr b "STN_HOT static uint8_t %s_resume(StnIter* _it, void* _outv) { return %s_step(_it, _outv); }\n" cname cname;
     (* the parameters it only reads were counted once more for it when it was made *)
     let lent = String.concat " " (List.filter_map (fun (v, m, t) -> if m = MBorrow && needs_rc st t then Some (drop_stmt st t (var_name v)) else None) params) in
     pr b "static void %s_release(void* _p) {\n  struct %s* _f = (struct %s*)_p;\n  switch (_f->h.state) {\n%s  default: break;\n  }\n  %s\n  stn_free(_p);\n}\n"

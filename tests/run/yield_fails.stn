@@ -64,6 +64,11 @@ fn first_two(mut r: Reader) -> (Int?, Int?) ! BadLine:
     let b = next(mut r.source)
     (a, b)
 
+# a function that does not yield names an iterator that can fail with its errors in the brackets:
+# after the result, `!` would be what the function itself fails with
+fn opened(text: Str) -> Iter[Int, BadLine]:
+    numbers(text)
+
 fn insert(t: Tree, v: Int) -> Tree:
     match t:
         Leaf -> Node(Leaf, v, Leaf)
@@ -126,6 +131,12 @@ fn main() ! io:
     print(f"{total(ok)}")
     match try total(may):
         Ok(n) -> print(f"ok {n}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    match try collect(opened("3,4")):
+        Ok(xs) -> print(f"ok {xs}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    match try collect(doubled(opened("3,w"))):
+        Ok(xs) -> print(f"ok {xs}")
         Err(BadLine(i, l)) -> print(f"bad {i} {l}")
     # let go where it stopped, before and after a failure
     var early = both("1,2,3")
