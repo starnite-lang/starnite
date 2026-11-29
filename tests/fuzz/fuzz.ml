@@ -1348,18 +1348,12 @@ let mutations : mutation list =
           | None -> None);
       own = [ Statements [ "let neg_s: Str = \"x\""; "let neg_t = eat(take neg_s)"; "print(f\"{len(neg_s)}\")" ] ] };
     (* an iterator has one holder (section 10.6) *)
-    { kind = "iterator copied";
+    { kind = "iterator with two holders";
       expect = Code "E0331";
       in_context = (fun _ _ -> None);
-      own = [ Statements [ "var neg_it = y_count(0, 3)"; "let neg_c = neg_it"; "print(f\"{next(mut neg_it)}\")" ] ] };
-    { kind = "iterator repeated in an array";
-      expect = Code "E0331";
-      in_context = (fun _ _ -> None);
-      own = [ Statements [ "let neg_a = [y_count(0, 3); 2]"; "print(f\"{len(neg_a)}\")" ] ] };
-    { kind = "iterator captured by a closure";
-      expect = Code "E0331";
-      in_context = (fun _ _ -> None);
-      own = [ Statements [ "var neg_it = y_count(0, 3)"; "let neg_f = fn(): y_total(neg_it)"; "print(f\"{neg_f()}\")" ] ] };
+      own = [ Statements [ "var neg_it = y_count(0, 3)"; "let neg_c = neg_it"; "print(f\"{next(mut neg_it)}\")" ];
+              Statements [ "let neg_a = [y_count(0, 3); 2]"; "print(f\"{len(neg_a)}\")" ];
+              Statements [ "var neg_it = y_count(0, 3)"; "let neg_f = fn(): y_total(neg_it)"; "print(f\"{neg_f()}\")" ] ] };
     { kind = "take in a loop";
       expect = Code "E0302";
       in_context =
