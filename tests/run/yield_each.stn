@@ -1,0 +1,158 @@
+# A for loop over a function that yields from itself (section 10.6): the function is run through
+# as a plain one, and the body of the loop is a function it calls with each value. The body
+# reaches the variables around the loop where they are, and break, continue, return and failure
+# inside it do what they do in any loop.
+type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
+type Path = Path(names: Array[Str])
+type TooBig = TooBig(n: Int)
+type Stop = Stop(at: Str)
+
+fn walk(t: Tree) -> yield Int:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            yield from walk(l)
+            yield v
+            yield from walk(r)
+
+fn checked(t: Tree, limit_: Int) -> yield Int ! TooBig:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            yield from checked(l, limit_)
+            if v > limit_:
+                fail(TooBig(v))
+            yield v
+            yield from checked(r, limit_)
+
+fn paths(t: Tree, take prefix: Array[Str]) -> yield Path:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            var here = prefix
+            here.push(f"node {v} with a name that needs a buffer")
+            yield Path(here)
+            yield from paths(l, here)
+            yield from paths(r, here)
+
+fn countdown(n: Int) -> yield Int:
+    if n == 0:
+        return
+    yield n
+    for x in countdown(n - 1):
+        if x % 2 == 0:
+            yield x * 100
+        else:
+            yield x
+
+fn insert(t: Tree, v: Int) -> Tree:
+    match t:
+        Leaf -> Node(Leaf, v, Leaf)
+        Node(l, x, r) ->
+            if v < x:
+                Node(insert(l, v), x, r)
+            else:
+                Node(l, x, insert(r, v))
+
+fn first_over(t: Tree, n: Int) -> Int:
+    for v in walk(t):
+        if v > n:
+            return v
+    return 0 - 1
+
+fn name_of(t: Tree, want: Int) -> Str:
+    for p in paths(t, []):
+        match p:
+            Path(names) ->
+                if len(names) == want:
+                    return names[want - 1]
+    "none"
+
+fn sum_checked(t: Tree, limit_: Int) -> Int ! TooBig:
+    var total = 0
+    for v in checked(t, limit_):
+        total += v
+    total
+
+fn stop_at(t: Tree, n: Int) -> Int ! Stop:
+    var seen = 0
+    for v in walk(t):
+        if v == n:
+            fail(Stop(f"stopped at {v} after {seen}"))
+        seen += 1
+    seen
+
+fn evens(t: Tree) -> yield Int:
+    # a loop run through this way inside a function that yields: its body does not yield
+    var kept: Array[Int] = []
+    for v in walk(t):
+        if v % 2 == 0:
+            kept.push(v)
+    for v in kept:
+        yield v
+
+fn main() ! io:
+    var t = Leaf
+    for v in [50, 20, 80, 10, 30, 70, 90, 60, 40]:
+        t = insert(t, v)
+    var total = 0
+    var seen: Array[Int] = []
+    var label = "seen:"
+    for v in walk(t):
+        if v == 30:
+            continue
+        if v == 80:
+            break
+        total += v
+        seen.push(v)
+        label += f" {v}"
+    print(f"{total} {seen} {label}")
+    print(f"{first_over(t, 55)} {first_over(t, 500)} {name_of(t, 3)} {name_of(t, 9)}")
+    match try sum_checked(t, 100):
+        Ok(n) -> print(f"ok {n}")
+        Err(TooBig(n)) -> print(f"{n} too big")
+    match try sum_checked(t, 65):
+        Ok(n) -> print(f"ok {n}")
+        Err(TooBig(n)) -> print(f"{n} too big")
+    match try stop_at(t, 60):
+        Ok(n) -> print(f"ok {n}")
+        Err(Stop(at)) -> print(at)
+    match try stop_at(t, 61):
+        Ok(n) -> print(f"ok {n}")
+        Err(Stop(at)) -> print(at)
+    try:
+        for v in checked(t, 45):
+            write(f"{v} ")
+    catch TooBig(n):
+        print(f"caught {n}")
+    var longest = 0
+    var count = 0
+    for p in paths(t, ["root"]):
+        match p:
+            Path(names) ->
+                count += 1
+                if len(names) > longest:
+                    longest = len(names)
+    print(f"{count} {longest}")
+    var out: Array[Int] = []
+    for x in countdown(6):
+        out.push(x)
+    print(f"{out} {collect(evens(t))}")
+    # the body reaches a variable through a closure, and loops inside it
+    var hits = 0
+    let bump = fn(by: Int): by + hits
+    for v in walk(t):
+        hits = bump(1)
+        for w in walk(t):
+            if w > v:
+                break
+            hits += 1
+    print(f"{hits}")
+    fn run(limit_: Int) -> Int:
+        var inside = 0
+        for v in walk(t):
+            if v > limit_:
+                break
+            inside += v
+        inside
+    print(f"{run(35)} {run(1000)}")

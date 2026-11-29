@@ -5,7 +5,9 @@
 # a stop; everything else is kept in the frame. And a for loop over a call of a yielding function
 # in sight is written with the function in place of the loop, with no iterator at all, which is
 # how the corpus runs these tests. So each tests/run/yield_*.stn is
-#   1. built again with STN_NO_FUSE, which makes an iterator for every loop, in debug and release;
+#   1. built again with STN_NO_FUSE, which makes an iterator for every loop that is not over a
+#      function that yields from itself, and with STN_NO_EACH, which does not run such a function
+#      through as a plain one, in debug and release;
 #   2. and with STN_GEN_ALL as well, which keeps every local in the frame: the output must be
 #      the one in its .out file each time;
 #   3. compiled as C, both ways, with only the warnings for a variable read before it is
@@ -27,6 +29,9 @@ for f in "$here"/run/yield_*.stn; do
         STN_NO_FUSE=1 STN_GEN_ALL=1 "$starnite" run $mode "$f" < /dev/null > "$tmp/out" 2>&1; echo "exit $?" >> "$tmp/out"
         if cmp -s "$tmp/out" "$here/run/$name.out"; then pass=$((pass + 1))
         else echo "FAIL yield/$name every local in the frame ${mode:-debug}"; diff "$here/run/$name.out" "$tmp/out" | head -10; fail=$((fail + 1)); fi
+        STN_NO_EACH=1 "$starnite" run $mode "$f" < /dev/null > "$tmp/out" 2>&1; echo "exit $?" >> "$tmp/out"
+        if cmp -s "$tmp/out" "$here/run/$name.out"; then pass=$((pass + 1))
+        else echo "FAIL yield/$name no function run through as a plain one ${mode:-debug}"; diff "$here/run/$name.out" "$tmp/out" | head -10; fail=$((fail + 1)); fi
     done
     for fuse in "" 1; do
         STN_NO_FUSE=$fuse "$starnite" emit-c "$f" > "$tmp/$name.c" 2> "$tmp/err" || { echo "FAIL yield/$name emit-c"; head -5 "$tmp/err"; fail=$((fail + 1)); continue; }

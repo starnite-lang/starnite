@@ -1,0 +1,12 @@
+250 [10, 20, 40, 50, 60, 70] seen: 10 20 40 50 60 70
+60 -1 node 10 with a name that needs a buffer none
+ok 450
+70 too big
+stopped at 60 after 5
+ok 9
+10 20 30 40 caught 50
+9 5
+[6, 5, 40000, 3, 200000000, 1] [10, 20, 30, 40, 50, 60, 70, 80, 90]
+54
+60 450
+exit 0

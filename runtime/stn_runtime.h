@@ -566,6 +566,13 @@ typedef struct StnError { uint32_t type_id; StnErrBox* box; } StnError;
 /* what a function that yields failed with, when its resume returns 3: read at once by whoever
    asked it for the value (section 10.6) */
 extern StnError stn_iter_err;
+
+/* A function that yields, run through as a plain function (section 10.6): it calls [body] with
+   each value in turn, handing the value over, and stops when the body answers anything but 0,
+   which it then answers itself: 1 for a failure, written to *err, 2 for a loop that was left,
+   3 for a return from the function the loop is in. It answers 0 when it has no more values. */
+typedef uint8_t (*StnEach)(void* env, void* item, StnError* err);
+
 static inline void stn_error_drop(StnError e) { if (e.box) stn_drop(e.box, e.box->release); }
 static inline StnError stn_error_dup(StnError e) { if (e.box) stn_dup(e.box); return e; }
 
