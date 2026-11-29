@@ -1,0 +1,13 @@
+# expect: E0331 9:5
+# refused whether or not main reaches the function
+fn count(n: Int) -> yield Int:
+    for i in 0..n:
+        yield i
+
+fn unreached() -> Int:
+    print("never called")
+    let a = [count(3); 2]
+    len(a)
+
+fn main() ! io:
+    print("x")

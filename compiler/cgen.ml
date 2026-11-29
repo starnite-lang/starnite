@@ -6068,7 +6068,10 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
      parameters is checked in each form the program uses *)
   let checked = List.filter (fun u -> let sg = (Hashtbl.find prog.fns u).fsig in (sg.smods <> [] || sg.sruniq || List.mem true sg.suniq) && sg.stparams = []) prog.fn_order in
   if check_only then begin
-    List.iter (fun u -> ignore (!request_instance st u [])) (checked @ (if main_u = "" then [] else [ main_u ]));
+    (* What this backend refuses (a copy of an iterator among it, section 10.6) is refused whether or
+       not main reaches the function: every function without type parameters is compiled here. *)
+    let plain = List.filter (fun u -> (Hashtbl.find prog.fns u).fsig.stparams = [] && not (List.mem u checked)) prog.fn_order in
+    List.iter (fun u -> ignore (!request_instance st u [])) (checked @ (if main_u = "" then [] else [ main_u ]) @ plain);
     let rec drain () =
       if not (Queue.is_empty st.queue) then begin
         let cname, uname, tys = Queue.pop st.queue in
