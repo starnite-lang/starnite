@@ -1,0 +1,122 @@
+(* SPDX-License-Identifier: GPL-3.0-or-later *)
+(* Escape analysis (section 10.1), the part of it that closures need.
+
+   For each function, which of its parameters stay: a parameter stays when nothing the function
+   does with it can make it outlive the call. A caller that passes a closure literal to such a
+   parameter builds the closure in its own stack frame (section 10.2), with no allocation.
+
+   The summary is conservative. A parameter of function type, passed read-only, stays when
+   every use of it in the body is one of
+     - calling it;
+     - passing it, read-only, to a parameter of a named function that itself stays.
+   Anything else makes it escape: returning it, storing it, binding it to another name,
+   capturing it in a closure, passing it to a function value, a trait method or a built-in, or
+   handing it over with take. The parameters of a function that yields all escape: they live in
+   its frame, which outlives the call that made it.
+
+   Summaries depend on each other through calls, recursive ones among them, so they start out as
+   "stays" and are taken down until nothing changes. *)
+
+open Syntax
+open Types
+
+let summaries : (string, bool array) Hashtbl.t = Hashtbl.create 64
+
+(* does parameter [i] of the function named [f] stay? *)
+let stays (f : string) (i : int) : bool =
+  match Hashtbl.find_opt summaries f with
+  | Some a -> i < Array.length a && a.(i)
+  | None -> false
+
+exception Escapes of int   (* the vid of a tracked parameter that was seen to escape *)
+
+(* Walks [e]. [tracked v] says whether v is a parameter whose uses are being judged; a use that
+   is not one of the two allowed raises. *)
+let rec walk tracked (e : texpr) : unit =
+  let w = walk tracked in
+  match e.e with
+  | XVar v -> if tracked v then raise (Escapes v.vid)
+  | XLit _ | XFnRef _ | XNone -> ()
+  | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
+  | XCall (callee, targs, _) ->
+      (match callee with
+       | CClosure { e = XVar _; _ } -> ()             (* calling it *)
+       | CClosure c -> w c
+       | CFn _ | CBuiltin _ | CTrait _ -> ());
+      List.iteri
+        (fun i (ta : targ) ->
+          match callee, ta.amode, ta.a.e with
+          | CFn (g, _), MBorrow, XVar v when tracked v && stays g i -> ()
+          | _ -> w ta.a)
+        targs
+  | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
+  | XIndex (a, b) | XBin (_, a, b) -> w a; w b
+  | XSlice (a, b, c) | XIf (a, b, c) -> w a; w b; w c
+  | XBlock (ss, r) -> List.iter (stmt tracked) ss; w r
+  | XMatch (s, arms) -> w s; List.iter (fun (a : tarm) -> Option.iter w a.guard; w a.body) arms
+  | XLambda lam -> lambda tracked lam
+  | XComp (body, comps) ->
+      w body;
+      List.iter (fun (c : tcomp) -> iter tracked c.csrc; Option.iter w c.ccond) comps
+
+and lambda tracked (lam : lambda) =
+  (* a closure that captures it may itself outlive the call *)
+  List.iter (fun (v : var) -> if tracked v then raise (Escapes v.vid)) lam.lcaps;
+  walk tracked lam.lbody
+
+and iter tracked = function
+  | IRange (a, b) -> walk tracked a; walk tracked b
+  | IArray (a, _) -> walk tracked a
+
+and stmt tracked (s : tstmt) : unit =
+  let w = walk tracked in
+  match s.st with
+  | SLet (_, e) | SVar (_, e) | SExpr e | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
+  | SAssign (p, e) ->
+      if tracked p.root then raise (Escapes p.root.vid);
+      Option.iter w p.via;
+      List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
+      w e
+  | SBreak | SContinue -> ()
+  | SWhile (c, b) -> w c; w b
+  | SFor (_, it, b) -> iter tracked it; w b
+  | SLocalFn (_, lam) -> lambda tracked lam
+
+let eligible (f : tfn) : bool array =
+  let yields = List.mem "yield" f.fsig.smods in
+  Array.of_list
+    (List.map2
+       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ -> true | _ -> false))
+       f.fsig.sparams f.fparams)
+
+let compute (prog : tprog) : unit =
+  Hashtbl.reset summaries;
+  Hashtbl.iter
+    (fun name (f : tfn) ->
+      if List.length f.fsig.sparams = List.length f.fparams then Hashtbl.replace summaries name (eligible f))
+    prog.fns;
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    Hashtbl.iter
+      (fun name (f : tfn) ->
+        match Hashtbl.find_opt summaries name with
+        | None -> ()
+        | Some a ->
+            (* one parameter is taken down at a time: the walk stops at the first it finds *)
+            let again = ref true in
+            while !again do
+              again := false;
+              let tracked (v : var) =
+                let rec at i = function
+                  | [] -> false
+                  | (p : var) :: rest -> if p.vid = v.vid then a.(i) else at (i + 1) rest in
+                at 0 f.fparams in
+              (try walk tracked f.fbody
+               with Escapes vid ->
+                 List.iteri (fun i (p : var) -> if p.vid = vid then a.(i) <- false) f.fparams;
+                 again := true;
+                 changed := true)
+            done)
+      prog.fns
+  done

@@ -404,6 +404,8 @@ and drop_stmt st t e =
   (* a cell that no constructor took over *)
   | TNamed ("__token", _) -> Printf.sprintf "if (%s) stn_free(%s);" e e
   | TNamed ("__array_length", _) -> e ^ ";"
+  (* a closure built in the stack frame (section 10.2): what it captured is released, and there is no block to free *)
+  | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_drop(%s, stn_map_release);" e
@@ -821,6 +823,8 @@ type gen = {
   mutable grel : (int * string) list;       (* what to drop when released at each state *)
 }
 let gen_mode : gen option ref = ref None
+(* set for the closure literal that comes next: it is an argument for a parameter that stays *)
+let stack_closure = ref false
 
 let gen_hoist (g : gen) (whole : string) : string =
   let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
@@ -1601,7 +1605,10 @@ and expr_at fc (e : texpr) : r =
           line fc "}";
           { c = res; owned = true })
   | XMatch (s, arms) -> match_ fc t s arms
-  | XLambda lam -> { c = closure fc lam; owned = true }
+  | XLambda lam ->
+      let on_stack = !stack_closure in
+      stack_closure := false;
+      { c = closure ~on_stack fc lam; owned = not on_stack }
   | XBin (And, a, b) | XBin (Or, a, b) ->
       let is_and = match e.e with XBin (And, _, _) -> true | _ -> false in
       let av = cond fc a in
@@ -1850,7 +1857,7 @@ and u_argument ?soft fc (a : texpr) (what : string) : string =
     c
   end
 
-and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
+and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
   (* Arguments are evaluated left to right (section 4.4). A read-only argument is a C expression
      that is read when the call is made, after the arguments that follow it have run; when it
      names something they can change, a variable declared with var or a place inside one, and
@@ -1874,9 +1881,11 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
      Once they all have been, it is the callee's. *)
   let taken = ref [] in
   let handed c t = (if rc fc t then (own_in fc c t; taken := c :: !taken)); `Arg c in
+  let position = ref (-1) in
   let strings = arg_strings fc
     (List.map2
        (fun (need, soft) (((m, pt), ta), later) ->
+         incr position;
          match m with
          | MMut when need && not (match u_base ta.a with Some r -> Hashtbl.mem u_vars r.vid | None -> false) ->
              raise (Syntax.Error ("E0607", ta.a.l, Printf.sprintf
@@ -1888,7 +1897,12 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
              `Addr (finish, ts fc ta.a.ty)
          | MTake -> handed (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty)) ta.a.ty
          | MBorrow ->
+             (* a closure written here for a parameter that stays is built in this frame (section 10.2) *)
+             (match ta.a.e with
+              | XLambda _ when stays !position && (match !gen_mode with None -> true | Some _ -> false) && not (env_on "STN_NO_STACK") -> stack_closure := true
+              | _ -> ());
              let x = expr fc ta.a in
+             stack_closure := false;
              let later_writes = List.exists (fun ((_, (la : targ))) -> la.amode = MMut || not (writes_nothing la.a)) later in
              if later_writes && can_change ta.a && not x.owned then begin
                if rc fc ta.a.ty then begin
@@ -2091,7 +2105,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
     line fc "%s* %s = %s(%s);" (ct fc t) p name (String.concat ", " avs);
     { c = "(*" ^ p ^ ")"; owned = false }
   end else
-  let avs = args_c ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
+  let avs = args_c ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
   if sig_can_fail sg then begin
     let res = fresh st "_r" and ev = fresh st "_e" in
     line fc "%s %s; StnError %s;" (ct fc t) res ev;
@@ -2908,7 +2922,7 @@ and match_ ?tail fc t (s : texpr) arms : r =
 
 (* ---------- closures (section 13) ---------- *)
 
-and closure fc (lam : lambda) : string =
+and closure ?(on_stack = false) fc (lam : lambda) : string =
   let st = fc.st in
   let name = fresh st ("clo_" ^ c_ident lam.lname ^ "_") in
   last_closure := name ^ "_code";
@@ -2969,9 +2983,26 @@ and closure fc (lam : lambda) : string =
   line fc' "return 0;";
   pr b "}\n";
   Buffer.add_buffer st.funcs b;
-  (* build the heap block *)
+  (* Build the block: on the heap, or in this frame when the closure cannot outlive the statement.
+     One in the frame is not counted, and what it captured is released where the statement ends.
+     A debug build counts it all the same and checks there that nothing kept it. *)
   let o = fresh st "_clo" in
-  line fc "%s_t* %s = (%s_t*)stn_alloc(sizeof(%s_t));" name o name name;
+  if on_stack then begin
+    pr st.protos "static inline void %s_unbind(%s_t* self);\n" name name;
+    pr st.helpers "static inline void %s_unbind(%s_t* self) { (void)self; %s%s }\n" name name
+      (if st.debug then "if (self->base.h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a closure built on the stack was kept\"); " else "")
+      (String.concat " "
+         (List.map
+            (fun v ->
+              if is_cell fc v then Printf.sprintf "stn_drop(self->%s, release_%s);" (cap_field v) (cell_type st (ts fc v.vty))
+              else if rc fc v.vty then drop_stmt st (ts fc v.vty) ("self->" ^ cap_field v)
+              else "")
+            caps));
+    line fc "%s_t %s_s; %s_t* %s = &%s_s;" name o name o o;
+    line fc "%s->base.h = (stn_header){ .rc = 1, .flags = %s };" o (if st.debug then "0" else "STN_NOCOUNT");
+    own_in fc o (TNamed ("__stack_closure", [ TNamed (name, []) ]))
+  end
+  else line fc "%s_t* %s = (%s_t*)stn_alloc(sizeof(%s_t));" name o name name;
   line fc "%s->base.code = (void*)%s_code; %s->base.release = %s_release;" o name o name;
   List.iter
     (fun (v : var) ->
@@ -5982,6 +6013,7 @@ let verify_text st =
   ^ String.concat "" (Hashtbl.fold (fun name _ acc -> match Hashtbl.find_opt st.entry_defs name with Some (_, def) -> def :: acc | None -> acc) st.entries [])
 
 let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~debug : string =
+  Escape.compute prog;
   if not !u_inferring then begin
     (* which results are unique without being declared so: see u_inferred *)
     Hashtbl.reset u_inferred;
