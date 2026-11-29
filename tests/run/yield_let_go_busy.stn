@@ -1,0 +1,36 @@
+# Iterators that are let go part way are unwound by the interpreter while the program runs on.
+# That must not disturb what the program holds: a shared cell lent to a call stays lent while
+# hundreds of iterators are dropped under it, and is free again afterwards (section 13.3).
+fn count(a: Int, b: Int) -> yield Int:
+    var i = a
+    while i < b:
+        if i >= a:
+            yield i
+        i += 1
+
+# steps n iterators once each and lets them go
+fn churn(n: Int) -> Int:
+    var total = 0
+    var k = 0
+    while k < n:
+        var it = count(k, k + 5)
+        match next(mut it):
+            Some(x) -> total += x
+            _ -> total += 0
+        k += 1
+    total
+
+fn call_it(f: fn() -> Int) -> Int:
+    f()
+
+fn put(mut xs: Array[Int], n: Int, m: Int):
+    xs.push(n + m)
+
+fn main():
+    var v: Array[Int] = [1, 2]
+    # dropped while v is lent, then v is free again
+    var round = 0
+    while round < 4:
+        put(mut v, churn(700), 0)
+        print(f"{len(v)} {churn(300)}")
+        round += 1

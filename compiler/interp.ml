@@ -86,9 +86,38 @@ let cell_busy_trap l what = trap "shared cell busy" l ("a shared cell was " ^ wh
 (* the yielding function now running, if any *)
 let cur_gen : gen option ref = ref None
 
+(* Iterators that were let go, found by the collector. A finaliser runs wherever the collector
+   happens to, so it only notes the iterator here. Its thread is unwound by [reap], which the
+   evaluator calls at points of its own choosing and which waits for the thread to end: one
+   evaluator runs at a time, and what an unwinding frame restores (the busy list among it) is
+   put back as the evaluator had it. *)
+let let_go : gen list Atomic.t = Atomic.make []
+
+let rec note_let_go g =
+  let l = Atomic.get let_go in
+  if not (Atomic.compare_and_set let_go l (g :: l)) then note_let_go g
+
+let reap () =
+  match Atomic.exchange let_go [] with
+  | [] -> ()
+  | gs ->
+      let saved_busy = !busy and saved_gen = !cur_gen in
+      List.iter (fun g ->
+          Mutex.lock g.gm;
+          if g.gstarted && not g.gdone then begin
+            g.gcancel <- true;
+            Condition.broadcast g.gc;
+            while not g.gdone do Condition.wait g.gc g.gm done
+          end;
+          Mutex.unlock g.gm;
+          g.gfail <- None;
+          busy := saved_busy;
+          cur_gen := saved_gen) gs
+
 let gen_next (g : gen) : value option =
   if g.gdone then None
   else begin
+    reap ();
     let saved = !cur_gen in
     Mutex.lock g.gm;
     g.gturn <- true;
@@ -131,18 +160,12 @@ let new_gen body : gen_handle =
   let g = { gm = Mutex.create (); gc = Condition.create (); gturn = false; gitem = None; gdone = false; gfail = None; gstarted = false;
             gcancel = false; gbody = body } in
   let h = { hg = g } in
-  Gc.finalise (fun (h : gen_handle) ->
-      let g = h.hg in
-      if g.gstarted && not g.gdone then begin
-        Mutex.lock g.gm;
-        g.gcancel <- true;
-        Condition.broadcast g.gc;
-        Mutex.unlock g.gm
-      end) h;
-  (* iterators that were let go are found by the collector: it is run often enough that the
-     threads of a program that makes many short-lived ones do not pile up *)
+  Gc.finalise (fun (h : gen_handle) -> note_let_go h.hg) h;
+  (* the collector is run often enough that the threads of a program that makes many
+     short-lived iterators do not pile up *)
   incr gens_made;
   if !gens_made land 255 = 0 then Gc.full_major ();
+  reap ();
   h
 
 let scoped f =
