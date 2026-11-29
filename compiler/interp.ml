@@ -43,6 +43,7 @@ and gen = {
   mutable gdone : bool;
   mutable gfail : exn option;    (* what ended it, to be raised where the value was asked for *)
   mutable gstarted : bool;
+  mutable gbusy : value ref list; (* the cells its own statements have lent out, kept while it waits *)
   mutable gcancel : bool;        (* nothing holds the iterator any more: the function is to end where it waits *)
   gbody : unit -> unit;
 }
@@ -77,6 +78,12 @@ let snapshot : (string -> Syntax.loc -> unit) ref =
    statement restores the list when it ends, as the C backend clears busy flags when
    the statement's frame ends. *)
 let busy : value ref list ref = ref []
+(* A function that yields stops under one caller and resumes under another. [busy] holds what
+   the running function's own statements have lent; [busy_from] holds what its callers have
+   lent, as they stand at this resume. A statement saves and restores only the first, so
+   nothing a stopped function saved speaks for a caller that has moved on. *)
+let busy_from : value ref list ref = ref []
+let is_busy r = List.memq r !busy || List.memq r !busy_from
 
 let cell_busy_trap l what = trap "shared cell busy" l ("a shared cell was " ^ what ^ " while it was lent out")
 
@@ -101,7 +108,7 @@ let reap () =
   match Atomic.exchange let_go [] with
   | [] -> ()
   | gs ->
-      let saved_busy = !busy and saved_gen = !cur_gen in
+      let saved_busy = !busy and saved_from = !busy_from and saved_gen = !cur_gen in
       List.iter (fun g ->
           Mutex.lock g.gm;
           if g.gstarted && not g.gdone then begin
@@ -112,13 +119,16 @@ let reap () =
           Mutex.unlock g.gm;
           g.gfail <- None;
           busy := saved_busy;
+          busy_from := saved_from;
           cur_gen := saved_gen) gs
 
 let gen_next (g : gen) : value option =
   if g.gdone then None
   else begin
     reap ();
-    let saved = !cur_gen in
+    let saved = !cur_gen and b = !busy and bf = !busy_from in
+    busy_from := b @ bf;
+    busy := g.gbusy;
     Mutex.lock g.gm;
     g.gturn <- true;
     g.gitem <- None;
@@ -137,6 +147,9 @@ let gen_next (g : gen) : value option =
     else Condition.broadcast g.gc;
     while g.gturn do Condition.wait g.gc g.gm done;
     Mutex.unlock g.gm;
+    g.gbusy <- (if g.gdone then [] else !busy);
+    busy := b;
+    busy_from := bf;
     cur_gen := saved;
     (match g.gfail with Some e -> g.gfail <- None; raise e | None -> ());
     g.gitem
@@ -158,7 +171,7 @@ let gens_made = ref 0
 
 let new_gen body : gen_handle =
   let g = { gm = Mutex.create (); gc = Condition.create (); gturn = false; gitem = None; gdone = false; gfail = None; gstarted = false;
-            gcancel = false; gbody = body } in
+            gbusy = []; gcancel = false; gbody = body } in
   let h = { hg = g } in
   Gc.finalise (fun (h : gen_handle) -> note_let_go h.hg) h;
   (* the collector is run often enough that the threads of a program that makes many
@@ -519,7 +532,7 @@ and place_of_expr env (e : texpr) : (unit -> value) * (value -> unit) =
   | XCall (cl, targs, _) when lend_target env cl <> None -> lend_place env (Option.get (lend_target env cl)) targs
   | _ ->
   (match cell_root env e with
-   | Some (r, l) when List.memq r !busy -> cell_busy_trap l "accessed"
+   | Some (r, l) when is_busy r -> cell_busy_trap l "accessed"
    | _ -> ());
   match e.e with
   | XVar v ->
@@ -588,7 +601,7 @@ and eval env (te : texpr) : value =
   | XFStr ps -> VStr (String.concat "" (List.map (fun p -> as_str (eval env p)) ps))
   | XVar v ->
       let r = get_var env v in
-      if v.vcell && List.memq r !busy then cell_busy_trap te.l "accessed";
+      if v.vcell && is_busy r then cell_busy_trap te.l "accessed";
       !r
   | XFnRef (n, ts) -> VFn (n, List.map (tsub env) ts)
   | XCall (cl, args, convs) -> eval_call env cl args convs te.l
@@ -793,7 +806,7 @@ and exec_ env (s : tstmt) : unit =
   | SVar (v, e) -> bind env v (eval env e)
   | SAssign (p, e) ->
       let x = eval env e in
-      if p.root.vcell && List.memq (get_var env p.root) !busy then cell_busy_trap s.sl "assigned";
+      if p.root.vcell && is_busy (get_var env p.root) then cell_busy_trap s.sl "assigned";
       assign env p x
   | SExpr e -> ignore (eval env e)
   | SReturn e -> raise (Return (eval env e))

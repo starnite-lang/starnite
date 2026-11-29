@@ -1,0 +1,20 @@
+# A function that yields stops and resumes under different callers. What its caller has lent
+# out when it resumes is what counts, not what was lent when it last stopped (section 13.3).
+fn source(f: fn() -> Int) -> yield Int:
+    yield 1
+    yield f()
+    yield f()
+
+fn first(mut xs: Array[Int], mut it: Iter[Int]) -> Int?:
+    xs.push(2)
+    next(mut it)
+
+fn main():
+    var xs: Array[Int] = [1]
+    let read = fn(): len(xs)
+    var it = source(read)
+    # stops inside a call that has xs lent, resumes outside it: xs is free
+    print(f"{first(mut xs, mut it)}")
+    print(f"{next(mut it)}")
+    print(f"{next(mut it)}")
+    print(f"{next(mut it)}")
