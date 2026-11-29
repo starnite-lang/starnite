@@ -4378,7 +4378,10 @@ and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv l
   let caught = List.rev !caught in
   let id = fresh st "_each" in
   let rt = ts fc fc.ret in
-  let has_ret = (match repr rt with TUnit | TNever -> false | _ -> true) in
+  let returns = ref false in
+  walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with SReturn _ -> returns := true | _ -> ()) body;
+  (* where the body leaves the value of a return from the function around it *)
+  let has_ret = !returns && (match repr rt with TUnit | TNever -> false | _ -> true) in
   let fields = List.mapi (fun i (v : var) ->
       let f = Printf.sprintf "f%d" i in
       let t = ts fc v.vty in
@@ -4388,7 +4391,8 @@ and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv l
       | VCap n -> (Printf.sprintf "%s* %s;" (cty st t) f, "&(" ^ n ^ ")", VPtr ("_e->" ^ f), v)
       | VCell (n, ct_) | VCapCell (n, ct_) -> (Printf.sprintf "%s** %s;" (cell_type st ct_) f, "&(" ^ n ^ ")", VCell ("(*_e->" ^ f ^ ")", ct_), v))
       caught in
-  pr st.protos "struct env%s { %s %s int _unused; };\n" id
+  (* among the types, since in a function that yields it may be kept in the frame *)
+  pr st.typedefs "struct env%s { %s %s int _unused; };\n" id
     (String.concat " " (List.map (fun (d, _, _, _) -> d) fields)) (if has_ret then cty st rt ^ "* ret;" else "");
   pr st.protos "static uint8_t body%s(void* _envv, void* _itemv, StnError* _err);\n" id;
   (* the body, as a function *)
@@ -4429,8 +4433,6 @@ and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv l
   propagate fc ev;
   fc.ind <- fc.ind - 1;
   line fc "}";
-  let returns = ref false in
-  walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with SReturn _ -> returns := true | _ -> ()) body;
   if !returns then begin
     line fc "if (%s == 3) {" r;
     fc.ind <- fc.ind + 1;
