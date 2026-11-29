@@ -1282,10 +1282,15 @@ and show_expr c (te : texpr) : texpr =
    did is undone *)
 and comp_over_iter c (comps : Syntax.comp list) : bool =
   let snap = snapshot c in
+  (* the answer is this comprehension's own: one inside a source or a condition of it asks the
+     same of itself on the way, and neither is to disturb the other's *)
+  let outer = !iter_seen in
   iter_seen := false;
   (try push_frame c (); ignore (List.map (fun cp -> check_comp c cp) comps) with Error _ -> ());
+  let found = !iter_seen in
+  iter_seen := outer;
   restore c snap;
-  !iter_seen
+  found
 
 (* `[e for p in a if c for q in b]` as the loops it stands for, giving the array:
      var acc = []
@@ -1298,7 +1303,8 @@ and comp_loop l (body : Syntax.expr) (comps : Syntax.comp list) : Syntax.expr =
   let open Syntax in
   let acc = Printf.sprintf "__comp_%d_%d" l.line l.col in
   let e d = { d; loc = l } and st s = { s; sloc = l } in
-  let push = st (Expr (e (Call (e (Name "push"), [ { aname = None; amode = Some MMut; aexpr = e (Name acc); aloc = l };
+  (* the prelude's push, whatever the program calls push *)
+  let push = st (Expr (e (Call (e (Name "core!push"), [ { aname = None; amode = Some MMut; aexpr = e (Name acc); aloc = l };
                                                   { aname = None; amode = None; aexpr = body; aloc = body.loc } ])))) in
   let rec loops = function
     | [] -> push
@@ -1327,13 +1333,12 @@ and check_iter c (it : Syntax.expr) mode : titer * ty =
       (match repr te.ty with
        (* a comprehension over an Iter runs over the array of its values (a for loop asks for them
           one at a time instead: see the For statement) *)
-       | TNamed ("Iter", t :: _) ->
+       (* a comprehension over an Iter is written as the loops it stands for (comp_loop), which
+          comp_over_iter decides by coming here first: this only says that it met one *)
+       | TNamed ("Iter", _) ->
            iter_seen := true;
-           if mode = MMut then err "E0201" it.loc "the values of an Iter cannot be visited with mut: each is handed over as it is made";
            restore c snap;
-           let open Syntax in
-           let call = { d = Call ({ d = Name "collect"; loc = it.loc }, [ { aname = None; amode = None; aexpr = it; aloc = it.loc } ]); loc = it.loc } in
-           (IArray (infer c call, MBorrow), t)
+           err "E0204" it.loc "an Iter is asked for its values one at a time, by a for loop or by next"
        | TArray t -> (IArray ((if mode = MMut then as_mut_place te else te), mode), t)
        (* a Map is visited as its (key, value) pairs and a Set as its keys, both in insertion order
           (section 3.6): the loop runs over what the collection held when it started *)
@@ -2905,7 +2910,8 @@ and check_stmt c (s : Syntax.stmt) : tstmt =
         let name = Printf.sprintf "__iter_%d_%d" l.line l.col in
         let e d = { d; loc = it.loc } in
         let arm apat abody amust_leave = { apat; aguard = None; abody; arm_loc = l; amust_leave } in
-        let step = e (Call (e (Name "next"), [ { aname = None; amode = Some MMut; aexpr = e (Name name); aloc = it.loc } ])) in
+        (* the prelude's next, whatever the program calls next *)
+        let step = e (Call (e (Name "core!next"), [ { aname = None; amode = Some MMut; aexpr = e (Name name); aloc = it.loc } ])) in
         let loop =
           { s = While (e (Lit (LBool true)),
                        [ { s = Match (step, [ arm { p = PCtor ([ "Some" ], Some [ p ]); ploc_ = p.ploc_ } body false;
