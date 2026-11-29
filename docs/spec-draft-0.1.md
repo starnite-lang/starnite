@@ -1164,6 +1164,8 @@ The runtime option `STN_FREE_BUDGET=n` stops after `n` objects and resumes at th
 
 Status: Specified. Pass 12 places each boxed value on the stack, in a per-call region, or on the heap, using one escape analysis; the `local` mode lets a signature promise non-escape so callers can rely on it.
 
+Implemented so far, for closures and the cells of the variables they share (section 13.3): a function parameter of function type *stays* when the function only calls it or lends it to a parameter of a named function that stays; a closure written as an argument for such a parameter, a closure bound by `let` and a local function whose name is only called or lent that way, are built in the stack frame, and so is a cell that none of its capturing closures can outlive. A parameter of a function that yields escapes: it lives in the function's frame (section 10.6). Other boxed values, regions, allocator passing and the `local` keyword are not implemented yet.
+
 ### 10.1 Escape analysis
 
 Each boxed value in a function gets one of two marks: *stays* or *escapes*. A value escapes if any of these holds:
