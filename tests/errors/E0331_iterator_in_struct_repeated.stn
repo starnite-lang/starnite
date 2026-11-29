@@ -1,0 +1,9 @@
+# expect: E0331 8:5
+type Holder = struct(source: Iter[Int])
+fn count(n: Int) -> yield Int:
+    for i in 0..n:
+        yield i
+
+fn main() ! io:
+    var a = [Holder(count(3)); 2]
+    print(f"{next(mut a[0].source)} {next(mut a[1].source)}")

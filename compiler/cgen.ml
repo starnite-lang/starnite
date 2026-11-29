@@ -469,6 +469,13 @@ let holds_iter st (t : ty) : bool =
     | _ -> false in
   go t
 
+(* an operation that makes more than one of each element it is given, where an element holds an
+   iterator: each would be the same iterator *)
+let no_iter_copies st (t : ty) (what : string) =
+  if holds_iter st t then
+    raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
+      Printf.sprintf "%s would copy an iterator: a value of type %s holds one, and an iterator has one holder" what (show_ty t)))
+
 let dup_expr st t e =
   if not (needs_rc st t) then e
   else if (match repr t with TNamed ("Iter", _) -> false | _ -> true) && holds_iter st t then
@@ -1504,7 +1511,9 @@ and expr_at fc (e : texpr) : r =
        | TStr when view_source fc a && writes_nothing lo && writes_nothing hi ->
            { c = tmp fc t (Printf.sprintf "stn_str_view(%s, %s, %s, %s)" (sref fc av) lov hiv (loc_args e.l)); owned = false }
        | TStr -> { c = tmp fc t (Printf.sprintf "stn_str_slice(%s, %s, %s, %s)" (sref fc av) lov hiv (loc_args e.l)); owned = true }
-       | _ -> { c = tmp fc t (Printf.sprintf "stn_array_slice(%s, %s, %s, %s)" av lov hiv (loc_args e.l)); owned = true })
+       | at ->
+           no_iter_copies st at "a slice, which is a second array of the same elements,";
+           { c = tmp fc t (Printf.sprintf "stn_array_slice(%s, %s, %s, %s)" av lov hiv (loc_args e.l)); owned = true })
   | XTuple es ->
       let vs = List.map (fun x -> own fc (expr fc x) x.ty) es in
       let vs = List.map2 (fun v x -> tmp fc x.ty v) vs es in
@@ -5201,12 +5210,14 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
        | _ -> line fc "stn_array_clear(%s);" slot);
       unit_ ()
   | "extend@Array" ->
+      no_iter_copies st (elt ()) "extend, which copies the elements of its second array,";
       let fin = md 0 in
       let ys = b 1 in
       let lv = fin () in
       line fc "stn_array_extend(&%s, %s);" lv ys;
       unit_ ()
   | "filled@Int" ->
+      no_iter_copies st (elt ()) "filled, which makes an array of one value many times over,";
       let n = tmp fc (TInt IInt) (expr fc (arg 0).a).c in
       let x = b 1 in
       let xt = tmp fc (elt ()) x in
@@ -5216,6 +5227,7 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   | "repeat@Array" ->
       (* [x; n]: the element is evaluated first and owned while the count runs, which may
          replace the variable it was read from; the scope drops it once the copies are made *)
+      no_iter_copies st (elt ()) "[x; n], which makes an array of one value many times over,";
       let xt = o 0 in
       if rc fc (elt ()) then own_in fc xt (elt ());
       let n = tmp fc (TInt IInt) (expr fc (arg 1).a).c in
