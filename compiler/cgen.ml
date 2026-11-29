@@ -1028,6 +1028,9 @@ let pop fc =
 (* register an owned value to release when the innermost frame ends *)
 let own_in fc name t = match fc.frames with f :: _ -> f.owned <- (name, ts fc t) :: f.owned | [] -> assert false
 
+(* what a frame was to release is handed on: it is no longer the frame's *)
+let disown fc name = List.iter (fun (f : frame) -> f.owned <- List.filter (fun (n, _) -> n <> name) f.owned) fc.frames
+
 let tmp fc t init =
   let n = fresh fc.st "_t" in
   line fc "%s %s = %s;" (ct fc t) n init;
@@ -1857,19 +1860,24 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
   let needs = if List.length needs = List.length params then needs else List.map (fun _ -> false) params in
   let what = Printf.sprintf "a unique parameter of %s" callee in
   let soft = if List.length soft = List.length params then soft else List.map (fun _ -> None) params in
-  arg_strings fc
+  (* A value handed over to a take parameter is the statement's until every argument has been
+     evaluated: one that comes after it may fail, and the value is then released with the rest.
+     Once they all have been, it is the callee's. *)
+  let taken = ref [] in
+  let handed c t = (if rc fc t then (own_in fc c t; taken := c :: !taken)); `Arg c in
+  let strings = arg_strings fc
     (List.map2
        (fun (need, soft) (((m, pt), ta), later) ->
          match m with
          | MMut when need && not (match u_base ta.a with Some r -> Hashtbl.mem u_vars r.vid | None -> false) ->
              raise (Syntax.Error ("E0607", ta.a.l, Printf.sprintf
                "%s is 'mut ...: unique', and this may be shared: it must be a variable, or a place in one, whose value nothing else holds" what))
-         | MTake when need -> `Arg (u_argument ?soft fc ta.a what)
+         | MTake when need -> handed (u_argument ?soft fc ta.a what) ta.a.ty
          | MMut ->
              let finish = place_deferred_of_expr fc ta.a in
              hold_busy fc ta.a;
              `Addr (finish, ts fc ta.a.ty)
-         | MTake -> `Arg (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty))
+         | MTake -> handed (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty)) ta.a.ty
          | MBorrow ->
              let x = expr fc ta.a in
              let later_writes = List.exists (fun ((_, (la : targ))) -> la.amode = MMut || not (writes_nothing la.a)) later in
@@ -1881,7 +1889,9 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
                end else `Arg (tmp fc ta.a.ty x.c)
              end else `Arg (borrow fc x ta.a.ty))
        (List.combine needs soft)
-       (with_later (List.combine params targs)))
+       (with_later (List.combine params targs))) in
+  List.iter (disown fc) !taken;
+  strings
 
 and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
   let st = fc.st in
@@ -4400,9 +4410,17 @@ and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv l
   (* the variables of this function that the body names, each reached through its address *)
   let seen = Hashtbl.create 16 in
   let caught = ref [] in
+  let catch (v : var) =
+    if Hashtbl.mem fc.vars v.vid && not (Hashtbl.mem seen v.vid) then (Hashtbl.replace seen v.vid (); caught := v :: !caught) in
+  (* those it reads, those it only assigns to, whole or in part, and those its closures capture *)
   walk_texpr (fun (x : texpr) -> match x.e with
-      | XVar v when Hashtbl.mem fc.vars v.vid && not (Hashtbl.mem seen v.vid) -> Hashtbl.replace seen v.vid (); caught := v :: !caught
-      | _ -> ()) (fun _ -> ()) body;
+      | XVar v -> catch v
+      | XLambda lam -> List.iter catch lam.lcaps
+      | _ -> ())
+    (fun (s : tstmt) -> match s.st with
+       | SAssign (p, _) -> catch p.root
+       | SLocalFn (_, lam) -> List.iter catch lam.lcaps
+       | _ -> ()) body;
   let caught = List.rev !caught in
   let id = fresh st "_each" in
   let rt = ts fc fc.ret in
@@ -4562,10 +4580,17 @@ and fuse_args fc (u : string) (args : targ list) : lazy_arg list =
       | XCall (CFn (u2, tys2), args2, []) when not (env_on "STN_NO_FUSE") && fusable_fn fc.st u2 && not (List.mem u2 (u :: !inl_open @ !fuse_pending)) && only_looped_over () ->
           fuse_pending := u2 :: !fuse_pending;
           LGen { lu = u2; ltys = List.map (ts fc) tys2; largs = fuse_args fc u2 args2 }
+      (* each value is kept by this statement as soon as it is made: an argument after it that
+         fails leaves it to be released as any other. The loop takes it over below. *)
       | XLambda _ ->
           let c = tmp fc a.a.ty (own fc (expr fc a.a) a.a.ty) in
-          LCode (c, !last_closure, t)
-      | _ -> LVal (tmp fc a.a.ty (own fc (expr fc a.a) a.a.ty), t))
+          let code = !last_closure in
+          if rc fc a.a.ty then own_in fc c a.a.ty;
+          LCode (c, code, t)
+      | _ ->
+          let c = tmp fc a.a.ty (own fc (expr fc a.a) a.a.ty) in
+          if rc fc a.a.ty then own_in fc c a.a.ty;
+          LVal (c, t))
     tf.fparams args
 
 (* [held]: the values of the arguments are owned by the loop this one is written inside of, which
@@ -4585,16 +4610,14 @@ and fuse_loop ?(held = false) ?(convs = []) fc (g : lazy_gen) (p : tpat) (body :
     b.frames <- a.frames; b.ind <- a.ind; b.unique_arrays <- a.unique_arrays; b.loop_indices <- a.loop_indices;
     b.checked_ranges <- a.checked_ranges; b.unchecked_pops <- a.unchecked_pops in
   let owned = ref [] in
+  (* what the statement kept while the arguments were evaluated is now the parameter's *)
   let bind (pv : var) c t =
-    if not held then declare_var fg pv c
+    if not held then (disown fc c; declare_var fg pv c)
     else if movable_type st t then (declare_var fg pv c; line fg "%s" (moved_out st t c))
     else declare_var fg pv (if needs_rc st t then dup_expr st t c else c);
     owned := pv :: !owned in
-  (* what the calls inside this one were given is this loop's to release *)
-  let rec hold (a : lazy_arg) = match a with
-    | LGen lg -> List.iter (function LVal (c, t) | LCode (c, _, t) -> if needs_rc st t then own_in fc c t | LGen _ as x -> hold x) lg.largs
-    | _ -> () in
-  if not held then List.iter hold g.largs;
+  (* what the calls inside this one were given stays the statement's, which releases it when the
+     loop is over, whether or not the call it was for was reached *)
   List.iter2 (fun (pv : var) (a : lazy_arg) ->
       match a with
       | LGen lg -> Hashtbl.replace inl_lazy pv.vid lg

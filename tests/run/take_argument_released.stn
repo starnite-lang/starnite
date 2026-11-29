@@ -1,0 +1,28 @@
+# A value made for a take parameter is released when an argument after it fails (section 9.2):
+# it is the statement's until every argument has been evaluated, and only then the callee's. The
+# debug runtime checks at exit that nothing is left.
+type Bad = Bad(why: Str)
+
+fn plain(take a: Array[Str], n: Int) -> Str:
+    a[0] + f"{n}"
+
+fn keep(take a: Array[Str], n: Int) -> Array[Str]:
+    a
+
+fn bad(n: Int) -> Int ! Bad:
+    if n > 0:
+        fail(Bad(f"argument {n}"))
+    n
+
+fn main() ! io:
+    let suffix = "text that is long enough for a buffer of its own"
+    try:
+        let s = plain(["an array made for the call, " + suffix], bad(1))
+        print(s)
+    catch Bad(why):
+        print(f"caught {why}")
+    try:
+        var k = keep(["an array made for the call, " + suffix], bad(1))
+        print(f"{len(k)}")
+    catch Bad(why):
+        print(f"caught {why}")
