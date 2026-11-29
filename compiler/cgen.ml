@@ -106,6 +106,8 @@ let rec mangle_with (fine : bool) t =
   | TArray t -> "Arr_" ^ go t ^ "_E"
   | TTuple ts -> Printf.sprintf "Tup%d_%s_E" (List.length ts) (String.concat "_" (List.map go ts))
   | TNamed (n, []) -> mangle_name n
+  (* what an Iter can fail with is not part of what it is at run time *)
+  | TNamed ("Iter", t :: _) -> "Iter_" ^ go t ^ "_E"
   | TNamed (n, ts) -> mangle_name n ^ "_" ^ String.concat "_" (List.map go ts) ^ "_E"
   | TFn f -> if fine then "Fn" ^ fn_digest f else "Fn"
   | TErr _ -> "Err"
@@ -191,7 +193,7 @@ let rec size_of st t =
   | TFloat | TDur | TBytes -> 8
   | TF32 | TChar -> 4
   | TBool | TUnit | TNever -> 1
-  | TArray _ | TFn _ -> 8
+  | TArray _ | TFn _ | TNamed ("Iter", _) -> 8
   | TStr | TErr _ | TAny _ -> 16
   | TTuple ts -> List.fold_left (fun a t -> a + max 8 (size_of st t)) 0 ts
   | TNamed _ when is_struct st t -> List.fold_left (fun a (_, t) -> a + max 1 (size_of st t)) 0 (struct_fields st t)
@@ -229,7 +231,7 @@ let sig_can_fail_sg (sg : fsig) =
 let rec needs_rc st t =
   match repr t with
   | TStr | TArray _ | TFn _ | TErr _ | TAny _ -> true
-  | TNamed (("Map" | "Set"), _) -> true
+  | TNamed (("Map" | "Set" | "Iter"), _) -> true
   | TTuple ts -> List.exists (needs_rc st) ts
   | TNamed _ when is_struct st t -> List.exists (fun (_, t) -> needs_rc st t) (struct_fields st t)
   | TNamed _ when is_data st t -> layout st t = LBoxed || List.exists (fun (_, fs) -> List.exists (fun (_, t) -> needs_rc st t) fs) (variants st t)
@@ -247,6 +249,7 @@ let rec cty st t : string =
   | TArray _ -> "StnArray*"
   | TNamed (("Map" | "Set"), _) -> "StnMap*"
   | TFn _ -> "StnClosure*"
+  | TNamed ("Iter", _) -> "StnIter*"
   | TErr _ -> "StnError"
   | TTuple _ | TNamed _ | TAny _ -> ensure_type st t; "stn_" ^ mangle t
   | TParam p -> failwith ("cgen: type parameter " ^ p)
@@ -390,7 +393,7 @@ and dup_stmt st t e =
   match repr t with
   (* a Str is assigned its duplicate: the duplicate of a view is a buffer of its own *)
   | TStr -> Printf.sprintf "%s = stn_str_dup(%s);" e e
-  | TArray _ | TFn _ | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_dup(%s);" e
+  | TArray _ | TFn _ | TNamed (("Map" | "Set" | "Iter"), _) -> Printf.sprintf "stn_dup(%s);" e
   | TErr _ -> Printf.sprintf "stn_error_dup(%s);" e
   | _ -> ensure_type st t; Printf.sprintf "%s = dup_%s(%s);" e (mangle t) e
 
@@ -405,14 +408,86 @@ and drop_stmt st t e =
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_drop(%s, stn_map_release);" e
   | TFn _ -> Printf.sprintf "stn_closure_drop(%s);" e
+  | TNamed ("Iter", _) -> Printf.sprintf "stn_iter_drop(%s);" e
   | TErr _ -> Printf.sprintf "stn_error_drop(%s);" e
   | _ -> ensure_type st t; Printf.sprintf "drop_%s(%s);" (mangle t) e
 
+(* the statement whose code is being written, for an error about a copy it would make *)
+let stmt_loc : Syntax.loc option ref = ref None
+
+(* A for loop over a call of a yielding function that is in sight is written with the function's
+   body in place of the loop and the loop's body in place of its yield (section 10.6): no
+   iterator is made. [inl_ctx] is the function being written this way, if any: its label, and
+   what to write at its yield, given the value. [inl_stack] are the functions so written around
+   this point, which are not written into themselves. [inl_lazy] are parameters of such a
+   function that stand for a call written the same way where the function loops over them, and
+   [known_code] those that are a closure written at the call, by the name of its code. *)
+type inl = { ibrk : string; iyield : texpr -> unit }
+let inl_ctx : inl option ref = ref None
+let inl_stack : string list ref = ref []
+(* every function written in place around this point, the bodies of their loops included: the
+   variables of a function are named once, so it is not written inside itself there either *)
+let inl_open : string list ref = ref []
+type lazy_gen = { lu : string; ltys : ty list; largs : lazy_arg list }
+and lazy_arg = LVal of string * ty | LCode of string * string * ty | LGen of lazy_gen
+let inl_lazy : (int, lazy_gen) Hashtbl.t = Hashtbl.create 8
+let known_code : (int, string) Hashtbl.t = Hashtbl.create 8
+let last_closure : string ref = ref ""
+(* the calls of one chain that are to be written in place, while its arguments are evaluated *)
+let fuse_pending : string list ref = ref []
+
+(* A yielding function that yields from itself is run through as a plain function when a for
+   loop runs over a call of it: [each_names] are the instances compiled that way, [each_fn] the
+   code of the one being compiled, and [each_bodies] the code of loop bodies written as functions
+   for them to call, each with the type its enclosing function returns. *)
+let each_names : (string, unit) Hashtbl.t = Hashtbl.create 8
+let each_fn : Buffer.t option ref = ref None
+let each_bodies : (Buffer.t * ty) list ref = ref []
+
+(* the variable a for loop makes for the call of a yielding function it runs over: which function
+   that is, so that the loop asks it for its values by name and the C compiler can see into it *)
+let gen_known : (int, string) Hashtbl.t = Hashtbl.create 16
+
+(* whether a value of the type holds an iterator anywhere in it: such a value cannot have a second
+   holder either, or the two would advance one iterator between them *)
+let holds_iter st (t : ty) : bool =
+  let seen = Hashtbl.create 8 in
+  let rec go t =
+    match repr t with
+    | TNamed ("Iter", _) -> true
+    | TArray e -> go e
+    | TTuple ts -> List.exists go ts
+    | TNamed (("Map" | "Set"), args) -> List.exists go args
+    | TNamed _ as t when is_struct st t || is_data st t ->
+        let k = mangle t in
+        if Hashtbl.mem seen k then false
+        else begin
+          Hashtbl.replace seen k ();
+          if is_struct st t then List.exists (fun (_, ft) -> go ft) (struct_fields st t)
+          else List.exists (fun (_, fs) -> List.exists (fun (_, ft) -> go ft) fs) (variants st t)
+        end
+    | _ -> false in
+  go t
+
+(* an operation that makes more than one of each element it is given, where an element holds an
+   iterator: each would be the same iterator *)
+let no_iter_copies st (t : ty) (what : string) =
+  if holds_iter st t then
+    raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
+      Printf.sprintf "%s would copy an iterator: a value of type %s holds one, and an iterator has one holder" what (show_ty t)))
+
 let dup_expr st t e =
   if not (needs_rc st t) then e
+  else if (match repr t with TNamed ("Iter", _) -> false | _ -> true) && holds_iter st t then
+    raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
+      Printf.sprintf "a value that holds an iterator cannot be copied: this %s is used again after this, or is only lent. Hand it over at its last use, or take the iterator out of it" (show_ty t)))
   else
     match repr t with
     | TStr -> Printf.sprintf "stn_str_dup(%s)" e
+    (* two holders of one iterator would each see the other's values go missing *)
+    | TNamed ("Iter", _) ->
+        raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
+          "an iterator cannot be copied: it is used again after this, or it is a parameter that is only lent. Hand it over at its last use, declare the parameter 'take', or make a second iterator"))
     | TArray _ | TFn _ | TNamed (("Map" | "Set"), _) -> Printf.sprintf "(stn_dup(%s), %s)" e e
     | TErr _ -> Printf.sprintf "stn_error_dup(%s)" e
     | _ -> Printf.sprintf "dup_%s(%s)" (mangle t) e
@@ -470,7 +545,7 @@ let is_box st (t : ty) =
 let boxy st t = type_exists st (is_box st) t
 
 (* holds something that can run code or carry any value: what it is given it may keep *)
-let has_code st t = type_exists st (fun t -> match t with TFn _ | TAny _ | TErr _ -> true | _ -> false) t
+let has_code st t = type_exists st (fun t -> match t with TFn _ | TAny _ | TErr _ | TNamed ("Iter", _) -> true | _ -> false) t
 
 (* no block inside another: what a function given only this can leave shared is this alone *)
 let flat st t =
@@ -559,6 +634,10 @@ let rec deep_into st (t : ty) : string =
   name
 
 let deep_copy st (t : ty) (e : string) : string =
+  if holds_iter st t then
+    raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
+      Printf.sprintf "a value that holds an iterator cannot be copied, by copy() either: an iterator has one holder (%s)" (show_ty t)))
+  else
   if not (boxy st t) then dup_expr st t e
   else begin
     let into = deep_into st t in
@@ -650,6 +729,9 @@ let err_val st t e = Printf.sprintf "(((errbox_%s*)(%s).box)->value)" (mangle t)
 type vinfo = VDirect of string | VPtr of string | VCell of string * ty | VCap of string | VCapCell of string * ty
 
 type fkind = FScope | FStmt | FLoop | FTry of string * string | FFun
+  | FEach                     (* the body of a loop written as a function of its own, which a yielding function calls *)
+  | FGen of string            (* a yielding function written into the loop over it: the label after it *)
+  | FInl of string * string   (* the body of that loop, at a yield: the label after the function, and the one after this body *)
 
 type frame = { fk : fkind; mutable owned : (string * ty) list }
 
@@ -724,8 +806,210 @@ let u_reset () =
   Hashtbl.reset u_ahead; Hashtbl.reset u_decl_depth; u_depth := 0;
   Hashtbl.reset u_vars; Hashtbl.reset u_views; Hashtbl.reset u_home; Hashtbl.reset u_must; Hashtbl.reset u_dps_needs; Hashtbl.reset u_dps_soft; u_fresh := []; u_returns := false
 
+(* A function declared `-> yield T` is written as a resume function that stops at each yield and
+   is entered again at the label after it (section 10.6). Whatever it holds in a C local would be
+   lost between the two, so while its code is written every local it declares becomes a field of
+   the function's frame instead: the declaration is turned into an assignment here, and the name
+   is defined, around the function, to stand for the field. *)
+(* a switch of the tests: set, and not to nothing *)
+let env_on name = match Sys.getenv_opt name with None | Some "" -> false | Some _ -> true
+
+type gen = {
+  gbuf : Buffer.t;                          (* the code of the resume function *)
+  mutable gfields : (string * string) list; (* C type and name, last first *)
+  mutable gstates : int;                    (* yields so far *)
+  mutable grel : (int * string) list;       (* what to drop when released at each state *)
+}
+let gen_mode : gen option ref = ref None
+
+let gen_hoist (g : gen) (whole : string) : string =
+  let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
+  let keywords = [ "return"; "goto"; "case"; "else"; "do"; "break"; "continue"; "static"; "typedef"; "if"; "while"; "for"; "switch"; "sizeof"; "default"; "extern" ] in
+  ignore g;
+  (* one statement: a declaration at [i] of [s] becomes an assignment, or nothing *)
+  let one (s : string) : string =
+    let n = String.length s in
+    let decl i =
+      (* words and stars up to `=` or the end: all but the last word are the type *)
+      let p = ref i in
+      let word () = let a = !p in while !p < n && is_id s.[!p] do incr p done; String.sub s a (!p - a) in
+      let words = ref [] and stars_after = ref [] in
+      let go = ref true in
+      while !go do
+        let w = word () in
+        if w = "" then go := false
+        else begin
+          let st = ref 0 in
+          while !p < n && (s.[!p] = ' ' || s.[!p] = '*') do (if s.[!p] = '*' then incr st); incr p done;
+          words := w :: !words; stars_after := !st :: !stars_after
+        end
+      done;
+      match !words with
+      | name :: (_ :: _ as tyw) ->
+          let tyw = List.rev tyw and st = List.rev (List.tl !stars_after) in
+          let t = String.concat " " (List.map2 (fun w k -> w ^ String.make k '*') tyw st) in
+          let generated = name.[0] = '_' || String.exists (fun c -> c >= '0' && c <= '9') name in
+          let first = List.hd tyw in
+          if List.exists (fun w -> List.mem w keywords) (name :: tyw) || (first.[0] >= '0' && first.[0] <= '9') || not generated then None
+          else if !p = n then Some (t, name, `Bare)
+          else if !p + 1 < n && s.[!p] = '=' && s.[!p + 1] <> '=' then Some (t, name, `Init (!p + 1))
+          else None
+      | _ -> None in
+    (* the declaration is marked, not yet decided: \001 type \002 name \003 for one with a
+       value, \004 for one without, and \005 where a value in braces would need its type *)
+    let rewrite i prefix =
+      match decl i with
+      | None -> s
+      | Some (t, name, `Bare) -> Printf.sprintf "%s\001%s\002%s\004" prefix t name
+      | Some (t, name, `Init j) ->
+          let k = ref j in
+          while !k < n && s.[!k] = ' ' do incr k done;
+          let cast = if !k < n && s.[!k] = '{' then "\005" else "" in
+          Printf.sprintf "%s\001%s\002%s\003 = %s%s" prefix t name cast (String.sub s !k (n - !k)) in
+    if n > 5 && String.sub s 0 5 = "for (" then rewrite 5 "for (" else rewrite 0 "" in
+  (* the statements of the line: cut at each `;` outside brackets, braces and literals *)
+  let n = String.length whole in
+  let out = Buffer.create (n + 16) in
+  let start = ref 0 and depth = ref 0 and i = ref 0 in
+  let flush upto with_semi =
+    let seg = String.sub whole !start (upto - !start) in
+    let lead = ref 0 in
+    while !lead < String.length seg && seg.[!lead] = ' ' do incr lead done;
+    let body = String.sub seg !lead (String.length seg - !lead) in
+    Buffer.add_string out (String.sub seg 0 !lead);
+    Buffer.add_string out (one body);
+    if with_semi then Buffer.add_char out ';' in
+  while !i < n do
+    (match whole.[!i] with
+     | '"' | '\'' as q ->
+         incr i;
+         while !i < n && whole.[!i] <> q do (if whole.[!i] = '\\' then incr i); incr i done
+     | '(' | '[' | '{' -> incr depth
+     | ')' | ']' | '}' -> decr depth
+     | ';' when !depth = 0 -> flush !i true; start := !i + 1
+     | _ -> ());
+    incr i
+  done;
+  if !start < n then flush n false;
+  Buffer.contents out
+
+(* Which of the marked locals must be fields of the frame, and the code with each declaration
+   written as what it turned out to be. A local can stay a local of the resume function when no
+   value of it is needed after a stop. That holds when it is declared once, nothing that is
+   dropped on release names it, no yield lies between its declaration and its last use, and no
+   loop whose body does not hold its declaration holds both a use of it and a yield: every way from a
+   yield to a use then goes through the declaration again. [always] are fields whatever is found. *)
+let gen_settle (g : gen) (body : string) (always : string list) : string * (string * string) list =
+  let n = String.length body in
+  let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
+  (* declarations: name -> (type, position) list; uses: name -> positions *)
+  let decls : (string, (string * int) list) Hashtbl.t = Hashtbl.create 64 in
+  let uses : (string, int list) Hashtbl.t = Hashtbl.create 64 in
+  let yields = ref [] and loops = ref [] in
+  let add tbl k v = Hashtbl.replace tbl k (v :: (try Hashtbl.find tbl k with Not_found -> [])) in
+  let close_of i =   (* the brace that closes the first one opened at or after i *)
+    let d = ref 0 and j = ref i and res = ref n and fin = ref false in
+    while not !fin && !j < n do
+      (match body.[!j] with
+       | '"' | '\'' as q -> incr j; while !j < n && body.[!j] <> q do (if body.[!j] = '\\' then incr j); incr j done
+       | '{' -> incr d
+       | '}' -> decr d; if !d = 0 then (res := !j; fin := true)
+       | _ -> ());
+      incr j
+    done; !res in
+  let i = ref 0 in
+  while !i < n do
+    let c = body.[!i] in
+    if c = '\001' then begin
+      let a = !i + 1 in
+      let m = String.index_from body a '\002' in
+      let e = ref (m + 1) in
+      while body.[!e] <> '\003' && body.[!e] <> '\004' do incr e done;
+      add decls (String.sub body (m + 1) (!e - m - 1)) (String.sub body a (m - a), !i);
+      i := !e + 1
+    end
+    else if c = '"' || c = '\'' then begin
+      incr i; while !i < n && body.[!i] <> c do (if body.[!i] = '\\' then incr i); incr i done; incr i
+    end
+    else if is_id c && (!i = 0 || not (is_id body.[!i - 1])) then begin
+      let a = !i in
+      while !i < n && is_id body.[!i] do incr i done;
+      let w = String.sub body a (!i - a) in
+      if w = "for" || w = "while" || w = "do" then begin
+        (* where the body opens: past the bracketed head, at the first brace *)
+        let j = ref !i and d = ref 0 and fin = ref false in
+        while not !fin && !j < n do
+          (match body.[!j] with
+           | '(' -> incr d
+           | ')' -> decr d
+           | '{' when !d = 0 -> fin := true
+           | _ -> ());
+          if not !fin then incr j
+        done;
+        loops := (a, !j, close_of !j) :: !loops
+      end
+      else if String.length w > 2 && w.[0] = '_' && w.[1] = 'y' && !i < n && body.[!i] = ':' then yields := a :: !yields
+      else add uses w a
+    end
+    else incr i
+  done;
+  let dropped = String.concat "\n" (List.map snd g.grel) in
+  let named_in text w =
+    let lw = String.length w and lt = String.length text in
+    let rec at k = k + lw <= lt && ((String.sub text k lw = w && (k = 0 || not (is_id text.[k - 1])) && (k + lw = lt || not (is_id text.[k + lw]))) || at (k + 1)) in
+    at 0 in
+  let strip_const t = if String.length t > 6 && String.sub t 0 6 = "const " then String.sub t 6 (String.length t - 6) else t in
+  let field : (string, string) Hashtbl.t = Hashtbl.create 64 in
+  let order = ref [] in
+  Hashtbl.iter (fun name ds ->
+      let us = try Hashtbl.find uses name with Not_found -> [] in
+      let keep_local =
+        match ds with
+        | [ (_, d) ] ->
+            (* STN_GEN_ALL keeps every local in the frame: what the tests compare this pass with *)
+            not (env_on "STN_GEN_ALL")
+            && (not (List.mem name always)) && (not (named_in dropped name))
+            (* a short Str holds its bytes in itself: a pointer to them, which the runtime gives
+               out for one whose address it is handed, must find them where they were *)
+            && not (strip_const (fst (List.hd ds)) = "StnStr" && List.exists (fun u -> u > 0 && body.[u - 1] = '&') us)
+            && List.for_all (fun u -> u > d) us
+            && (let last = List.fold_left max d us in not (List.exists (fun y -> y > d && y < last) !yields))
+            (* a loop whose body does not hold the declaration: its head is run again after the body *)
+            && not (List.exists (fun (a, o, e) -> not (d > o && d < e) && e > d && List.exists (fun u -> u > a && u < e) us && List.exists (fun y -> y > o && y < e) !yields) !loops)
+        | _ -> false in
+      if not keep_local then begin
+        let t = fst (List.hd ds) in
+        (* a constant local is a field that is assigned once *)
+        let t = if String.length t > 6 && String.sub t 0 6 = "const " && not (String.contains t '*') then String.sub t 6 (String.length t - 6) else t in
+        Hashtbl.replace field name t;
+        order := (snd (List.hd (List.rev ds)), t, name) :: !order
+      end) decls;
+  (* the code, with each mark written out *)
+  let out = Buffer.create n in
+  let i = ref 0 in
+  let last_type = ref "" and last_field = ref false in
+  while !i < n do
+    (match body.[!i] with
+     | '\001' ->
+         let a = !i + 1 in
+         let m = String.index_from body a '\002' in
+         let e = ref (m + 1) in
+         while body.[!e] <> '\003' && body.[!e] <> '\004' do incr e done;
+         let t = String.sub body a (m - a) and name = String.sub body (m + 1) (!e - m - 1) in
+         let is_field = Hashtbl.mem field name in
+         last_type := (if is_field then Hashtbl.find field name else t); last_field := is_field;
+         if body.[!e] = '\004' then (if not is_field then (Buffer.add_string out t; Buffer.add_char out ' '; Buffer.add_string out name))
+         else (if not is_field then (Buffer.add_string out t; Buffer.add_char out ' '); Buffer.add_string out name);
+         i := !e
+     | '\005' -> if !last_field then (Buffer.add_char out '('; Buffer.add_string out !last_type; Buffer.add_char out ')')
+     | c -> Buffer.add_char out c);
+    incr i
+  done;
+  (Buffer.contents out, List.map (fun (_, t, nme) -> (t, nme)) (List.sort compare !order))
+
 let line fc fmt =
   Printf.ksprintf (fun s ->
+      let s = match !gen_mode with Some g when g.gbuf == fc.b -> gen_hoist g s | _ -> s in
       (* a profiled build gives each line of C the line of the statement it came from, which is
          how a count of copies finds its place in the program *)
       (if fc.st.profile then
@@ -750,6 +1034,9 @@ let pop fc =
 
 (* register an owned value to release when the innermost frame ends *)
 let own_in fc name t = match fc.frames with f :: _ -> f.owned <- (name, ts fc t) :: f.owned | [] -> assert false
+
+(* what a frame was to release is handed on: it is no longer the frame's *)
+let disown fc name = List.iter (fun (f : frame) -> f.owned <- List.filter (fun (n, _) -> n <> name) f.owned) fc.frames
 
 let tmp fc t init =
   let n = fresh fc.st "_t" in
@@ -858,16 +1145,24 @@ let drop_until fc stop =
   go fc.frames
 
 (* propagate a failure held in [e]: to the nearest try, or out of the function *)
+(* the labels of the frames that catch what a function written in place of a loop fails with,
+   while the body of that loop is written: a failure of the body is not the function's *)
+let try_skip : string list ref = ref []
+
 let propagate fc (e : string) =
   let rec find = function
     | [] -> None
-    | { fk = FTry (lbl, ev); _ } :: _ -> Some (lbl, ev)
+    | { fk = FTry (lbl, ev); _ } :: _ when not (List.mem lbl !try_skip) -> Some (lbl, ev)
     | _ :: rest -> find rest
   in
   match find fc.frames with
   | Some (lbl, ev) ->
-      drop_until fc (fun f -> match f.fk with FTry _ -> true | _ -> false);
+      drop_until fc (fun f -> match f.fk with FTry (l, _) -> not (List.mem l !try_skip) | _ -> false);
       line fc "%s = %s; goto %s;" ev e lbl
+  | None when (match !gen_mode with Some g -> g.gbuf == fc.b | None -> false) ->
+      (* a function that yields fails where its value was asked for, and has no more *)
+      drop_until fc (fun _ -> false);
+      line fc "stn_iter_err = %s; _f->h.state = -1; return 3;" e
   | None ->
       drop_until fc (fun _ -> false);
       if fc.can_fail then line fc "*_err = %s; return 1;" e
@@ -883,16 +1178,29 @@ let apply_convs fc convs e =
       ignore (err_id fc.st target);
       let fn = !request_instance fc.st cv.cfn [] in
       let v = fresh fc.st "_cv" in
+      (* `from` is handed the error where it is unless it takes it over: the error is released
+         after the call either way, and a count raised for a parameter that is only read would
+         never be lowered *)
+      let takes = match Hashtbl.find_opt fc.st.prog.fns cv.cfn with
+        | Some tf -> (match tf.fsig.sparams with (MTake, _, _, _) :: _ -> not (Hashtbl.mem fc.st.demoted (cv.cfn, 0)) | _ -> false)
+        | None -> false in
+      let arg = if takes then dup_expr fc.st from (err_val fc.st from e) else err_val fc.st from e in
       line fc "if (%s.type_id == %d) { %s %s = %s(%s); stn_error_drop(%s); %s = errmake_%s(%s); }" e fid (cty fc.st target) v fn
-        (dup_expr fc.st from (err_val fc.st from e)) e e (mangle target) v)
+        arg e e (mangle target) v)
     convs
 
 (* ---------- signatures ---------- *)
 
-let is_poly_param t = match repr t with TFn f -> f.feff.poly | _ -> false
+(* a function, or an iterator, that fails with whatever the caller's does *)
+let is_poly_param t = match repr t with
+  | TFn f -> f.feff.poly
+  | TNamed ("Iter", [ _; e ]) -> (match repr e with TNamed ("#AnyErr", []) -> true | _ -> false)
+  | _ -> false
 
+(* a call of a function that yields only makes its iterator: it is asking that for a value that can fail *)
 let sig_can_fail (sg : fsig) =
-  sg.seff.errs <> [] || List.exists (fun (_, _, t, _) -> is_poly_param t) sg.sparams
+  (not (List.mem "yield" sg.smods))
+  && (sg.seff.errs <> [] || List.exists (fun (_, _, t, _) -> is_poly_param t) sg.sparams)
 
 let fn_can_fail_ty (f : fnty) = f.feff.errs <> [] || f.feff.poly
 
@@ -1057,7 +1365,7 @@ let note fc (at : Syntax.loc * string) =
   let st = fc.st in
   if !(st.marking) then begin
     st.cur := at;
-    st.marks := (fc.b, Buffer.length fc.b, fst at, snd at, List.exists (fun (f : frame) -> f.fk = FLoop) fc.frames) :: !(st.marks)
+    st.marks := (fc.b, Buffer.length fc.b, fst at, snd at, List.exists (fun (f : frame) -> match f.fk with FLoop | FInl _ -> true | _ -> false) fc.frames) :: !(st.marks)
   end
 
 (* what an expression is, in an error about the code it became *)
@@ -1203,7 +1511,9 @@ and expr_at fc (e : texpr) : r =
        | TStr when view_source fc a && writes_nothing lo && writes_nothing hi ->
            { c = tmp fc t (Printf.sprintf "stn_str_view(%s, %s, %s, %s)" (sref fc av) lov hiv (loc_args e.l)); owned = false }
        | TStr -> { c = tmp fc t (Printf.sprintf "stn_str_slice(%s, %s, %s, %s)" (sref fc av) lov hiv (loc_args e.l)); owned = true }
-       | _ -> { c = tmp fc t (Printf.sprintf "stn_array_slice(%s, %s, %s, %s)" av lov hiv (loc_args e.l)); owned = true })
+       | at ->
+           no_iter_copies st at "a slice, which is a second array of the same elements,";
+           { c = tmp fc t (Printf.sprintf "stn_array_slice(%s, %s, %s, %s)" av lov hiv (loc_args e.l)); owned = true })
   | XTuple es ->
       let vs = List.map (fun x -> own fc (expr fc x) x.ty) es in
       let vs = List.map2 (fun v x -> tmp fc x.ty v) vs es in
@@ -1452,7 +1762,7 @@ and construct fc t i (vals : string list) : r =
         let outside_loop tok =
           let rec go = function
             | [] -> true
-            | (f : frame) :: rest -> if List.exists (fun (o, _) -> o = tok) f.owned then true else if f.fk = FLoop then false else go rest in
+            | (f : frame) :: rest -> if List.exists (fun (o, _) -> o = tok) f.owned then true else if (match f.fk with FLoop | FInl _ | FEach -> true | _ -> false) then false else go rest in
           go fc.frames in
         (match List.find_opt (fun (tok, m, b) -> m = mangle t && b == fc.b && outside_loop tok) !(st.reuse) with
          | Some (tok, _, _) ->
@@ -1559,19 +1869,24 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
   let needs = if List.length needs = List.length params then needs else List.map (fun _ -> false) params in
   let what = Printf.sprintf "a unique parameter of %s" callee in
   let soft = if List.length soft = List.length params then soft else List.map (fun _ -> None) params in
-  arg_strings fc
+  (* A value handed over to a take parameter is the statement's until every argument has been
+     evaluated: one that comes after it may fail, and the value is then released with the rest.
+     Once they all have been, it is the callee's. *)
+  let taken = ref [] in
+  let handed c t = (if rc fc t then (own_in fc c t; taken := c :: !taken)); `Arg c in
+  let strings = arg_strings fc
     (List.map2
        (fun (need, soft) (((m, pt), ta), later) ->
          match m with
          | MMut when need && not (match u_base ta.a with Some r -> Hashtbl.mem u_vars r.vid | None -> false) ->
              raise (Syntax.Error ("E0607", ta.a.l, Printf.sprintf
                "%s is 'mut ...: unique', and this may be shared: it must be a variable, or a place in one, whose value nothing else holds" what))
-         | MTake when need -> `Arg (u_argument ?soft fc ta.a what)
+         | MTake when need -> handed (u_argument ?soft fc ta.a what) ta.a.ty
          | MMut ->
              let finish = place_deferred_of_expr fc ta.a in
              hold_busy fc ta.a;
              `Addr (finish, ts fc ta.a.ty)
-         | MTake -> `Arg (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty))
+         | MTake -> handed (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty)) ta.a.ty
          | MBorrow ->
              let x = expr fc ta.a in
              let later_writes = List.exists (fun ((_, (la : targ))) -> la.amode = MMut || not (writes_nothing la.a)) later in
@@ -1583,7 +1898,9 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
                end else `Arg (tmp fc ta.a.ty x.c)
              end else `Arg (borrow fc x ta.a.ty))
        (List.combine needs soft)
-       (with_later (List.combine params targs)))
+       (with_later (List.combine params targs))) in
+  List.iter (disown fc) !taken;
+  strings
 
 and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
   let st = fc.st in
@@ -1636,7 +1953,10 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
       line fc "%s %s; StnError %s;" (ct fc t) res ev;
       let sigc = Printf.sprintf "uint8_t (*)(StnClosure*, %s*, StnError*%s)" (ct fc t)
           (String.concat "" (List.map (fun (m, pt) -> ", " ^ (match m with MMut -> ct fc pt ^ "*" | _ -> ct fc pt)) ps)) in
-      line fc "if (__builtin_expect(((%s)%s->code)(%s, &%s, &%s%s), 0)) {" sigc fv fv res ev
+      let code = match f.e with
+        | XVar v when Hashtbl.mem known_code v.vid -> Hashtbl.find known_code v.vid
+        | _ -> Printf.sprintf "((%s)%s->code)" sigc fv in
+      line fc "if (__builtin_expect(%s(%s, &%s, &%s%s), 0)) {" code fv res ev
         (String.concat "" (List.map (fun a -> ", " ^ a) avs));
       fc.ind <- fc.ind + 1;
       apply_convs fc convs ev;
@@ -1745,7 +2065,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
      that; main calls it through an entry that is hot and never inlined, where it is inlined *)
   let name =
     let is_main = match st.prog.main with Some m -> m = uname | None -> false in
-    if !(st.in_main) && sg.slend = None && not is_main && loops st uname then begin
+    if !(st.in_main) && sg.slend = None && not (List.mem "yield" sg.smods) && not is_main && loops st uname then begin
       if not (Hashtbl.mem st.entries name) then Hashtbl.replace st.entries name ("", "");
       entry_name name
     end else name in
@@ -2591,6 +2911,7 @@ and match_ ?tail fc t (s : texpr) arms : r =
 and closure fc (lam : lambda) : string =
   let st = fc.st in
   let name = fresh st ("clo_" ^ c_ident lam.lname ^ "_") in
+  last_closure := name ^ "_code";
   let ft = { lam.lfn with fps = List.map (fun (m, t) -> (m, ts fc t)) lam.lfn.fps; fret = ts fc lam.lfn.fret } in
   let caps = lam.lcaps in
   let cap_field (v : var) = Printf.sprintf "c%d_%s" v.vid (c_ident v.vname) in
@@ -3154,7 +3475,7 @@ and walk_texpr (fe : texpr -> unit) (fs : tstmt -> unit) (e : texpr) =
     | SWhile (c, b) -> we c; we b
     | SFor (_, it, b) -> wit it; we b
     | SLocalFn (_, lam) -> we lam.lbody
-    | SLend e -> we e
+    | SLend e | SYield e -> we e
   in
   fe e;
   match e.e with
@@ -3424,7 +3745,7 @@ and hoistable (v : var) (body : texpr list) : bool option =
       | SBreak | SContinue -> ()
       | SWhile (c, b) -> visit_child c; visit_child b
       | SFor (_, it, b) -> wit it; visit_child b
-      | SLend e -> visit_child e
+      | SLend e | SYield e -> visit_child e
       | SLocalFn (_, lam) ->
           if List.exists (fun (c : var) -> c.vid = v.vid) lam.lcaps then good := false;
           visit_child lam.lbody
@@ -3494,7 +3815,7 @@ and moves fc (e : texpr) (v : var) =
 and movable_type st (t : ty) : bool =
   let rec part t =
     match repr t with
-    | TStr | TArray _ | TNamed (("Map" | "Set"), _) -> true
+    | TStr | TArray _ | TNamed (("Map" | "Set" | "Iter"), _) -> true
     | TTuple ts -> List.for_all part ts
     | TNamed _ as t when is_struct st t -> List.for_all (fun (_, ft) -> part ft) (struct_fields st t)
     | TNamed _ as t when is_data st t ->
@@ -3800,7 +4121,7 @@ and u_scan fc ~(deep : bool) ?(stmt : tstmt option) ?(own = true) (top : texpr o
           then (Hashtbl.replace u_vars v.vid (); Hashtbl.replace u_ahead v.vid ())
           else Hashtbl.remove u_vars v.vid
         end
-    | SLet (_, e) | SReturn e | SAssertFails (_, e) | SLend e -> go true e
+    | SLet (_, e) | SReturn e | SAssertFails (_, e) | SLend e | SYield e -> go true e
     | SExpr e | SAssert (e, _) | SCheck e -> go false e
     | SAssign (p, e) ->
         Option.iter (go true) p.via;
@@ -3927,6 +4248,7 @@ and note_moves st (owned_params : var list) (body : texpr) =
     | SReturn e -> Hashtbl.replace returns stmt ctx; w e
     | SExpr e | SAssert (e, _) | SAssertFails (_, e) | SCheck e -> w e
     | SLend e -> pin e; w e
+    | SYield e -> w e
     | SAssign (p, e) ->
         Option.iter w p.via;
         List.iter (function PIndex i -> w i | _ -> ()) p.path;
@@ -4054,7 +4376,334 @@ and array_reduction fc p src body =
       Some (`Sum, lhs, array, add.l)
   | _ -> None
 
+(* a yielding function that can be run through as a plain one: no mut parameter, not a cell *)
+and each_callee st (u : string) : bool =
+  match Hashtbl.find_opt st.prog.fns u with
+  | Some tf -> List.mem "yield" tf.fsig.smods && List.for_all (fun (m, _, _, _) -> m <> MMut) tf.fsig.sparams
+               && List.for_all (fun (v : var) -> not v.vcell) tf.fparams
+  | None -> false
+
+(* the instance of a yielding function that is run through as a plain function *)
+and each_instance st (u : string) (tys : ty list) : string =
+  let cname = inst_name u tys ^ "__each" in
+  if not (Hashtbl.mem st.instances cname) then begin
+    Hashtbl.replace st.instances cname ();
+    Hashtbl.replace each_names cname ();
+    Queue.add (cname, u, tys) st.queue
+  end;
+  cname
+
+(* Whether the loop over a call of [u] is written as a call that runs [u] through, its body a
+   function of its own. This is for a function that yields from itself, which is neither written
+   in place nor cheap as an iterator: every value of an iterator comes up through as many
+   functions as the value is deep. The body must be one that can be a function: it does not
+   yield, and it returns from the function around it only where that is a plain return. *)
+and each_wanted fc (u : string) (tys : ty list) (wb : texpr) : bool =
+  let st = fc.st in
+  (not (env_on "STN_NO_EACH")) && !inl_ctx = None && each_callee st u
+  && (let tys = List.map (ts fc) tys in reaches st (u, tys) (inst_name u tys))
+  && (match for_parts wb with
+      | Some (_, body) ->
+          let yields = ref false and returns = ref false in
+          walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with SYield _ -> yields := true | SReturn _ -> returns := true | _ -> ()) body;
+          let plain = !(st.dps) = None && (match !gen_mode with Some g -> g.gbuf != fc.b | None -> true)
+                      && (match !each_fn with Some b -> b != fc.b | None -> true) && not (List.exists (fun (b, _) -> b == fc.b) !each_bodies) in
+          (not !yields) && ((not !returns) || plain) && fc.lend = None
+      | None -> false)
+
+and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv list) (p : tpat) (body : texpr) =
+  let st = fc.st in
+  let tf = Hashtbl.find st.prog.fns u in
+  let sub = List.combine (List.map fst tf.fsig.stparams) tys in
+  let item_ty = match repr (subst sub tf.fsig.sret) with TNamed ("Iter", t :: _) -> t | _ -> assert false in
+  (* the variables of this function that the body names, each reached through its address *)
+  let seen = Hashtbl.create 16 in
+  let caught = ref [] in
+  let catch (v : var) =
+    if Hashtbl.mem fc.vars v.vid && not (Hashtbl.mem seen v.vid) then (Hashtbl.replace seen v.vid (); caught := v :: !caught) in
+  (* those it reads, those it only assigns to, whole or in part, and those its closures capture *)
+  walk_texpr (fun (x : texpr) -> match x.e with
+      | XVar v -> catch v
+      | XLambda lam -> List.iter catch lam.lcaps
+      | _ -> ())
+    (fun (s : tstmt) -> match s.st with
+       | SAssign (p, _) -> catch p.root
+       | SLocalFn (_, lam) -> List.iter catch lam.lcaps
+       | _ -> ()) body;
+  let caught = List.rev !caught in
+  let id = fresh st "_each" in
+  let rt = ts fc fc.ret in
+  let returns = ref false in
+  walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with SReturn _ -> returns := true | _ -> ()) body;
+  (* where the body leaves the value of a return from the function around it *)
+  let has_ret = !returns && (match repr rt with TUnit | TNever -> false | _ -> true) in
+  let fields = List.mapi (fun i (v : var) ->
+      let f = Printf.sprintf "f%d" i in
+      let t = ts fc v.vty in
+      match Hashtbl.find fc.vars v.vid with
+      | VDirect n -> (Printf.sprintf "%s* %s;" (cty st t) f, "&" ^ n, VPtr ("_e->" ^ f), v)
+      | VPtr n -> (Printf.sprintf "%s* %s;" (cty st t) f, n, VPtr ("_e->" ^ f), v)
+      | VCap n -> (Printf.sprintf "%s* %s;" (cty st t) f, "&(" ^ n ^ ")", VPtr ("_e->" ^ f), v)
+      | VCell (n, ct_) | VCapCell (n, ct_) -> (Printf.sprintf "%s** %s;" (cell_type st ct_) f, "&(" ^ n ^ ")", VCell ("(*_e->" ^ f ^ ")", ct_), v))
+      caught in
+  (* among the types, since in a function that yields it may be kept in the frame *)
+  pr st.typedefs "struct env%s { %s %s int _unused; };\n" id
+    (String.concat " " (List.map (fun (d, _, _, _) -> d) fields)) (if has_ret then cty st rt ^ "* ret;" else "");
+  pr st.protos "static uint8_t body%s(void* _envv, void* _itemv, StnError* _err);\n" id;
+  (* the body, as a function *)
+  let b = Buffer.create 1024 in
+  let fb = { fc with b; ind = 1; frames = []; can_fail = true; vars = Hashtbl.create 16; self_struct = None; cached = Hashtbl.create 4;
+             natural_max = Hashtbl.create 4; unique_arrays = []; loop_indices = []; checked_ranges = []; unchecked_pops = []; lend = None } in
+  List.iter (fun (_, _, bind, (v : var)) -> Hashtbl.replace fb.vars v.vid bind) fields;
+  pr b "static uint8_t body%s(void* _envv, void* _itemv, StnError* _err) {\n" id;
+  pr b "  struct env%s* _e = (struct env%s*)_envv; (void)_e; (void)_err;\n" id id;
+  let saved_ctx = !inl_ctx and saved_skip = !try_skip and saved_bodies = !each_bodies in
+  inl_ctx := None; try_skip := []; each_bodies := (b, fc.ret) :: saved_bodies;
+  push fb FEach;
+  let item = fresh st "_item" in
+  line fb "%s %s = *(%s*)_itemv;" (cty st item_ty) item (cty st item_ty);
+  if needs_rc st item_ty then own_in fb item item_ty;
+  let _, binds = pat_test fb item_ty p item in
+  bind_pattern fb binds;
+  push fb FScope;
+  discard fb body;
+  pop fb;
+  pop fb;
+  line fb "return 0;";
+  pr b "}\n\n";
+  inl_ctx := saved_ctx; try_skip := saved_skip; each_bodies := saved_bodies;
+  Buffer.add_buffer st.funcs b;
+  (* the call *)
+  let ps = List.mapi (fun i (m, _, t, _) -> ((if Hashtbl.mem st.demoted (u, i) then MBorrow else m), subst sub t)) tf.fsig.sparams in
+  let avs = args_c fc ps args in
+  let env = fresh st "_env" and ev = fresh st "_ee" and r = fresh st "_er" and rv = fresh st "_rv" in
+  if has_ret then line fc "%s %s;" (cty st rt) rv;
+  line fc "struct env%s %s = { %s%s 0 };" id env
+    (String.concat "" (List.map (fun (_, init, _, _) -> init ^ ", ") fields)) (if has_ret then "&" ^ rv ^ "," else "");
+  line fc "StnError %s;" ev;
+  line fc "uint8_t %s = %s(%sbody%s, &%s, &%s);" r (each_instance st u tys) (String.concat "" (List.map (fun a -> a ^ ", ") avs)) id env ev;
+  line fc "if (__builtin_expect(%s == 1, 0)) {" r;
+  fc.ind <- fc.ind + 1;
+  apply_convs fc convs ev;
+  propagate fc ev;
+  fc.ind <- fc.ind - 1;
+  line fc "}";
+  if !returns then begin
+    line fc "if (%s == 3) {" r;
+    fc.ind <- fc.ind + 1;
+    drop_until fc (fun _ -> false);
+    (if fc.can_fail then (if has_ret then line fc "*_out = %s;" rv; line fc "return 0;")
+     else if has_ret then line fc "return %s;" rv
+     else line fc "return (StnUnit){0};");
+    fc.ind <- fc.ind - 1;
+    line fc "}"
+  end
+
+(* `for x in e: yield x`, which is what `yield from e` stands for: the loop variable, if the loop
+   over an Iter that [wb] is the body of does nothing but yield it *)
+and hands_on_var (wb : texpr) : var option =
+  let rec strip (e : texpr) =
+    match e.e with
+    | XBlock ([ { st = SExpr x; _ } ], { e = XLit LUnit; _ }) -> strip x
+    | XBlock ([], x) -> strip x
+    | _ -> e in
+  match for_parts wb with
+  | Some (TPVar pv, body) -> (
+      match (strip body).e with
+      | XBlock ([ { st = SYield { e = XVar v; _ }; _ } ], _) when v.vid = pv.vid -> Some pv
+      | _ -> None)
+  | _ -> None
+
+(* whether a function hands on the values of another iterator anywhere: its resume can then
+   answer that it has, which only stn_iter_next understands *)
+and hands_on (body : texpr) : bool =
+  let found = ref false in
+  walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with
+      | SExpr { e = XBlock ([ { st = SVar (iv, _); _ }; { st = SWhile (_, wb); _ } ], _); _ }
+        when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && hands_on_var wb <> None -> found := true
+      | _ -> ()) body;
+  !found
+
+(* the pattern and the body of the loop that `for p in e: body` over an Iter stands for *)
+and for_convs (wb : texpr) : conv list =
+  let rec strip (e : texpr) =
+    match e.e with
+    | XBlock ([ { st = SExpr x; _ } ], { e = XLit LUnit; _ }) -> strip x
+    | XBlock ([], x) -> strip x
+    | _ -> e in
+  match (strip wb).e with
+  | XMatch ({ e = XCall (CBuiltin ("next@Iter", _), _, convs); _ }, _) -> convs
+  | _ -> []
+
+and for_parts (wb : texpr) : (tpat * texpr) option =
+  let rec strip (e : texpr) =
+    match e.e with
+    | XBlock ([ { st = SExpr x; _ } ], { e = XLit LUnit; _ }) -> strip x
+    | XBlock ([], x) -> strip x
+    | _ -> e in
+  match (strip wb).e with
+  | XMatch ({ e = XCall (CBuiltin ("next@Iter", _), _, _); _ }, [ { pat = TPVariant (_, _, 1, [ p ]); guard = None; body }; _ ]) -> Some (p, body)
+  | _ -> None
+
+(* What a loop over [src] can be written from: a call of a yielding function with up to three yields
+   that is not being written into itself, or a parameter that stands for such a call. None when an
+   iterator has to be made. *)
+and fuse_plan fc (src : texpr) : [ `Call of string * ty list * targ list | `Lazy of lazy_gen ] option =
+  if env_on "STN_NO_FUSE" then None
+  else
+    match src.e with
+    | XVar v -> Option.map (fun g -> `Lazy g) (Hashtbl.find_opt inl_lazy v.vid)
+    | XCall (CFn (u, tys), args, []) when fusable_fn fc.st u && not (List.mem u !inl_open) && List.length !inl_open < 8 ->
+        Some (`Call (u, List.map (ts fc) tys, args))
+    | _ -> None
+
+and fusable_fn st (u : string) : bool =
+  match Hashtbl.find_opt st.prog.fns u with
+  | Some tf when List.mem "yield" tf.fsig.smods ->
+      let yields = ref 0 in
+      walk_texpr (fun _ -> ()) (fun (s : tstmt) -> match s.st with SYield _ -> incr yields | _ -> ()) tf.fbody;
+      (* the body of the loop is written once at each yield: a few, so that code does not multiply *)
+      !yields >= 1 && !yields <= 3 && List.for_all (fun (m, _, _, _) -> m <> MMut) tf.fsig.sparams
+  | _ -> false
+
+(* The arguments of a call that will be written in place, evaluated here, in their order: a
+   value, a closure with the name of its code, or, for an Iter parameter that the function loops
+   over once, as a statement of its body, and names nowhere else, a call to be written in place
+   in its turn. *)
+and fuse_args fc (u : string) (args : targ list) : lazy_arg list =
+  let tf = Hashtbl.find fc.st.prog.fns u in
+  List.map2 (fun (pv : var) (a : targ) ->
+      let only_looped_over () =
+        let uses = ref 0 in
+        walk_texpr (fun (x : texpr) -> match x.e with XVar v when v.vid = pv.vid -> incr uses | _ -> ()) (fun _ -> ()) tf.fbody;
+        let is_loop (s : tstmt) = match s.st with
+          | SExpr { e = XBlock ([ { st = SVar (iv, { e = XVar v; _ }); _ }; { st = SWhile (_, wb); _ } ], _); _ } ->
+              v.vid = pv.vid && String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && for_parts wb <> None
+          | _ -> false in
+        let rec top (e : texpr) = match e.e with
+          | XBlock (ss, v) -> List.exists is_loop ss || top v
+          | _ -> false in
+        !uses = 1 && top tf.fbody in
+      let t = ts fc a.a.ty in
+      match a.a.e with
+      | XCall (CFn (u2, tys2), args2, []) when not (env_on "STN_NO_FUSE") && fusable_fn fc.st u2 && not (List.mem u2 (u :: !inl_open @ !fuse_pending)) && only_looped_over () ->
+          fuse_pending := u2 :: !fuse_pending;
+          LGen { lu = u2; ltys = List.map (ts fc) tys2; largs = fuse_args fc u2 args2 }
+      (* each value is kept by this statement as soon as it is made: an argument after it that
+         fails leaves it to be released as any other. The loop takes it over below. *)
+      | XLambda _ ->
+          let c = tmp fc a.a.ty (own fc (expr fc a.a) a.a.ty) in
+          let code = !last_closure in
+          if rc fc a.a.ty then own_in fc c a.a.ty;
+          LCode (c, code, t)
+      | _ ->
+          let c = tmp fc a.a.ty (own fc (expr fc a.a) a.a.ty) in
+          if rc fc a.a.ty then own_in fc c a.a.ty;
+          LVal (c, t))
+    tf.fparams args
+
+(* [held]: the values of the arguments are owned by the loop this one is written inside of, which
+   releases them whether or not this point is reached; this function takes over those that can be
+   moved and counts the others once more *)
+and fuse_loop ?(held = false) ?(convs = []) fc (g : lazy_gen) (p : tpat) (body : texpr) =
+  let st = fc.st in
+  let tf = Hashtbl.find st.prog.fns g.lu in
+  let id = fresh st "_brk" in
+  let saved_ctx = !inl_ctx and saved_stack = !inl_stack in
+  line fc "{";
+  fc.ind <- fc.ind + 1;
+  push fc (FGen id);
+  (* the function's own types are read with its own type arguments *)
+  let fg = { fc with sub = List.combine (List.map fst tf.fsig.stparams) g.ltys } in
+  let pass (a : fc) (b : fc) =
+    b.frames <- a.frames; b.ind <- a.ind; b.unique_arrays <- a.unique_arrays; b.loop_indices <- a.loop_indices;
+    b.checked_ranges <- a.checked_ranges; b.unchecked_pops <- a.unchecked_pops in
+  let owned = ref [] in
+  (* what the statement kept while the arguments were evaluated is now the parameter's *)
+  let bind (pv : var) c t =
+    if not held then (disown fc c; declare_var fg pv c)
+    else if movable_type st t then (declare_var fg pv c; line fg "%s" (moved_out st t c))
+    else declare_var fg pv (if needs_rc st t then dup_expr st t c else c);
+    owned := pv :: !owned in
+  (* what the calls inside this one were given stays the statement's, which releases it when the
+     loop is over, whether or not the call it was for was reached *)
+  List.iter2 (fun (pv : var) (a : lazy_arg) ->
+      match a with
+      | LGen lg -> Hashtbl.replace inl_lazy pv.vid lg
+      | LVal (c, t) -> bind pv c t
+      | LCode (c, code, t) -> bind pv c t; if not pv.vcell then Hashtbl.replace known_code pv.vid code)
+    tf.fparams g.largs;
+  note_moves st !owned tf.fbody;
+  let item_ty = match repr tf.fsig.sret with TNamed ("Iter", t :: _) -> t | _ -> assert false in
+  let catch = ref None in
+  inl_stack := g.lu :: saved_stack;
+  let saved_open = !inl_open in
+  inl_open := g.lu :: saved_open;
+  inl_ctx := Some { ibrk = id; iyield = (fun (e : texpr) ->
+      (* at the yield: the value, bound as the loop binds it, and the body of the loop *)
+      let cur = fg in
+      let x = expr cur e in
+      let item = tmp cur item_ty (own cur x e.ty) in
+      let cont = fresh st "_cont" in
+      line cur "{";
+      cur.ind <- cur.ind + 1;
+      push cur (FInl (id, cont));
+      if rc cur item_ty then own_in cur item item_ty;
+      pass cur fc;
+      let _, binds = pat_test fc (ts cur item_ty) p item in
+      bind_pattern fc binds;
+      let here_ctx = !inl_ctx and here_stack = !inl_stack and here_skip = !try_skip in
+      inl_ctx := saved_ctx; inl_stack := saved_stack;
+      (match !catch with Some l -> try_skip := l :: here_skip | None -> ());
+      push fc FScope;
+      discard fc body;
+      pop fc;
+      inl_ctx := here_ctx; inl_stack := here_stack; try_skip := here_skip;
+      line fc "%s:;" cont;
+      pop fc;
+      fc.ind <- fc.ind - 1;
+      line fc "}";
+      pass fc cur) };
+  pass fc fg;
+  (* What the function fails with is the failure of asking it for a value: it is caught here,
+     turned into what the loop's function can fail with as the call of next would have turned
+     it, and passed on from where the loop stands. *)
+  let may_fail = tf.fsig.seff.errs <> [] || List.exists (fun (_, _, t, _) -> is_poly_param t) tf.fsig.sparams in
+  let fail_lbl = fresh st "_fail" and fail_ev = fresh st "_fe" in
+  if may_fail then begin
+    line fg "StnError %s;" fail_ev;
+    push fg (FTry (fail_lbl, fail_ev))
+  end;
+  catch := (if may_fail then Some fail_lbl else None);
+  push fg FScope;
+  discard fg tf.fbody;
+  pop fg;
+  if may_fail then pop fg;
+  pass fg fc;
+  inl_ctx := saved_ctx; inl_stack := saved_stack; inl_open := saved_open;
+  if may_fail then begin
+    line fc "if (0) {";
+    fc.ind <- fc.ind + 1;
+    line fc "%s:;" fail_lbl;
+    apply_convs fc convs fail_ev;
+    propagate fc fail_ev;
+    fc.ind <- fc.ind - 1;
+    line fc "}"
+  end;
+  List.iter2 (fun (pv : var) (a : lazy_arg) -> match a with LGen _ -> Hashtbl.remove inl_lazy pv.vid | LCode _ -> Hashtbl.remove known_code pv.vid | LVal _ -> ()) tf.fparams g.largs;
+  line fc "%s:;" id;
+  pop fc;
+  fc.ind <- fc.ind - 1;
+  line fc "}"
+
 and stmt fc (s : tstmt) =
+  stmt_loc := Some s.sl;
+  (match s.st with
+   | SVar (v, { e = XCall (CFn (u, tys), _, _); _ })
+     when String.length v.vname > 7 && String.sub v.vname 0 7 = "__iter_"
+          && (match Hashtbl.find_opt fc.st.prog.fns u with Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody) | None -> false) ->
+       Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_step")
+   | _ -> ());
   let saved = !(fc.st.cur) in
   (match s.st with
    | SLet (p, _) -> List.iter (fun (v : var) -> Hashtbl.remove u_vars v.vid; Hashtbl.remove u_views v.vid) (u_pat_vars p)
@@ -4225,10 +4874,117 @@ and stmt_at fc (s : tstmt) =
            | _ -> ()
          end
        end
+   | SExpr { e = XBlock ([ { st = SVar (iv, { e = XCall (CFn (u, tys), args, []); _ }); _ }; { st = SWhile (_, wb); _ } ], _); _ }
+     when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && hands_on_var wb <> None
+          && (match !each_fn with Some b -> b == fc.b | None -> false) && !inl_ctx = None && each_callee st u ->
+       (* in a function run through as a plain one: the function it hands on to is run through
+          the same way, with the same body *)
+       let tf = Hashtbl.find st.prog.fns u in
+       let tys = List.map (ts fc) tys in
+       let sub = List.combine (List.map fst tf.fsig.stparams) tys in
+       let ps = List.mapi (fun i (m, _, t, _) -> ((if Hashtbl.mem st.demoted (u, i) then MBorrow else m), subst sub t)) tf.fsig.sparams in
+       let avs = args_c fc ps args in
+       let r = fresh st "_er" in
+       line fc "uint8_t %s = %s(%s_body, _env, _err);" r (each_instance st u tys) (String.concat "" (List.map (fun a -> a ^ ", ") avs));
+       line fc "if (__builtin_expect(%s, 0)) {" r;
+       fc.ind <- fc.ind + 1;
+       (if for_convs wb <> [] then (line fc "if (%s == 1) {" r; apply_convs fc (for_convs wb) "(*_err)"; line fc "}"));
+       drop_until fc (fun _ -> false);
+       line fc "return %s;" r;
+       fc.ind <- fc.ind - 1;
+       line fc "}"
+   | SExpr { e = XBlock ([ { st = SVar (iv, { e = XCall (CFn (u, tys), args, []); _ }); _ }; ({ st = SWhile (_, wb); _ } as loop) ], _); _ }
+     when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && for_parts wb <> None && each_wanted fc u tys wb ->
+       let p, body = Option.get (for_parts wb) in
+       u_scan fc ~deep:false ~stmt:loop None;
+       incr u_depth;
+       each_loop fc u (List.map (ts fc) tys) args (for_convs wb) p body;
+       decr u_depth
+   | SExpr { e = XBlock ([ { st = SVar (iv, src); _ }; ({ st = SWhile (_, wb); _ } as loop) ], _); _ }
+     when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && fuse_plan fc src <> None && for_parts wb <> None ->
+       let p, body = Option.get (for_parts wb) in
+       let plan = match Option.get (fuse_plan fc src) with
+         | `Call (u, tys, args) -> fuse_pending := [ u ]; let largs = fuse_args fc u args in fuse_pending := []; (false, { lu = u; ltys = tys; largs })
+         | `Lazy g -> (true, g) in
+       (* the body is the body of a loop, as it was when the loop was the while it stands for *)
+       u_scan fc ~deep:false ~stmt:loop None;
+       incr u_depth;
+       fuse_loop ~held:(fst plan) ~convs:(for_convs wb) fc (snd plan) p body;
+       decr u_depth
+   | SExpr { e = XBlock ([ ({ st = SVar (iv, _); _ } as make); { st = SWhile (_, wb); _ } ], _); _ }
+     when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && hands_on_var wb <> None
+          && !inl_ctx = None && (match !gen_mode with Some g -> g.gbuf == fc.b | None -> false) ->
+       (* in a function that is itself an iterator: the other iterator is handed to whoever asks
+          this one for values, and this function runs on when that one has ended *)
+       let g = Option.get !gen_mode in
+       line fc "{";
+       fc.ind <- fc.ind + 1;
+       push fc FScope;
+       stmt fc make;
+       g.gstates <- g.gstates + 1;
+       let k = g.gstates in
+       let before = Buffer.length fc.b in
+       drop_until fc (fun _ -> false);
+       g.grel <- (k, Buffer.sub fc.b before (Buffer.length fc.b - before)) :: g.grel;
+       Buffer.truncate fc.b before;
+       line fc "_f->h.delegate = %s; _f->h.state = %d; return 2; _y%d:;" (var_read fc iv) k k;
+       pop fc;
+       fc.ind <- fc.ind - 1;
+       line fc "}"
    | SExpr e -> discard_value fc e
    | SReturn e when (match !(st.dps) with Some (_, b, _) -> b == fc.b | None -> false) ->
        (* in a function that runs as a loop (section 9.5), what is returned is in tail position *)
        (match !(st.dps) with Some (_, _, tail) -> tail e | None -> ())
+   | SReturn e when (match !each_fn with Some b -> b == fc.b | None -> false) && !inl_ctx = None ->
+       discard fc e;
+       drop_until fc (fun _ -> false);
+       line fc "return 0;"
+   | SYield e when (match !each_fn with Some b -> b == fc.b | None -> false) && !inl_ctx = None ->
+       (* the value is handed to the body of the loop; what the body answers ends this function too *)
+       let x = expr fc e in
+       let item = tmp fc e.ty (own fc x e.ty) in
+       let r = fresh st "_er" in
+       line fc "uint8_t %s = _body(_env, &%s, _err);" r item;
+       line fc "if (__builtin_expect(%s, 0)) {" r;
+       fc.ind <- fc.ind + 1;
+       drop_until fc (fun _ -> false);
+       line fc "return %s;" r;
+       fc.ind <- fc.ind - 1;
+       line fc "}"
+   | SReturn e when List.exists (fun (b, _) -> b == fc.b) !each_bodies && !inl_ctx = None ->
+       (* a return from the function the loop is in: its value is left for that function, which
+          returns it when the yielding function has come back *)
+       let rt = List.assq fc.b !each_bodies in
+       let x = expr fc e in
+       (match repr (ts fc rt) with
+        | TUnit | TNever -> ignore x
+        | _ -> line fc "*_e->ret = %s;" (own fc x e.ty));
+       drop_until fc (fun _ -> false);
+       line fc "return 3;"
+   | SReturn e when !inl_ctx <> None ->
+       let ctx = Option.get !inl_ctx in
+       discard fc e;
+       drop_until fc (fun f -> f.fk = FGen ctx.ibrk);
+       line fc "goto %s;" ctx.ibrk
+   | SYield e when !inl_ctx <> None -> (Option.get !inl_ctx).iyield e
+   | SReturn e when (match !gen_mode with Some g -> g.gbuf == fc.b | None -> false) ->
+       (* a function that yields ends here: what it holds is released, and it has no more values *)
+       discard fc e;
+       drop_until fc (fun _ -> false);
+       line fc "goto _gen_done;"
+   | SYield e ->
+       let g = match !gen_mode with Some g when g.gbuf == fc.b -> g | _ -> failwith "cgen: yield outside a yielding function" in
+       let x = expr fc e in
+       let v = own fc x e.ty in
+       line fc "*_out = %s;" v;
+       g.gstates <- g.gstates + 1;
+       let k = g.gstates in
+       (* released while it waits here, the function drops what a return at this point would *)
+       let before = Buffer.length fc.b in
+       drop_until fc (fun _ -> false);
+       g.grel <- (k, Buffer.sub fc.b before (Buffer.length fc.b - before)) :: g.grel;
+       Buffer.truncate fc.b before;
+       line fc "_f->h.state = %d; return 1; _y%d:;" k k
    | SReturn e ->
        let x = expr fc e in
        u_result fc e;
@@ -4236,12 +4992,30 @@ and stmt_at fc (s : tstmt) =
        let rv = tmp fc fc.ret v in
        drop_until fc (fun _ -> false);
        if fc.can_fail then (line fc "*_out = %s;" rv; line fc "return 0;") else line fc "return %s;" rv
-   | SBreak ->
-       drop_until fc (fun f -> f.fk = FLoop);
-       line fc "break;"
-   | SContinue ->
-       drop_until fc (fun f -> f.fk = FLoop);
-       line fc "continue;"
+   | SBreak -> (
+       match List.find_opt (fun (f : frame) -> match f.fk with FLoop | FInl _ | FEach -> true | _ -> false) fc.frames with
+       | Some { fk = FEach; _ } ->
+           drop_until fc (fun _ -> false);
+           line fc "return 2;"
+       | Some { fk = FInl (brk, _); _ } ->
+           (* the loop is the yielding function written in its place: leave all of it *)
+           drop_until fc (fun f -> f.fk = FGen brk);
+           line fc "goto %s;" brk
+       | _ ->
+           drop_until fc (fun f -> f.fk = FLoop);
+           line fc "break;")
+   | SContinue -> (
+       match List.find_opt (fun (f : frame) -> match f.fk with FLoop | FInl _ | FEach -> true | _ -> false) fc.frames with
+       | Some { fk = FEach; _ } ->
+           drop_until fc (fun _ -> false);
+           line fc "return 0;"
+       | Some { fk = FInl (_, cont) as k; _ } ->
+           (* on to what follows the yield *)
+           drop_until fc (fun f -> f.fk = k);
+           line fc "goto %s;" cont
+       | _ ->
+           drop_until fc (fun f -> f.fk = FLoop);
+           line fc "continue;")
    | SWhile (c, body) ->
        with_hoisted fc [ c; body ] @@ fun () ->
        line fc "for (;;) {";
@@ -4334,6 +5108,36 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       line fc "  %s = %s;" res nv.c;
       line fc "}";
       { c = res; owned = true }
+  | "next@Iter" ->
+      let lv = m 0 in
+      let x = fresh st "_x" in
+      line fc "%s %s;" (cty st (elt ())) x;
+      let it = tmp fc (arg 0).a.ty lv in
+      let ok =
+        match (arg 0).a.e with
+        | XVar v when Hashtbl.mem gen_known v.vid -> tmp fc TBool (Printf.sprintf "%s(%s, &%s)" (Hashtbl.find gen_known v.vid) it x)
+        | _ -> tmp fc TBool (Printf.sprintf "stn_iter_next(%s, &%s)" it x) in
+      (* an iterator that can fail: the failure is this call's *)
+      (match repr (ts fc (arg 0).a.ty) with
+       | TNamed ("Iter", [ _; e ]) when (match repr e with TErr [] -> false | _ -> true) ->
+           line fc "if (__builtin_expect(%s == 3, 0)) {" ok;
+           fc.ind <- fc.ind + 1;
+           let ev = tmp fc (TErr []) "stn_iter_err" in
+           apply_convs fc convs ev;
+           propagate fc ev;
+           fc.ind <- fc.ind - 1;
+           line fc "}"
+       | _ -> ());
+      let res = fresh st "_r" in
+      line fc "%s %s;" (ct fc t) res;
+      line fc "if (%s) {" ok;
+      let sv = construct fc t 1 [ x ] in
+      line fc "  %s = %s;" res sv.c;
+      line fc "} else {";
+      let nv = construct fc t 0 [] in
+      line fc "  %s = %s;" res nv.c;
+      line fc "}";
+      { c = res; owned = true }
   | "read_all@" -> owned (Printf.sprintf "stn_read_all(%s)" (loc_args e.l))
   | "clock_ns@" -> value "stn_clock_ns()"
   | "bench_running@" -> value "stn_bench_running()"
@@ -4406,12 +5210,14 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
        | _ -> line fc "stn_array_clear(%s);" slot);
       unit_ ()
   | "extend@Array" ->
+      no_iter_copies st (elt ()) "extend, which copies the elements of its second array,";
       let fin = md 0 in
       let ys = b 1 in
       let lv = fin () in
       line fc "stn_array_extend(&%s, %s);" lv ys;
       unit_ ()
   | "filled@Int" ->
+      no_iter_copies st (elt ()) "filled, which makes an array of one value many times over,";
       let n = tmp fc (TInt IInt) (expr fc (arg 0).a).c in
       let x = b 1 in
       let xt = tmp fc (elt ()) x in
@@ -4421,6 +5227,7 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   | "repeat@Array" ->
       (* [x; n]: the element is evaluated first and owned while the count runs, which may
          replace the variable it was read from; the scope drops it once the copies are made *)
+      no_iter_copies st (elt ()) "[x; n], which makes an array of one value many times over,";
       let xt = o 0 in
       if rc fc (elt ()) then own_in fc xt (elt ());
       let n = tmp fc (TInt IInt) (expr fc (arg 1).a).c in
@@ -4764,8 +5571,10 @@ let compile_instance st cname uname tys =
   let tf = Hashtbl.find st.prog.fns uname in
   let sg = tf.fsig in
   let sub = List.combine (List.map fst sg.stparams) tys in
-  let ret = subst sub sg.sret in
-  let can_fail = sig_can_fail sg in
+  (* a yielding function run through as a plain one: it gives nothing back but how it ended *)
+  let each = Hashtbl.mem each_names cname in
+  let ret = if each then TUnit else subst sub sg.sret in
+  let can_fail = each || sig_can_fail sg in
   let params = List.mapi (fun i ((v : var), (m, _, t, _)) -> (v, (if Hashtbl.mem st.demoted (uname, i) then MBorrow else m), subst sub t))
       (List.combine tf.fparams sg.sparams) in
   let plist = List.map (fun (v, m, t) -> param_decl st m t (var_name v)) params in
@@ -4776,7 +5585,8 @@ let compile_instance st cname uname tys =
     else plist
   in
   let header =
-    if lend then Printf.sprintf "static inline %s* %s(%s)" (cty st ret) cname (if plist = [] then "void" else String.concat ", " plist)
+    if each then Printf.sprintf "static uint8_t %s(%sStnEach _body, void* _env, StnError* _err)" cname (String.concat "" (List.map (fun p -> p ^ ", ") plist))
+    else if lend then Printf.sprintf "static inline %s* %s(%s)" (cty st ret) cname (if plist = [] then "void" else String.concat ", " plist)
     else if can_fail then
       Printf.sprintf "static inline uint8_t %s(%s* _out, StnError* _err%s)" cname (cty st ret) (String.concat "" (List.map (fun p -> ", " ^ p) plist))
     (* inline is a hint: the C compiler weighs a body full of overflow checks as large,
@@ -4796,6 +5606,9 @@ let compile_instance st cname uname tys =
   st.marking := sg.smods <> [] || st.explain || st.profile;
   st.marks := []; st.excused := []; Hashtbl.reset st.from_take; st.trusted := [];
   st.cur := (sg.sloc, "this function");
+  stmt_loc := None;
+  (* a function is not written in place inside its own code: its variables are named once *)
+  inl_open := [ uname ]; inl_stack := []; inl_ctx := None; each_fn := None; each_bodies := []; try_skip := [];
   (* what verify.ml reads of a noalloc or inplace function, once its code is written *)
   let looped = ref false in   (* the function was generated as a destination-passing loop *)
   let record () =
@@ -4818,9 +5631,12 @@ let compile_instance st cname uname tys =
   note_self_sliced st tf.fbody;
   st.movable := [];
   note_moves st (List.filter_map (fun (v, m, _) -> if m = MTake then Some v else None) params) tf.fbody;
-  pr b "%s%s {\n" (if is_main then "" else "STN_HOT ") header;
+  let yields = List.mem "yield" sg.smods && not each in
+  if yields then gen_mode := Some { gbuf = b; gfields = []; gstates = 0; grel = [] }
+  else pr b "%s%s {\n" (if is_main then "" else "STN_HOT ") header;
+  let body_start = Buffer.length b in
   (* the entry main calls this through, if it loops: the same parameters, hot, never inlined *)
-  if not (is_main || lend) then begin
+  if not (is_main || lend || yields || each) then begin
     let entry = entry_name cname in
     let names = List.map (fun (v, _, _) -> var_name v) params in
     let args = String.concat ", " ((if can_fail then [ "_out"; "_err" ] else []) @ names) in
@@ -4873,6 +5689,79 @@ let compile_instance st cname uname tys =
               "'%s' is declared 'mut %s: unique', and a function inside this one captures it, so the compiler cannot tell that it stays unique" v.vname v.vname))
         end)
       (List.combine params (u_needs fc uname sg tys));
+  if yields then begin
+    let g = match !gen_mode with Some g -> g | None -> assert false in
+    let item = match repr ret with TNamed ("Iter", t :: _) -> t | _ -> assert false in
+    (* released before it was ever asked for a value, the function drops the parameters it owns *)
+    let before = Buffer.length b in
+    drop_until fc (fun _ -> false);
+    g.grel <- (0, Buffer.sub b before (Buffer.length b - before)) :: g.grel;
+    Buffer.truncate b before;
+    push fc FStmt;
+    u_scan fc ~deep:true (Some tf.fbody);
+    discard fc tf.fbody;
+    pop fc;
+    pop fc;
+    gen_mode := None;
+    let pnames = List.map (fun (v, _, _) -> var_name v) params in
+    let body, fields = gen_settle g (Buffer.sub b body_start (Buffer.length b - body_start)) pnames in
+    Buffer.truncate b 0;
+    (* a name that stands for a field must not also be the name of a member of something else *)
+    List.iter (fun (_, nme) ->
+        let hit pre = let pat = pre ^ nme in
+          let ln = String.length pat and bl = String.length body in
+          let rec at i = i + ln <= bl && ((String.sub body i ln = pat && (i + ln = bl || not (let c = body.[i + ln] in c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))) || at (i + 1)) in
+          at 0 in
+        if hit "." || hit "->" then failwith ("cgen: a local of a yielding function is named as a member: " ^ nme)) fields;
+    let frame = "genframe_" ^ cname in
+    pr st.typedefs "struct %s { StnIter h; %s %s };\n" frame
+      (String.concat " " (List.map (fun (v, _, t) -> Printf.sprintf "%s %s;" (cty st t) (var_name v)) params))
+      (String.concat " " (List.filter_map (fun (t, nme) -> if List.mem nme pnames then None else Some (Printf.sprintf "%s %s;" t nme)) fields));
+    let names = pnames @ List.filter (fun nme -> not (List.mem nme pnames)) (List.map snd fields) in
+    (* the code is in _step, which a loop that knows the function calls by name, so that the C
+       compiler can write it into the loop; _resume is the same behind a pointer *)
+    pr st.protos "static inline uint8_t %s_step(StnIter* _it, void* _outv);\nstatic uint8_t %s_resume(StnIter* _it, void* _outv);\nstatic void %s_release(void* _p);\n" cname cname cname;
+    List.iter (fun nme -> pr b "#define %s (_f->%s)\n" nme nme) names;
+    pr b "STN_HOT static inline uint8_t %s_step(StnIter* _it, void* _outv) {\n" cname;
+    pr b "  struct %s* _f = (struct %s*)_it; %s* _out = (%s*)_outv; (void)_out;\n" frame frame (cty st item) (cty st item);
+    pr b "  switch (_f->h.state) { case 0: break;%s default: return 0; }\n"
+      (String.concat "" (List.init g.gstates (fun i -> Printf.sprintf " case %d: goto _y%d;" (i + 1) (i + 1))));
+    Buffer.add_string b body;
+    pr b "  _gen_done:;\n  _f->h.state = -1;\n  return 0;\n}\n";
+    pr b "STN_HOT static uint8_t %s_resume(StnIter* _it, void* _outv) { return %s_step(_it, _outv); }\n" cname cname;
+    (* the parameters it only reads were counted once more for it when it was made *)
+    let lent = String.concat " " (List.filter_map (fun (v, m, t) -> if m = MBorrow && needs_rc st t then Some (drop_stmt st t (var_name v)) else None) params) in
+    pr b "static void %s_release(void* _p) {\n  struct %s* _f = (struct %s*)_p;\n  switch (_f->h.state) {\n%s  default: break;\n  }\n  %s\n  stn_free(_p);\n}\n"
+      cname frame frame
+      (String.concat "" (List.map (fun (k, drops) -> Printf.sprintf "  case %d: {\n%s  } break;\n" k drops) (List.rev g.grel)))
+      lent;
+    List.iter (fun nme -> pr b "#undef %s\n" nme) names;
+    (* the function the program calls only makes the frame *)
+    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL; _f->h.failed = 0;\n" header frame frame frame cname cname;
+    List.iter (fun (v, m, t) ->
+        let nme = var_name v in
+        pr b "  _f->%s = %s;\n" nme (if m = MBorrow then dup_expr st t nme else nme)) params;
+    pr b "  return &_f->h;\n}\n\n";
+    fc.frames <- [];
+    st.in_main := false;
+    record ();
+    Buffer.add_buffer st.funcs b
+  end else
+  if each then begin
+    each_fn := Some b;
+    push fc FStmt;
+    u_scan fc ~deep:true (Some tf.fbody);
+    discard fc tf.fbody;
+    pop fc;
+    pop fc;
+    each_fn := None;
+    line fc "return 0;";
+    pr b "}\n\n";
+    fc.frames <- [];
+    st.in_main := false;
+    record ();
+    Buffer.add_buffer st.funcs b
+  end else
   if lend then begin
     (* every path ends in a lend statement, which returns; the checker proved it *)
     discard fc tf.fbody;
@@ -5010,7 +5899,7 @@ let note_demotions st =
   let candidates = ref [] in
   Hashtbl.iter (fun u (f : tfn) ->
       let sg = f.fsig in
-      if not sg.sexport && prog.main <> Some u && sg.slend = None && not (Hashtbl.mem methods u) && not (Hashtbl.mem valued u)
+      if not sg.sexport && prog.main <> Some u && sg.slend = None && not (List.mem "yield" sg.smods) && not (Hashtbl.mem methods u) && not (Hashtbl.mem valued u)
          && not (List.exists (fun (m, _, _, _) -> m = MMut) sg.sparams) && not (loop_shaped u f.fbody) then
         List.iteri (fun i ((v : var), (m, _, _, _)) ->
             if m = MTake && not v.vcell && not v.vcaptured && not (try List.nth sg.suniq i with _ -> false) then candidates := (u, i, v, f.fbody) :: !candidates)
@@ -5064,7 +5953,7 @@ let note_demotions st =
               Option.iter (go true) cp.ccond) cs
     and stmt (s : tstmt) =
       match s.st with
-      | SLet (_, e) | SVar (_, e) | SReturn e | SLend e | SCheck e -> go false e
+      | SLet (_, e) | SVar (_, e) | SReturn e | SLend e | SYield e | SCheck e -> go false e
       | SExpr e | SAssert (e, _) | SAssertFails (_, e) -> go true e
       | SAssign (p, e) ->
           if Hashtbl.mem derived p.root.vid then ok := false;
@@ -5099,7 +5988,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
     let main_u = match prog.main with Some m -> m | None -> "" in
     Hashtbl.iter (fun u (f : tfn) ->
         let sg = f.fsig in
-        if (not sg.sexport) && sg.slend = None && (not sg.sruniq) && u <> main_u
+        if (not sg.sexport) && sg.slend = None && not (List.mem "yield" sg.smods) && (not sg.sruniq) && u <> main_u
            && (match repr sg.sret with TUnit | TNever | TInt _ | TFloat | TF32 | TBool | TChar | TStr | TDur | TBytes -> false | _ -> true)
         then Hashtbl.replace u_inferred u ()) prog.fns;
     Hashtbl.reset u_inferred_params;
@@ -5110,7 +5999,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
        @ List.map (fun (_, b, _, _, _) -> b) prog.tests @ List.map (fun (l : lambda) -> l.lbody) prog.lambdas);
     Hashtbl.iter (fun u (f : tfn) ->
         let sg = f.fsig in
-        if (not sg.sexport) && sg.slend = None && u <> main_u && not (Hashtbl.mem methods u) && not (Hashtbl.mem valued u) then
+        if (not sg.sexport) && sg.slend = None && not (List.mem "yield" sg.smods) && u <> main_u && not (Hashtbl.mem methods u) && not (Hashtbl.mem valued u) then
           List.iteri (fun i ((v : var), (m, _, _, _)) ->
               if m = MTake && not v.vcell && not v.vcaptured then Hashtbl.replace u_inferred_params (u, i) ())
             (List.combine f.fparams sg.sparams)) prog.fns;

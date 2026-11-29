@@ -1,0 +1,11 @@
+# expect: E0501 9:14
+type Bad = Bad(why: Str)
+fn numbers(n: Int) -> yield Int ! Bad:
+    if n < 0:
+        fail(Bad("negative"))
+    yield n
+
+fn total*(n: Int) -> Int:
+    for x in numbers(n):
+        return x
+    0

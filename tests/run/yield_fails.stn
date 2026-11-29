@@ -1,0 +1,144 @@
+# A function that yields can fail (section 10.6): the failure is that of asking for the value, at
+# the for or the next, and the iterator has no more after it. What an iterator can fail with is
+# part of its type, written only where one is stored; a parameter written Iter[T] takes one
+# whatever it fails with, and the failure passes through the function, as with a function it is
+# handed.
+type BadLine = BadLine(line: Int, text: Str)
+type TooBig = TooBig(n: Int)
+type AnyBad = Line(b: BadLine) | Big(t: TooBig)
+impl From[BadLine] for AnyBad:
+    fn from(b: BadLine) -> AnyBad:
+        Line(b)
+impl From[TooBig] for AnyBad:
+    fn from(t: TooBig) -> AnyBad:
+        Big(t)
+
+type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
+type Reader = struct:
+    label: Str
+    source: Iter[Int] ! BadLine
+
+fn numbers(text: Str) -> yield Int ! BadLine:
+    for (i, l) in enumerate(split(text, ",")):
+        let held = f"line {i} is held while the function is stopped: {l}"
+        let Some(n) = to_int(l) else fail(BadLine(i, l))
+        yield n
+        if len(held) == 0:
+            return
+
+fn small(n: Int) -> Int ! TooBig:
+    if n > 5:
+        fail(TooBig(n))
+    n
+
+fn count(from: Int, to: Int) -> yield Int:
+    var i = from
+    while i < to:
+        yield i
+        i += 1
+
+fn walk(t: Tree) -> yield Int ! TooBig:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            yield from walk(l)
+            yield small(v)
+            yield from walk(r)
+
+fn both(text: Str) -> yield Int ! AnyBad:
+    for n in numbers(text):
+        yield small(n)
+
+fn total(take it: Iter[Int]) -> Int:
+    var sum = 0
+    for n in it:
+        sum += n
+    sum
+
+fn doubled(take it: Iter[Int]) -> yield Int:
+    for n in it:
+        yield n * 2
+
+fn first_two(mut r: Reader) -> (Int?, Int?) ! BadLine:
+    let a = next(mut r.source)
+    let b = next(mut r.source)
+    (a, b)
+
+# a function that does not yield names an iterator that can fail with its errors in the brackets:
+# after the result, `!` would be what the function itself fails with
+fn opened(text: Str) -> Iter[Int, BadLine]:
+    numbers(text)
+
+fn insert(t: Tree, v: Int) -> Tree:
+    match t:
+        Leaf -> Node(Leaf, v, Leaf)
+        Node(l, x, r) ->
+            if v < x:
+                Node(insert(l, v), x, r)
+            else:
+                Node(l, x, insert(r, v))
+
+fn show_bad(e: AnyBad) -> Str:
+    match e:
+        Line(BadLine(i, l)) -> f"line {i} '{l}'"
+        Big(TooBig(n)) -> f"{n} too big"
+
+fn main() ! io:
+    match try total(numbers("1,2,3")):
+        Ok(n) -> print(f"ok {n}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    match try total(doubled(doubled(numbers("1,2,x,3")))):
+        Ok(n) -> print(f"ok {n}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    try:
+        for n in doubled(numbers("4,5,six")):
+            write(f"{n} ")
+    catch BadLine(i, l):
+        print(f"caught {i} {l}")
+    for text in ["1,2", "1,9,2", "1,z"]:
+        match try collect(both(text)):
+            Ok(xs) -> print(f"ok {xs}")
+            Err(e) -> print(f"failed: {show_bad(e)}")
+    var t = Leaf
+    for v in [3, 1, 4, 2]:
+        t = insert(t, v)
+    match try collect(walk(t)):
+        Ok(xs) -> print(f"ok {xs}")
+        Err(TooBig(n)) -> print(f"{n} too big")
+    t = insert(insert(t, 9), 5)
+    match try collect(walk(t)):
+        Ok(xs) -> print(f"ok {xs}")
+        Err(TooBig(n)) -> print(f"{n} too big")
+    # after a failure there are no more values, and what was held is released
+    var w = walk(t)
+    var seen: Array[Int] = []
+    var failures = 0
+    for k in 0..8:
+        match try next(mut w):
+            Ok(Some(v)) -> seen.push(v)
+            Ok(None) -> seen.push(-1)
+            Err(TooBig(n)) -> failures += n
+    print(f"{seen} {failures}")
+    var r = Reader("r", numbers("7,8,q"))
+    match try first_two(mut r):
+        Ok((a, b)) -> print(f"{r.label}: {a} {b}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    match try first_two(mut r):
+        Ok((a, b)) -> print(f"{r.label}: {a} {b}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    let ok: Iter[Int] = count(0, 3)
+    let may: Iter[Int] ! BadLine = numbers("1")
+    print(f"{total(ok)}")
+    match try total(may):
+        Ok(n) -> print(f"ok {n}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    match try collect(opened("3,4")):
+        Ok(xs) -> print(f"ok {xs}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    match try collect(doubled(opened("3,w"))):
+        Ok(xs) -> print(f"ok {xs}")
+        Err(BadLine(i, l)) -> print(f"bad {i} {l}")
+    # let go where it stopped, before and after a failure
+    var early = both("1,2,3")
+    let one = try next(mut early)
+    var never = walk(t)

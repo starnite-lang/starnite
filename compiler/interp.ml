@@ -23,6 +23,32 @@ type value =
   | VAny of ty * value           (* a trait value: the hidden type and the value (section 3.4) *)
   | VMap of (value * value) array   (* entries in insertion order; never mutated in place (section 3.6) *)
   | VSet of value array
+  | VIter of gen_handle          (* what a `-> yield T` function gives (section 10.6) *)
+
+(* A function that yields runs in a thread of its own, which is let run only while a value is
+   being asked of it: asking hands the turn over and waits for it to come back, with the value
+   or with word that the function has ended. So exactly one of the two runs at any time, and the
+   function's locals are simply where its thread left them. *)
+(* What a program holds of an iterator. The thread of the function holds the [gen] and not this,
+   so when the program has let the iterator go this is collected, and its finaliser tells the
+   thread to end: a function that stopped at a yield and will never be asked again does not wait
+   for ever. *)
+and gen_handle = { hg : gen }
+
+and gen = {
+  gm : Mutex.t;
+  gc : Condition.t;
+  mutable gturn : bool;          (* the function's turn to run *)
+  mutable gitem : value option;  (* what it yielded last *)
+  mutable gdone : bool;
+  mutable gfail : exn option;    (* what ended it, to be raised where the value was asked for *)
+  mutable gstarted : bool;
+  mutable gbusy : value ref list; (* the cells its own statements have lent out, kept while it waits *)
+  mutable gcancel : bool;        (* nothing holds the iterator any more: the function is to end where it waits *)
+  gbody : unit -> unit;
+}
+
+exception Gen_cancelled
 
 exception Failed of ty * value
 exception Partial of value list * exn
@@ -52,12 +78,109 @@ let snapshot : (string -> Syntax.loc -> unit) ref =
    statement restores the list when it ends, as the C backend clears busy flags when
    the statement's frame ends. *)
 let busy : value ref list ref = ref []
+(* A function that yields stops under one caller and resumes under another. [busy] holds what
+   the running function's own statements have lent; [busy_from] holds what its callers have
+   lent, as they stand at this resume. A statement saves and restores only the first, so
+   nothing a stopped function saved speaks for a caller that has moved on. *)
+let busy_from : value ref list ref = ref []
+let is_busy r = List.memq r !busy || List.memq r !busy_from
 
 let cell_busy_trap l what = trap "shared cell busy" l ("a shared cell was " ^ what ^ " while it was lent out")
 
 (* The C backend gives a condition, an operand of and/or, the value of a branch, an arm or a
    block, the body of a comprehension, a try and a function body each a frame of its own, and
    releases the cells a long access holds when that frame ends. So does the interpreter. *)
+(* the yielding function now running, if any *)
+let cur_gen : gen option ref = ref None
+
+(* Iterators that were let go, found by the collector. A finaliser runs wherever the collector
+   happens to, so it only notes the iterator here. Its thread is unwound by [reap], which the
+   evaluator calls at points of its own choosing and which waits for the thread to end: one
+   evaluator runs at a time, and what an unwinding frame restores (the busy list among it) is
+   put back as the evaluator had it. *)
+let let_go : gen list Atomic.t = Atomic.make []
+
+let rec note_let_go g =
+  let l = Atomic.get let_go in
+  if not (Atomic.compare_and_set let_go l (g :: l)) then note_let_go g
+
+let reap () =
+  match Atomic.exchange let_go [] with
+  | [] -> ()
+  | gs ->
+      let saved_busy = !busy and saved_from = !busy_from and saved_gen = !cur_gen in
+      List.iter (fun g ->
+          Mutex.lock g.gm;
+          if g.gstarted && not g.gdone then begin
+            g.gcancel <- true;
+            Condition.broadcast g.gc;
+            while not g.gdone do Condition.wait g.gc g.gm done
+          end;
+          Mutex.unlock g.gm;
+          g.gfail <- None;
+          busy := saved_busy;
+          busy_from := saved_from;
+          cur_gen := saved_gen) gs
+
+let gen_next (g : gen) : value option =
+  if g.gdone then None
+  else begin
+    reap ();
+    let saved = !cur_gen and b = !busy and bf = !busy_from in
+    busy_from := b @ bf;
+    busy := g.gbusy;
+    Mutex.lock g.gm;
+    g.gturn <- true;
+    g.gitem <- None;
+    if not g.gstarted then begin
+      g.gstarted <- true;
+      ignore (Thread.create (fun () ->
+          Mutex.lock g.gm;
+          while not g.gturn do Condition.wait g.gc g.gm done;
+          cur_gen := Some g;
+          (try g.gbody () with e -> g.gfail <- Some e);
+          g.gdone <- true;
+          g.gturn <- false;
+          Condition.broadcast g.gc;
+          Mutex.unlock g.gm) ())
+    end
+    else Condition.broadcast g.gc;
+    while g.gturn do Condition.wait g.gc g.gm done;
+    Mutex.unlock g.gm;
+    g.gbusy <- (if g.gdone then [] else !busy);
+    busy := b;
+    busy_from := bf;
+    cur_gen := saved;
+    (match g.gfail with Some e -> g.gfail <- None; raise e | None -> ());
+    g.gitem
+  end
+
+let gen_yield (v : value) =
+  match !cur_gen with
+  | None -> failwith "interp: yield outside a yielding function"
+  | Some g ->
+      g.gitem <- Some v;
+      g.gturn <- false;
+      Condition.broadcast g.gc;
+      while not (g.gturn || g.gcancel) do Condition.wait g.gc g.gm done;
+      (* let go while it waited: it unwinds, releasing the iterators it holds in turn *)
+      if g.gcancel then raise Gen_cancelled;
+      cur_gen := Some g
+
+let gens_made = ref 0
+
+let new_gen body : gen_handle =
+  let g = { gm = Mutex.create (); gc = Condition.create (); gturn = false; gitem = None; gdone = false; gfail = None; gstarted = false;
+            gbusy = []; gcancel = false; gbody = body } in
+  let h = { hg = g } in
+  Gc.finalise (fun (h : gen_handle) -> note_let_go h.hg) h;
+  (* the collector is run often enough that the threads of a program that makes many
+     short-lived iterators do not pile up *)
+  incr gens_made;
+  if !gens_made land 255 = 0 then Gc.full_major ();
+  reap ();
+  h
+
 let scoped f =
   let saved = !busy in
   Fun.protect ~finally:(fun () -> busy := saved) f
@@ -189,6 +312,8 @@ and call_fn env (name : string) (targs : ty list) (args : value list) loc : valu
   let sub = List.combine (List.map fst tf.fsig.stparams) targs in
   let env' = { env with vars = Hashtbl.create 16; sub } in
   List.iter2 (fun v a -> bind env' v a) tf.fparams args;
+  if List.mem "yield" tf.fsig.smods then VIter (new_gen (fun () -> try ignore (eval env' tf.fbody) with Return _ -> ()))
+  else
   try eval env' tf.fbody with Return v -> v
 
 (* A call of a user function with mut parameters: run it, then read back the
@@ -197,6 +322,8 @@ and invoke env (tf : tfn) sub (vals : value list) : value * value list =
   let env' = { env with vars = Hashtbl.create 16; sub } in
   List.iter2 (fun v a -> bind env' v a) tf.fparams vals;
   let outs () = List.map (fun (v : var) -> !(get_var env' v)) tf.fparams in
+  if List.mem "yield" tf.fsig.smods then (VIter (new_gen (fun () -> try ignore (eval env' tf.fbody) with Return _ -> ())), outs ())
+  else
   match scoped (fun () -> eval env' tf.fbody) with
   | r -> (r, outs ())
   | exception Return r -> (r, outs ())
@@ -405,7 +532,7 @@ and place_of_expr env (e : texpr) : (unit -> value) * (value -> unit) =
   | XCall (cl, targs, _) when lend_target env cl <> None -> lend_place env (Option.get (lend_target env cl)) targs
   | _ ->
   (match cell_root env e with
-   | Some (r, l) when List.memq r !busy -> cell_busy_trap l "accessed"
+   | Some (r, l) when is_busy r -> cell_busy_trap l "accessed"
    | _ -> ());
   match e.e with
   | XVar v ->
@@ -474,7 +601,7 @@ and eval env (te : texpr) : value =
   | XFStr ps -> VStr (String.concat "" (List.map (fun p -> as_str (eval env p)) ps))
   | XVar v ->
       let r = get_var env v in
-      if v.vcell && List.memq r !busy then cell_busy_trap te.l "accessed";
+      if v.vcell && is_busy r then cell_busy_trap te.l "accessed";
       !r
   | XFnRef (n, ts) -> VFn (n, List.map (tsub env) ts)
   | XCall (cl, args, convs) -> eval_call env cl args convs te.l
@@ -679,7 +806,7 @@ and exec_ env (s : tstmt) : unit =
   | SVar (v, e) -> bind env v (eval env e)
   | SAssign (p, e) ->
       let x = eval env e in
-      if p.root.vcell && List.memq (get_var env p.root) !busy then cell_busy_trap s.sl "assigned";
+      if p.root.vcell && is_busy (get_var env p.root) then cell_busy_trap s.sl "assigned";
       assign env p x
   | SExpr e -> ignore (eval env e)
   | SReturn e -> raise (Return (eval env e))
@@ -726,6 +853,7 @@ and exec_ env (s : tstmt) : unit =
       let caps = List.map (fun (cv : var) -> (cv.vid, get_var env cv)) lam.lcaps in
       bind env v (VClosure (lam, caps, env.sub))
   | SLend e -> raise (Lent (place_of_expr env e))
+  | SYield e -> gen_yield (eval env e)
 
 (* When assert e fails, show the value of each side of a comparison (section 20.2). *)
 and describe_assert env (e : texpr) : string =
@@ -817,6 +945,8 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
   | "bench_begin@Str", _ -> bench_turn := false; pure VUnit
   | "bench_running@", [] -> bench_turn := not !bench_turn; pure (VBool !bench_turn)
   | "clock_ns@", [] -> pure (VInt (Int64.of_float (Unix.gettimeofday () *. 1e9)))
+  | "next@Iter", [ VIter { hg = g } ] ->
+      ((match gen_next g with Some v -> VVariant (1, [| v |]) | None -> VVariant (0, [||])), vals)
   | "len@Array", [ VArr a ] -> pure (VInt (Int64.of_int (Array.length a)))
   | "push@Array", [ VArr a; x ] -> (VUnit, [ VArr (Array.append a [| x |]); x ])
   | "pop@Array", [ VArr a ] ->

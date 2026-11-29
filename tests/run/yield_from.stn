@@ -1,0 +1,76 @@
+# `yield from e` hands on every value of the iterator e (section 10.6). A function that does so
+# does not run for each of those values: whoever asks is answered by the innermost iterator, so
+# a walk of a deep tree costs the same for each value however deep it is. A function with a few
+# yields is written in place of a loop over it, once at each yield.
+type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
+
+fn walk(t: Tree) -> yield Int:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            yield from walk(l)
+            yield v
+            yield from walk(r)
+
+fn count(from: Int, to: Int) -> yield Int:
+    var i = from
+    while i < to:
+        yield i
+        i += 1
+
+fn around(take it: Iter[Int]) -> yield Int:
+    yield -1
+    yield from it
+    yield -2
+
+fn twice(n: Int) -> yield Int:
+    for i in 0..n:
+        yield i
+        yield i * 10
+
+fn chain(n: Int) -> yield Int:
+    if n == 0:
+        return
+    yield n
+    yield from chain(n - 1)
+
+fn build(d: Int, v: Int) -> Tree:
+    if d == 0:
+        return Leaf
+    Node(build(d - 1, v * 2), v, build(d - 1, v * 2 + 1))
+
+fn left_spine(n: Int) -> Tree:
+    var t = Leaf
+    for i in 0..n:
+        t = Node(t, i, Leaf)
+    t
+
+fn main() ! io:
+    print(f"{collect(walk(build(3, 1)))}")
+    var total = 0
+    for x in walk(build(10, 1)):
+        total += x
+    print(f"{total}")
+    print(f"{collect(around(count(0, 3)))} {collect(around(around(count(5, 6))))}")
+    print(f"{collect(twice(3))}")
+    for x in twice(4):
+        if x == 20:
+            continue
+        if x == 3:
+            break
+        write(f"{x} ")
+    print("")
+    print(f"{collect(chain(5))} {sum(chain(200))}")
+    # stepped by hand, part way, and then handed on
+    var it = walk(build(3, 10))
+    let a = next(mut it)
+    let b = next(mut it)
+    print(f"{a} {b} {collect(around(it))}")
+    # let go part way, with iterators waiting on one another
+    var deep = walk(left_spine(300))
+    let first = next(mut deep)
+    var part = chain(50)
+    let second = next(mut part)
+    let third = next(mut part)
+    print(f"{first} {second} {third}")
+    print(f"{sum(walk(left_spine(400)))}")

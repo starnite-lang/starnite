@@ -1,0 +1,9 @@
+# expect: E0201 8:25
+fn noisy(n: Int) -> yield Int ! io:
+    for i in 0..n:
+        print(f"making {i}")
+        yield i
+
+fn main() ! io:
+    let it: Iter[Int] = noisy(1)
+    print("x")

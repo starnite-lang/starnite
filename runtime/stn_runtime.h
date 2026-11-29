@@ -501,6 +501,54 @@ typedef struct StnClosure {
 
 static inline void stn_closure_drop(StnClosure* c) { stn_drop(c, c->release); }
 
+/* ---- iterators (section 10.6) ---- */
+/* What a function declared `-> yield T` gives: a heap block that holds the function's variables
+   and where it stopped. [resume] runs it on to its next yield, writes the value to *out and
+   returns 1, or returns 0 once the function has ended. [state] is 0 before the first value is
+   asked for, the number of the yield it stopped at after that, and -1 when it has ended.
+   [release] drops what the variables hold at that state, and frees the block. */
+typedef struct StnIter {
+    stn_header h;
+    uint8_t (*resume)(struct StnIter* self, void* out);
+    void (*release)(void* self);
+    int32_t state;
+    /* A function that hands on every value of another iterator (`yield from`) does not run for
+       each of them. Its resume returns 2 with that iterator in [delegate]; whoever asked for the
+       value then asks the innermost such iterator directly, which the outermost keeps in
+       [active], and goes back up through [parent] as each one ends. */
+    struct StnIter* active;
+    struct StnIter* parent;
+    struct StnIter* delegate;
+    uint8_t failed;       /* a value was asked for and the function failed: it has no more */
+} StnIter;
+
+
+/* the next value of an iterator: 1 with it in *out, or 0 when there are no more */
+static inline uint8_t stn_iter_next(StnIter* root, void* out) {
+    if (__builtin_expect(root->failed, 0)) return 0;
+    for (;;) {
+        StnIter* a = root->active ? root->active : root;
+        uint8_t r = a->resume(a, out);
+        if (r == 1) return 1;
+        /* a failure anywhere down the line is the failure of the one that was asked, and ends it;
+           those in between stay as they stopped, and are released with it */
+        if (__builtin_expect(r == 3, 0)) { root->failed = 1; return 3; }
+        if (r == 0) {
+            if (a == root) return 0;
+            root->active = a->parent == root ? NULL : a->parent;
+            continue;
+        }
+        /* a handed on to another: the innermost one that one was itself waiting on, if any */
+        StnIter* c = a->delegate;
+        c->parent = a;
+        while (c->active) { StnIter* inner = c->active; c->active = NULL; c = inner; }
+        root->active = c;
+    }
+}
+
+/* an iterator that was moved out of its variable leaves an odd pointer there, which is not read */
+static inline void stn_iter_drop(StnIter* it) { if (!((uintptr_t)it & 1)) stn_drop(it, it->release); }
+
 /* ---- trait values (section 3.4) ---- */
 /* The counted box behind `any Trait`: the value follows the header, and [release] drops
    it and frees the box. The method table travels beside the box, in the value. */
@@ -514,6 +562,17 @@ static inline void stn_any_drop(StnAnyBox* b) { stn_drop(b, b->release); }
 /* ---- errors (section 5.4) ---- */
 typedef struct StnErrBox { stn_header h; void (*release)(void* self); } StnErrBox;
 typedef struct StnError { uint32_t type_id; StnErrBox* box; } StnError;
+
+/* what a function that yields failed with, when its resume returns 3: read at once by whoever
+   asked it for the value (section 10.6) */
+extern StnError stn_iter_err;
+
+/* A function that yields, run through as a plain function (section 10.6): it calls [body] with
+   each value in turn, handing the value over, and stops when the body answers anything but 0,
+   which it then answers itself: 1 for a failure, written to *err, 2 for a loop that was left,
+   3 for a return from the function the loop is in. It answers 0 when it has no more values. */
+typedef uint8_t (*StnEach)(void* env, void* item, StnError* err);
+
 static inline void stn_error_drop(StnError e) { if (e.box) stn_drop(e.box, e.box->release); }
 static inline StnError stn_error_dup(StnError e) { if (e.box) stn_dup(e.box); return e; }
 

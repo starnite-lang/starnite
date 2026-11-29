@@ -1,0 +1,8 @@
+# expect: E0330 7:16
+fn count(n: Int) -> yield Int:
+    for i in 0..n:
+        yield i
+
+fn main() ! io:
+    let make = count
+    print("x")

@@ -97,6 +97,12 @@ let rec show_ty t =
   | TArray t -> "Array[" ^ show_ty t ^ "]"
   | TTuple ts -> "(" ^ String.concat ", " (List.map show_ty ts) ^ ")"
   | TNamed ("Option", [ t ]) -> show_ty t ^ "?"
+  (* an Iter says what asking it for a value can fail with: nothing, or whatever the iterator it was handed can *)
+  | TNamed ("Iter", [ t; e ]) -> (
+      match repr e with
+      | TErr (_ :: _ as es) ->
+          "Iter[" ^ show_ty t ^ "] ! " ^ String.concat " | " (List.map (fun e -> match repr e with TNamed ("#io", []) -> "io" | _ -> show_ty e) es)
+      | _ -> "Iter[" ^ show_ty t ^ "]")
   | TNamed (n, []) -> n
   | TNamed (n, ts) -> n ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"
   | TFn f ->
@@ -343,6 +349,7 @@ and ts =
   | SAssertFails of ty * texpr
   | SCheck of texpr
   | SLocalFn of var * lambda
+  | SYield of texpr                      (* yield e, in a function declared -> yield T (section 10.6) *)
   | SLend of texpr                       (* lend [mut] place: the result of a lend function (4.6) *)
 
 (* A place starts at a variable, or at the result of a lend mut call ([via]), whose

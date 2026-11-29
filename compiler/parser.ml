@@ -147,6 +147,16 @@ and parse_effects ?(in_type = false) st =
 
 (* ---------- patterns ---------- *)
 
+(* a type where no function's effects can follow it: `Iter[T] ! E | F` is an iterator that can
+   fail with E or F where a value is asked of it (section 10.6) *)
+and parse_type_errs st : ty =
+  match parse_type st with
+  | TyPath ([ "Iter" ], [ t ], l) when is_op st "!" ->
+      advance st;
+      let rec errs acc = let e = parse_type st in if accept_op st "|" then errs (e :: acc) else List.rev (e :: acc) in
+      TyPath ([ "Iter" ], t :: errs [], l)
+  | t -> t
+
 let rec parse_pattern st : pattern =
   let l = loc st in
   let mk p = { p; ploc_ = l } in
@@ -231,7 +241,7 @@ and parse_param ?(lambda = false) st =
   let m = if accept_kw st "mut" then MMut else if accept_kw st "take" then MTake else MBorrow in
   let name = ident st in
   let ty =
-    if accept_op st ":" then (ignore (accept_kw st "local"); Some (parse_type st))
+    if accept_op st ":" then (ignore (accept_kw st "local"); Some (parse_type_errs st))
     else (if not lambda then raise (Error ("E0104", l, Printf.sprintf "parameter '%s' needs a type" name)); None)
   in
   let def = if accept_op st "=" then Some (parse_expr st) else None in
@@ -663,14 +673,14 @@ and parse_simple st : stmt =
   | KW "let" ->
       advance st;
       let p = parse_pattern st in
-      let t = if accept_op st ":" then Some (parse_type st) else None in
+      let t = if accept_op st ":" then Some (parse_type_errs st) else None in
       expect_op st "=";
       mks (Let (p, t, parse_expr st))
   | KW "shared" | KW "var" ->
       let shared = accept_kw st "shared" in
       expect_kw st "var";
       let n = ident st in
-      let t = if accept_op st ":" then Some (parse_type st) else None in
+      let t = if accept_op st ":" then Some (parse_type_errs st) else None in
       expect_op st "=";
       mks (Var (shared, n, t, parse_expr st))
   | KW "return" ->
@@ -685,6 +695,16 @@ and parse_simple st : stmt =
       advance st;
       let m = accept_kw st "mut" in
       mks (Lend (m, parse_postfix st))
+  | KW "yield" ->
+      advance st;
+      (match (peek st, peek_at st 1) with
+       | IDENT "from", IDENT _ ->
+           (* `yield from e`: every value of the iterator e, as `for x in e: yield x` *)
+           advance st;
+           let e = parse_expr st in
+           let x = Printf.sprintf "__from_%d_%d" l.line l.col in
+           mks (For (false, { p = PVar x; ploc_ = l }, MBorrow, e, [ mks (Yield { d = Name x; loc = l }) ]))
+       | _ -> mks (Yield (parse_expr st)))
   | KW "resume" ->
       advance st;
       (match peek st with
@@ -743,14 +763,23 @@ and parse_fn_sig st mods =
   expect_op st "(";
   let ps = comma_list st ")" (parse_param ~lambda:false) in
   expect_op st ")";
+  let yields = ref false in
   let ret, lend =
     if accept_op st "->" then
       if accept_kw st "lend" then
         let m = accept_kw st "mut" in
         (Some (parse_type st), Some (if m then "lend mut" else "lend"))
+      else if accept_kw st "yield" then begin
+        (* `-> yield T`: the function gives an Iter[T], and its body says `yield e` for each value *)
+        yields := true;
+        let tl = loc st in
+        let t = parse_type st in
+        (Some (TyPath ([ "Iter" ], [ t ], tl)), None)
+      end
       else (Some (parse_type st), None)
     else (None, None)
   in
+  let mods = if !yields then "yield" :: mods else mods in
   let effs = if accept_op st "!" then Some (parse_effects st) else None in
   let wh = if accept_kw st "where" then Some (parse_expr st) else None in
   let ens = if accept_kw st "ensures" then Some (parse_expr st) else None in
@@ -780,7 +809,7 @@ let parse_fields st =
         | IDENT "from", (IDENT _ | OP "(" | OP "[") -> advance st; Some from_marker
         | _ -> None
       in
-      let t = parse_type st in
+      let t = parse_type_errs st in
       let d = if accept_op st "=" then Some (parse_expr st) else None in
       { fdname = name; fdty = t; fddefault = d; fdloc = l })
 
@@ -800,7 +829,7 @@ let parse_type_body st =
             let l = loc st in
             let n = ident st in
             expect_op st ":";
-            let t = parse_type st in
+            let t = parse_type_errs st in
             let d = if accept_op st "=" then Some (parse_expr st) else None in
             expect_newline st;
             fields ({ fdname = Some n; fdty = t; fddefault = d; fdloc = l } :: acc) in

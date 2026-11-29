@@ -1,0 +1,16 @@
+# A function that yields is started where a shared cell is free and resumed inside a call that
+# has the cell lent: reaching the cell there traps, in the interpreter and in C alike (section 13.3).
+fn source(f: fn() -> Int) -> yield Int:
+    yield 1
+    yield f()
+
+fn first(mut xs: Array[Int], mut it: Iter[Int]) -> Int?:
+    xs.push(2)
+    next(mut it)
+
+fn main():
+    var xs: Array[Int] = [1]
+    let read = fn(): len(xs)
+    var it = source(read)
+    print(f"{next(mut it)}")
+    print(f"{first(mut xs, mut it)}")

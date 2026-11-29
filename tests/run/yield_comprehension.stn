@@ -1,0 +1,54 @@
+# A comprehension over an Iter asks for one value at a time whatever is nested in it, and does not
+# depend on what the program calls push, collect or next (section 10.6).
+type Bad = Bad(why: Str)
+
+# the program's own functions of those names, which have nothing to do with arrays or iterators
+fn push(x: Int) -> Int:
+    x + 1000
+
+fn collect(x: Int) -> Int:
+    x + 2000
+
+fn next(x: Int) -> Int:
+    x + 3000
+
+fn source() -> yield Int ! io:
+    write("a")
+    yield 1
+    write("b")
+    yield 2
+
+fn observe(x: Int) -> Int ! io:
+    write(f"{x}")
+    x * 10
+
+fn count(from: Int, to: Int) -> yield Int:
+    var i = from
+    while i < to:
+        yield i
+        i += 1
+
+fn failing() -> yield Int ! Bad:
+    yield 1
+    fail(Bad("after one"))
+
+fn main() ! io:
+    print(f"{push(1)} {collect(1)} {next(1)}")
+    # a comprehension over an array inside a later clause
+    let a = [observe(x) + y for x in source() for y in [z for z in [0]]]
+    print(f" {a}")
+    # and inside a condition
+    let b = [observe(x) for x in source() if len([z for z in [x]]) == 1]
+    print(f" {b}")
+    # one over an Iter inside one over an array, and inside one over an Iter
+    let c = [[observe(x) for x in source()] for k in [7, 8]]
+    print(f" {c}")
+    let d = [len([w for w in count(0, x)]) for x in count(0, 4)]
+    print(f"{d} {[x for x in count(0, 3)]} {[x * 2 for x in [1, 2, 3]]}")
+    match try [observe(x) + y for x in failing() for y in [z for z in [0]]]:
+        Ok(ys) -> print(f" ok {ys}")
+        Err(Bad(w)) -> print(f" failed {w}")
+    var total = 0
+    for x in count(0, 4):
+        total += x
+    print(f"{total}")

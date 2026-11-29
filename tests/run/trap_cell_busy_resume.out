@@ -1,0 +1,4 @@
+Some(1)
+trap: shared cell busy at tests/run/trap_cell_busy_resume.stn:13:26
+a shared cell was accessed while it was lent out
+exit 2

@@ -1,0 +1,10 @@
+# expect: E0201 9:25
+type Bad = Bad(why: Str)
+fn numbers(n: Int) -> yield Int ! Bad:
+    if n < 0:
+        fail(Bad("negative"))
+    yield n
+
+fn main() ! io:
+    let it: Iter[Int] = numbers(1)
+    print("x")

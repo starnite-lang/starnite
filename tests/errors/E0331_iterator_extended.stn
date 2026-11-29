@@ -1,0 +1,10 @@
+# expect: E0331 9:5
+fn count(n: Int) -> yield Int:
+    for i in 0..n:
+        yield i
+
+fn main() ! io:
+    var a = [count(3)]
+    var b = [count(4)]
+    extend(mut b, a)
+    print(f"{next(mut a[0])} {next(mut b[1])}")

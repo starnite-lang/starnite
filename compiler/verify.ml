@@ -69,6 +69,7 @@ let reason name =
   | "stn_read_line" | "stn_read_all" -> "it reads into a new string"
   | "stn_parse_float" -> "it copies a long number before reading it"
   | "(pointer)" -> "it calls through a closure or an `any` value, which can reach any function"
+  | "_body" -> "it calls the body of the loop that runs over this function, which can do anything"
   | n when String.length n > 9 && String.sub n 0 9 = "stn_show_" -> "it builds a string"
   | n when String.length n > 8 && String.sub n 0 8 = "errmake_" -> "it builds an error value"
   | n -> Printf.sprintf "it uses %s, which is not known to be free of allocation" n

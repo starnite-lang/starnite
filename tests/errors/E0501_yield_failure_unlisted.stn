@@ -1,0 +1,6 @@
+# expect: E0501 5:9
+type Bad = Bad(why: Str)
+fn numbers*(n: Int) -> yield Int:
+    if n < 0:
+        fail(Bad("negative"))
+    yield n

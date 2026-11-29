@@ -1,0 +1,16 @@
+ok 6
+bad 2 x
+8 10 caught 2 six
+ok [1, 2]
+failed: 9 too big
+failed: line 1 'z'
+ok [1, 2, 3, 4]
+9 too big
+[1, 2, 3, 4, 5, -1, -1] 9
+r: Some(7) Some(8)
+bad 2 q
+3
+ok 1
+ok [3, 4]
+bad 1 w
+exit 0

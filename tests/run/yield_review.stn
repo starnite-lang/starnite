@@ -1,0 +1,70 @@
+# Two cases from the review of the paths that make no iterator (section 10.6). The body of a loop
+# over a function that yields from itself reaches a variable it only assigns to, whole or in
+# part. And a value made for one argument of a call that is written in place of its loop is
+# released when a later argument fails: the debug runtime checks at exit that nothing is left.
+type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
+type Bad = Bad(why: Str)
+type Box = struct:
+    last: Int
+    all: Array[Int]
+
+fn walk(t: Tree) -> yield Int:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            yield from walk(l)
+            yield v
+            yield from walk(r)
+
+fn once(take a: Array[Str], n: Int) -> yield Str:
+    yield a[0] + f"{n}"
+
+fn twice(take a: Array[Str], f: fn(Str) -> Str, n: Int) -> yield Str:
+    yield f(a[0])
+    yield f"{n}"
+
+fn bad(n: Int) -> Int ! Bad:
+    if n > 0:
+        fail(Bad(f"argument {n}"))
+    n
+
+fn insert(t: Tree, v: Int) -> Tree:
+    match t:
+        Leaf -> Node(Leaf, v, Leaf)
+        Node(l, x, r) ->
+            if v < x:
+                Node(insert(l, v), x, r)
+            else:
+                Node(l, x, insert(r, v))
+
+fn main() ! io:
+    var t = Leaf
+    for v in [5, 2, 8, 1, 9]:
+        t = insert(t, v)
+    var last = 0
+    var slots = [0, 0, 0]
+    var box = Box(0, [])
+    var i = 0
+    for v in walk(t):
+        last = v
+        slots[i % 3] = v
+        box.last = v * 2
+        i = i + 1
+    print(f"{last} {slots} {box.last} {i}")
+    for round in 0..3:
+        let suffix = f"round {round} with text long enough for a buffer"
+        try:
+            for x in once(["an array made for the call, " + suffix], bad(round)):
+                print(x)
+        catch Bad(why):
+            print(f"caught {why}")
+        try:
+            for x in twice(["first " + suffix], fn(s): s + "!", bad(round)):
+                print(x)
+        catch Bad(why):
+            print(f"caught {why}")
+        try:
+            for x in map(once(["inner " + suffix], bad(round)), fn(s): s + "?"):
+                print(x)
+        catch Bad(why):
+            print(f"caught {why}")
