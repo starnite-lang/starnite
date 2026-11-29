@@ -120,3 +120,119 @@ let compute (prog : tprog) : unit =
             done)
       prog.fns
   done
+
+(* ---------- closures with a name, and the cells they share ---------- *)
+
+(* A closure bound by let, or a local function, stays when every use of its name is one of the
+   two above. It is then built in the frame of the block that declares it. *)
+let named : (int, unit) Hashtbl.t = Hashtbl.create 64
+
+(* the closures that cannot outlive the statement or the block they are written in, by name *)
+let short_lived : (string, unit) Hashtbl.t = Hashtbl.create 64
+
+(* A variable shared with closures through a cell (section 13.3) keeps its cell in the frame when
+   none of the closures that capture it can outlive the block. *)
+let captured : (int, bool) Hashtbl.t = Hashtbl.create 64   (* true while every capture seen stays *)
+
+let named_stays (v : var) = Hashtbl.mem named v.vid
+let cell_stays (v : var) = match Hashtbl.find_opt captured v.vid with Some b -> b | None -> false
+
+(* every statement and expression under [e], lambdas' bodies among them *)
+let rec each_expr (fs : tstmt -> unit) (fe : texpr -> unit) (e : texpr) : unit =
+  let w = each_expr fs fe in
+  fe e;
+  match e.e with
+  | XVar _ | XLit _ | XFnRef _ | XNone -> ()
+  | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
+  | XCall (callee, targs, _) ->
+      (match callee with CClosure c -> w c | CFn _ | CBuiltin _ | CTrait _ -> ());
+      List.iter (fun (ta : targ) -> w ta.a) targs
+  | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
+  | XIndex (a, b) | XBin (_, a, b) -> w a; w b
+  | XSlice (a, b, c) | XIf (a, b, c) -> w a; w b; w c
+  | XBlock (ss, r) -> List.iter (each_stmt fs fe) ss; w r
+  | XMatch (s, arms) -> w s; List.iter (fun (a : tarm) -> Option.iter w a.guard; w a.body) arms
+  | XLambda lam -> w lam.lbody
+  | XComp (body, comps) ->
+      w body;
+      List.iter (fun (c : tcomp) -> each_iter fs fe c.csrc; Option.iter w c.ccond) comps
+
+and each_iter fs fe = function
+  | IRange (a, b) -> each_expr fs fe a; each_expr fs fe b
+  | IArray (a, _) -> each_expr fs fe a
+
+and each_stmt fs fe (s : tstmt) : unit =
+  let w = each_expr fs fe in
+  fs s;
+  match s.st with
+  | SLet (_, e) | SVar (_, e) | SExpr e | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
+  | SAssign (p, e) ->
+      Option.iter w p.via;
+      List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
+      w e
+  | SBreak | SContinue -> ()
+  | SWhile (c, b) -> w c; w b
+  | SFor (_, it, b) -> each_iter fs fe it; w b
+  | SLocalFn (_, lam) -> w lam.lbody
+
+let compute_named (body : texpr) : unit =
+  (* the candidates *)
+  let found = ref [] in
+  each_expr
+    (fun s ->
+      match s.st with
+      | SLet (TPVar v, { e = XLambda lam; _ }) when not v.vmut && not v.vcell -> found := (v, lam) :: !found
+      | SLocalFn (v, lam) when not v.vcell -> found := (v, lam) :: !found
+      | _ -> ())
+    (fun _ -> ()) body;
+  let live = Hashtbl.create 8 in
+  List.iter (fun ((v : var), _) -> Hashtbl.replace live v.vid ()) !found;
+  let again = ref true in
+  while !again do
+    again := false;
+    (try walk (fun v -> Hashtbl.mem live v.vid) body
+     with Escapes vid -> Hashtbl.remove live vid; again := true)
+  done;
+  List.iter
+    (fun ((v : var), (lam : lambda)) ->
+      if Hashtbl.mem live v.vid then begin
+        Hashtbl.replace named v.vid ();
+        Hashtbl.replace short_lived lam.lname ()
+      end)
+    !found
+
+let compute_cells (body : texpr) : unit =
+  (* closures written as an argument for a parameter that stays *)
+  each_expr (fun _ -> ())
+    (fun e ->
+      match e.e with
+      | XCall (CFn (g, _), targs, _) ->
+          List.iteri
+            (fun i (ta : targ) ->
+              match ta.amode, ta.a.e with
+              | MBorrow, XLambda lam when stays g i -> Hashtbl.replace short_lived lam.lname ()
+              | _ -> ())
+            targs
+      | _ -> ())
+    body;
+  let capture (lam : lambda) =
+    let short = Hashtbl.mem short_lived lam.lname in
+    List.iter
+      (fun (v : var) ->
+        let so_far = match Hashtbl.find_opt captured v.vid with Some b -> b | None -> true in
+        Hashtbl.replace captured v.vid (so_far && short))
+      lam.lcaps in
+  each_expr
+    (fun s -> match s.st with SLocalFn (_, lam) -> capture lam | _ -> ())
+    (fun e -> match e.e with XLambda lam -> capture lam | _ -> ())
+    body
+
+let compute_locals (prog : tprog) : unit =
+  Hashtbl.reset named;
+  Hashtbl.reset short_lived;
+  Hashtbl.reset captured;
+  let bodies =
+    Hashtbl.fold (fun _ (f : tfn) acc -> f.fbody :: acc) prog.fns []
+    @ List.concat_map (fun (_, body, _, _, where) -> body :: Option.to_list where) prog.tests in
+  List.iter compute_named bodies;
+  List.iter compute_cells bodies
