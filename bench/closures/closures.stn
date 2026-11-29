@@ -1,0 +1,83 @@
+# Closures that stay against closures on the heap (sections 10.1 and 10.2). Each case makes 100
+# million calls through a function that takes a closure; the case is named on standard input.
+# Each case is a function of its own, so that what the C compiler does with one does not change another.
+#   direct   the sum written out, no closure            arg      a closure written at each call
+#   named    one closure with a name, lent each time    cell     a local function that writes a variable
+#   each     a closure run over an array of a thousand  kept     a closure that was kept: on the heap
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+    f(x)
+
+fn each(xs: Array[Int], f: fn(Int) -> Int) -> Int:
+    var total = 0
+    for x in xs:
+        total += f(x)
+    total
+
+fn keep(f: fn(Int) -> Int) -> fn(Int) -> Int:
+    f
+
+fn direct(n: Int) -> Int:
+    var sum = 0
+    for i in 0..n:
+        let k = i % 7
+        sum += i + k
+    sum
+
+fn arg(n: Int) -> Int:
+    var sum = 0
+    for i in 0..n:
+        let k = i % 7
+        sum += apply(fn(x): x + k, i)
+    sum
+
+fn named(n: Int, k: Int) -> Int:
+    var sum = 0
+    let f = fn(x: Int): x + k
+    for i in 0..n:
+        sum += apply(f, i)
+    sum
+
+fn cell(n: Int) -> Int:
+    var sum = 0
+    var seen = 0
+    fn add(x: Int) -> Int:
+        seen += x % 7
+        seen
+    for i in 0..n:
+        sum += apply(add, i) % 3
+    sum
+
+fn over(n: Int) -> Int:
+    var sum = 0
+    var xs: Array[Int] = []
+    for i in 0..1000:
+        xs.push(i)
+    for r in 0..n / 1000:
+        let k = r % 7
+        sum += each(xs, fn(x): x + k)
+    sum
+
+fn kept(n: Int, k: Int) -> Int:
+    var sum = 0
+    let f = keep(fn(x): x + k)
+    for i in 0..n:
+        sum += apply(f, i)
+    sum
+
+fn main() ! io:
+    let which = trim(read_all())
+    let n = 100000000
+    var sum = 0
+    if which == "direct":
+        sum = direct(n)
+    if which == "arg":
+        sum = arg(n)
+    if which == "named":
+        sum = named(n, len(which))
+    if which == "cell":
+        sum = cell(n)
+    if which == "each":
+        sum = over(n)
+    if which == "kept":
+        sum = kept(n, len(which))
+    print(f"{sum}")

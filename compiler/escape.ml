@@ -236,3 +236,54 @@ let compute_locals (prog : tprog) : unit =
     @ List.concat_map (fun (_, body, _, _, where) -> body :: Option.to_list where) prog.tests in
   List.iter compute_named bodies;
   List.iter compute_cells bodies
+
+(* ---------- small functions that are handed a closure ---------- *)
+
+(* A small function with a function parameter that stays is written into its callers: the C
+   compiler then sees which closure it is calling, where the caller wrote one, and calls it
+   directly. Only a function that cannot reach itself by calls is marked. *)
+let inlined : (string, unit) Hashtbl.t = Hashtbl.create 64
+
+let small_enough = 48   (* nodes of the typed tree *)
+
+let inline_hint (f : string) = Hashtbl.mem inlined f
+
+let compute_inlined (prog : tprog) : unit =
+  Hashtbl.reset inlined;
+  (* for each function: the functions it calls by name, and whether it calls a trait method *)
+  let calls = Hashtbl.create 64 in
+  Hashtbl.iter
+    (fun name (f : tfn) ->
+      let out = ref [] and unknown = ref false and size = ref 0 in
+      each_expr (fun _ -> incr size)
+        (fun e ->
+          incr size;
+          match e.e with
+          | XCall (CFn (g, _), _, _) -> out := g :: !out
+          | XCall (CTrait _, _, _) -> unknown := true
+          | XFnRef (g, _) -> out := g :: !out
+          | _ -> ())
+        f.fbody;
+      Hashtbl.replace calls name (!out, !unknown, !size))
+    prog.fns;
+  Hashtbl.iter
+    (fun name (f : tfn) ->
+      match Hashtbl.find_opt summaries name, Hashtbl.find_opt calls name with
+      | Some a, Some (_, _, size) when Array.exists (fun b -> b) a && size <= small_enough && f.fsig.smods = [] ->
+          let seen = Hashtbl.create 16 in
+          let ok = ref true in
+          let rec go g =
+            if !ok && not (Hashtbl.mem seen g) then begin
+              Hashtbl.replace seen g ();
+              match Hashtbl.find_opt calls g with
+              | Some (out, unknown, _) ->
+                  if unknown then ok := false
+                  else List.iter (fun h -> if h = name then ok := false else go h) out
+              | None -> ok := false
+            end in
+          (match Hashtbl.find_opt calls name with
+           | Some (out, unknown, _) -> if unknown then ok := false else List.iter (fun h -> if h = name then ok := false else go h) out
+           | None -> ok := false);
+          if !ok then Hashtbl.replace inlined name ()
+      | _ -> ())
+    prog.fns

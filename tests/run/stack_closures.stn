@@ -151,3 +151,10 @@ fn main():
     match try sum_small([1, 2, 9, 3]):
         Ok(v) -> print(f"ok {v}")
         Err(Bad(b)) -> print(f"bad {b}")
+    # a closure with a name that has another inside it: a call of the name runs the outer one
+    let outer = fn(x: Int): apply(fn(y): y * 100 + k, x) + 1
+    fn inside(x: Int) -> Int:
+        let inner = fn(y: Int): y * 1000
+        inner(x) + apply(fn(z): z + k, x)
+    let held_one = keep(fn(x): apply(fn(y): y * 7, x) + 2)
+    print(f"{outer(2)} {inside(2)} {apply(outer, 3)} {apply(inside, 3)} {held_one(1)}")

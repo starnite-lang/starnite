@@ -437,6 +437,11 @@ type lazy_gen = { lu : string; ltys : ty list; largs : lazy_arg list }
 and lazy_arg = LVal of string * ty | LCode of string * string * ty | LGen of lazy_gen
 let inl_lazy : (int, lazy_gen) Hashtbl.t = Hashtbl.create 8
 let known_code : (int, string) Hashtbl.t = Hashtbl.create 8
+(* The parameters of the function being compiled that are closures, by their C name: the code of
+   each is read once, where the function starts, into a local of that name with _code after it. A
+   closure does not change, and a call that reads the code from the block each time cannot be
+   seen through once the block's address has been handed to a call. *)
+let code_locals : (string, unit) Hashtbl.t = Hashtbl.create 8
 let last_closure : string ref = ref ""
 (* the calls of one chain that are to be written in place, while its arguments are evaluated *)
 let fuse_pending : string list ref = ref []
@@ -1975,6 +1980,8 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
           (String.concat "" (List.map (fun (m, pt) -> ", " ^ (match m with MMut -> ct fc pt ^ "*" | _ -> ct fc pt)) ps)) in
       let code = match f.e with
         | XVar v when Hashtbl.mem known_code v.vid -> Hashtbl.find known_code v.vid
+        | XVar v when (match Hashtbl.find_opt fc.vars v.vid with Some (VDirect n) -> Hashtbl.mem code_locals n | _ -> false) ->
+            Printf.sprintf "((%s)%s_code)" sigc (var_name v)
         | _ -> Printf.sprintf "((%s)%s->code)" sigc fv in
       line fc "if (__builtin_expect(%s(%s, &%s, &%s%s), 0)) {" code fv res ev
         (String.concat "" (List.map (fun a -> ", " ^ a) avs));
@@ -3018,6 +3025,8 @@ and closure ?(on_stack = false) ?(register = true) fc (lam : lambda) : string =
         line fc "stn_dup(%s); %s->%s = %s;" p o (cap_field v) p
       end else line fc "%s->%s = %s;" o (cap_field v) (dup_expr st (ts fc v.vty) (var_read fc v)))
     caps;
+  (* closures inside this one were compiled since: the code named last is this one's again *)
+  last_closure := name ^ "_code";
   Printf.sprintf "((StnClosure*)%s)" o
 
 (* ---------- places ---------- *)
@@ -5127,6 +5136,8 @@ and stmt_at fc (s : tstmt) =
 and named_closure fc (v : var) (lam : lambda) =
   let stays = Escape.named_stays v && not v.vcell && stacks_on () in
   let c = closure ~on_stack:stays ~register:false fc lam in
+  (* a call of the name calls the closure's code, which is known here *)
+  if not v.vcell then Hashtbl.replace known_code v.vid !last_closure;
   let f = List.hd fc.frames in
   fc.frames <- List.tl fc.frames;
   emit_drops fc f;
@@ -5700,7 +5711,10 @@ let compile_instance st cname uname tys =
   note_moves st (List.filter_map (fun (v, m, _) -> if m = MTake then Some v else None) params) tf.fbody;
   let yields = List.mem "yield" sg.smods && not each in
   if yields then gen_mode := Some { gbuf = b; gfields = []; gstates = 0; grel = [] }
-  else pr b "%s%s {\n" (if is_main then "" else "STN_HOT ") header;
+  else pr b "%s%s%s {\n" (if is_main then "" else "STN_HOT ")
+      (* a small function that is handed a closure is written into its callers (see Escape) *)
+      (if (not st.debug) && (not is_main) && (not lend) && Escape.inline_hint uname && stacks_on () then "__attribute__((always_inline)) " else "")
+      header;
   let body_start = Buffer.length b in
   (* the entry main calls this through, if it loops: the same parameters, hot, never inlined *)
   if not (is_main || lend || yields || each) then begin
@@ -5716,6 +5730,7 @@ let compile_instance st cname uname tys =
   end;
   st.in_main := is_main;
   push fc FFun;
+  Hashtbl.reset code_locals;
   List.iter
     (fun (v, m, t) ->
       let n = var_name v in
@@ -5739,7 +5754,14 @@ let compile_instance st cname uname tys =
             let kind = new_cell fc v cn c (dup_expr st t n) in
             Hashtbl.replace fc.vars v.vid (VCell (c, t));
             (List.hd fc.frames).owned <- (c, TNamed (kind, [ t ])) :: (List.hd fc.frames).owned
-          end else Hashtbl.replace fc.vars v.vid (if lend then VPtr n else VDirect n))
+          end else begin
+            Hashtbl.replace fc.vars v.vid (if lend then VPtr n else VDirect n);
+            match repr t with
+            | TFn _ when not (lend || yields || each) ->
+                line fc "void* %s_code = %s->code;" n n;
+                Hashtbl.replace code_locals n ()
+            | _ -> ()
+          end)
     params;
   (* the parameters that are handed a value with no other holder (section 6.2) *)
   if not lend then
@@ -6051,6 +6073,7 @@ let verify_text st =
 let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~debug : string =
   Escape.compute prog;
   Escape.compute_locals prog;
+  Escape.compute_inlined prog;
   if not !u_inferring then begin
     (* which results are unique without being declared so: see u_inferred *)
     Hashtbl.reset u_inferred;
