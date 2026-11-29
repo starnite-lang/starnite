@@ -1260,6 +1260,8 @@ Compilation. The function is written as three pieces: a frame holding its parame
 
 A `for` loop over a call of a yielding function may be compiled with the function's body in place of the loop and the loop's body in place of its `yield`, with no iterator made. What the program does is the same: the arguments of the call, and of the calls inside it, are evaluated once, in their order, before the first value. The bootstrap compiler does this for a function with up to three `yield`s that is not being written into itself.
 
+A `for` loop over a call of a yielding function that yields from itself may be compiled as a call that runs the function through, with the body of the loop as a function it calls for each value. What the program does is the same, except that the run is then as deep on the stack as the function calls itself, and ends with a trap where that is too deep (section 9.7), as for any function. The bootstrap compiler does this where the body of the loop does not itself yield.
+
 A comprehension over an `Iter[T]` runs over the array of its values.
 
 Limits in this version (E0330):
