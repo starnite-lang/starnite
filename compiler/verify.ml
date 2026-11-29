@@ -105,7 +105,11 @@ let tokens (text : string) lo hi (f : int -> token -> unit) =
       let called = j < hi && text.[j] = '(' && not (j + 2 < hi && text.[j + 1] = '*' && text.[j + 2] = ')') in
       (* a member that is called, with or without a cast closed around it *)
       let cast_called = j < hi && text.[j] = ')' && (let k = skip_space (j + 1) in k < hi && text.[k] = '(') in
+      (* the code of a closure, read into a local where the function started (see Cgen.code_locals) *)
+      let n = String.length name in
+      let local_code = cast_called && n > 5 && String.sub name (n - 5) 5 = "_code" in
       if member then (if called || cast_called then f s Pointer)
+      else if local_code then f s Pointer
       else f s (if called then Call name else Ref name)
     end else if c >= '0' && c <= '9' then begin
       (* a number, with any suffix: not a name *)
