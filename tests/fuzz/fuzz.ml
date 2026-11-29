@@ -1828,6 +1828,12 @@ let first_difference a b =
 (* The oracles of a program: it checks, and the interpreter and the C build agree. A program that is split
    across a module is also the one file that its text is, and the interpreter must do the same with that.
    A shrink for the difference between the two does not need the C build. *)
+(* whether what was generated, after the prelude, has a function that yields or takes values from one *)
+let uses_yield text =
+  match index_of text generated_marker with
+  | Some i -> let rest = String.sub text i (String.length text - i) in List.exists (contains rest) [ "yield"; "y_"; "iter(" ]
+  | None -> contains text "yield"
+
 let differential ?(c_build = true) starnite tmp path text =
   write_program path text;
   let ci, oi = run starnite tmp [ "check" ] path in
@@ -1840,6 +1846,18 @@ let differential ?(c_build = true) starnite tmp path text =
   else
     let ri, out_i = run starnite tmp [ "run"; "--interp" ] path in
     let rc, out_c = if c_build then run starnite tmp [ "run" ] path else (ri, out_i) in
+    (* A program with functions that yield is built once more with each of them made an iterator and
+       every local kept in its frame: the compiler chooses between three forms for a loop over one, and
+       all of them must do what the interpreter does. *)
+    let rc, out_c =
+      if c_build && ri = rc && out_i = out_c && uses_yield text then begin
+        let forms = [ "STN_NO_FUSE"; "STN_NO_EACH"; "STN_GEN_ALL" ] in
+        List.iter (fun v -> Unix.putenv v "1") forms;
+        let r = run starnite tmp [ "run" ] path in
+        List.iter (fun v -> Unix.putenv v "") forms;
+        r
+      end
+      else (rc, out_c) in
     if ri <> rc || out_i <> out_c then `Differ (ri, out_i, rc, out_c)
     else if not (is_split text) then `Agreed
     else begin
