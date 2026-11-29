@@ -2342,8 +2342,10 @@ and infer_lambda c l ps body exp : texpr =
   ignore saved_decl;
   let feff = { errs = c'.errs; io = c'.io; poly = false } in
   c.errs <- saved_errs; c.io <- saved_io; c.in_try <- saved_try;
-  c.obligations <- c'.obligations @ c.obligations;
-  c.unsolved <- c'.unsolved @ c.unsolved;
+  (* c' began as a copy of c, so its lists already hold c's: appending them to c's again doubled
+     both at every closure, and a function with some twenty closures ran out of memory *)
+  c.obligations <- c'.obligations;
+  c.unsolved <- c'.unsolved;
   pop_frame c;
   let fty = { fps = List.map2 (fun (p : Syntax.param) v -> (p.pmode, v.vty)) ps params; fret = tbody.ty; feff } in
   incr lambda_counter;
@@ -2980,8 +2982,9 @@ and check_stmt c (s : Syntax.stmt) : tstmt =
       let c' = { c with declared = None; errs = []; io = false; in_try = 0; loops = 0; ret; lend_kind = None; yields = None } in
       let body = check_block c' (Option.get fd.fbody) (Some ret) l in
       pop_frame c;
-      c.obligations <- c'.obligations @ c.obligations;
-      c.unsolved <- c'.unsolved @ c.unsolved;
+      (* c' began as a copy of c: its lists already hold c's *)
+      c.obligations <- c'.obligations;
+      c.unsolved <- c'.unsolved;
       let fty = { fps = List.map2 (fun (p : Syntax.param) v -> (p.pmode, v.vty)) ps params; fret = ret; feff = { errs = c'.errs; io = c'.io; poly = false } } in
       incr lambda_counter;
       let lam = { lparams = params; lbody = body; lcaps = lr.caps; lfn = fty; lname = Printf.sprintf "%s_%d" fd.fname !lambda_counter } in
