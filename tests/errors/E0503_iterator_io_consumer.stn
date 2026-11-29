@@ -1,0 +1,11 @@
+# expect: E0503 7:1
+fn noisy(n: Int) -> yield Int ! io:
+    for i in 0..n:
+        print(f"making {i}")
+        yield i
+
+fn total*(n: Int) -> Int:
+    var t = 0
+    for x in noisy(n):
+        t += x
+    t

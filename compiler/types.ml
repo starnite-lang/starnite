@@ -100,7 +100,8 @@ let rec show_ty t =
   (* an Iter says what asking it for a value can fail with: nothing, or whatever the iterator it was handed can *)
   | TNamed ("Iter", [ t; e ]) -> (
       match repr e with
-      | TErr (_ :: _ as es) -> "Iter[" ^ show_ty t ^ "] ! " ^ String.concat " | " (List.map show_ty es)
+      | TErr (_ :: _ as es) ->
+          "Iter[" ^ show_ty t ^ "] ! " ^ String.concat " | " (List.map (fun e -> match repr e with TNamed ("#io", []) -> "io" | _ -> show_ty e) es)
       | _ -> "Iter[" ^ show_ty t ^ "]")
   | TNamed (n, []) -> n
   | TNamed (n, ts) -> n ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"

@@ -1,0 +1,11 @@
+# expect: E0503 10:1
+fn count(n: Int) -> yield Int:
+    for i in 0..n:
+        yield i
+
+fn shout(x: Int) -> Int ! io:
+    print(f"{x}")
+    x
+
+fn total*(n: Int) -> Int:
+    sum(map(count(n), fn(x): shout(x)))

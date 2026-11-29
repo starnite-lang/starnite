@@ -1,0 +1,86 @@
+# What asking an iterator for a value does is done then, and is known from its type (section
+# 10.6): a comprehension over an Iter asks for the values one at a time, as the for loop it stands
+# for; io that a yielding function performs is performed where a value is asked for, and is the
+# io of whoever asks; a yielding function wrapped in a function keeps what it can fail with; and
+# an iterator that is let go part way does not wait for ever in the reference interpreter.
+type Bad = Bad(why: Str)
+
+fn source() -> yield Int ! io:
+    write("a")
+    yield 1
+    write("b")
+    yield 2
+
+fn observe(x: Int) -> Int ! io:
+    write(f"{x}")
+    x * 10
+
+fn count(from: Int, to: Int) -> yield Int:
+    var i = from
+    while i < to:
+        yield i
+        i += 1
+
+fn failing() -> yield Int ! Bad:
+    yield 1
+    fail(Bad("after one"))
+
+fn strict(x: Int) -> Int ! Bad:
+    if x > 0:
+        fail(Bad(f"at {x}"))
+    x
+
+fn nest(n: Int) -> yield Int:
+    if n == 0:
+        return
+    yield n
+    yield from nest(n - 1)
+
+# makes an iterator that performs io, and performs none itself
+fn quiet(n: Int) -> Int:
+    let it = source()
+    n
+
+fn opened() -> Iter[Int, io]:
+    source()
+
+fn main() ! io:
+    let xs = [observe(x) for x in source()]
+    print(f" {xs}")
+    let pairs = {x: observe(x) for x in source()}
+    print(f" {pairs}")
+    let seen = {observe(x) for x in source()}
+    print(f" {len(seen)}")
+    print(f"{[x * x for x in count(0, 6) if x % 2 == 0]} {[(a, b) for a in count(0, 2) for b in count(10, 12)]}")
+    # the source fails after one value: what was done with that value was done
+    match try [observe(x) for x in failing()]:
+        Ok(ys) -> print(f" ok {ys}")
+        Err(Bad(w)) -> print(f" failed {w}")
+    # the comprehension fails on the first value: the source is asked for no more
+    match try [strict(x) for x in limit(count(1, 1000000000), 5)]:
+        Ok(ys) -> print(f"ok {ys}")
+        Err(Bad(w)) -> print(f"failed {w}")
+    print(f"{quiet(7)}")
+    let kept: Iter[Int] ! io = opened()
+    print(f" {sum(kept)}")
+    # a yielding function is not a value; a function that calls it is, and keeps its failures
+    let make = fn(): failing()
+    var it = make()
+    let first = try next(mut it)
+    let second = try next(mut it)
+    match first:
+        Ok(v) -> print(f"first {v}")
+        Err(Bad(w)) -> print(f"first failed {w}")
+    match second:
+        Ok(v) -> print(f"second {v}")
+        Err(Bad(w)) -> print(f"second failed {w}")
+    # thousands of iterators let go part way, one after another
+    var total = 0
+    for round in 0..3000:
+        var part = count(round, round + 5)
+        total += next(mut part) ?: 0
+        if any(count(0, 100), fn(x): x == 3):
+            total += 1
+        var deep = nest(4)
+        total += (next(mut deep) ?: 0) + (next(mut deep) ?: 0)
+    print(f"{total}")

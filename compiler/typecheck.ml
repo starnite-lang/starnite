@@ -244,14 +244,19 @@ let validate_any_uses tb =
 (* The second argument of Iter is what asking for a value can fail with: an error set, or
    [iter_any] for a parameter written `Iter[T]`, which takes an iterator that fails with anything
    and lets it fail through the function, as a function parameter does (section 7.2). *)
+let iter_seen = ref false
 let iter_any = TNamed ("#AnyErr", [])
 let is_iter_any t = match repr t with TNamed ("#AnyErr", []) -> true | _ -> false
+(* among what an iterator can fail with: that asking it for a value performs io *)
+let iter_io = TNamed ("#io", [])
+let is_iter_io t = match repr t with TNamed ("#io", []) -> true | _ -> false
 
 let rec conv_ty tb (tps : string list) (self : ty option) (t : Syntax.ty) : ty =
   match t with
   | TyPath ([ "Iter" ], a :: errs, _) when find_decl tb "Iter" <> Absent ->
       (* `Iter[T]`, and `Iter[T] ! E | F` for one that can fail *)
-      TNamed ("Iter", [ conv_ty tb tps self a; TErr (List.map (conv_ty tb tps self) errs) ])
+      let one = function Syntax.TyPath ([ "io" ], [], _) -> iter_io | e -> conv_ty tb tps self e in
+      TNamed ("Iter", [ conv_ty tb tps self a; TErr (List.map one errs) ])
   | TyPath ([ "Self" ], [], l) -> (
       match self with Some s -> s | None -> err "E0101" l "Self is only valid inside a trait or impl")
   | TyPath ([ n ], [], _) when List.mem n tps -> TParam n
@@ -1159,6 +1164,22 @@ and check_or_infer c (e : Syntax.expr) (expected : ty option) : texpr =
       let tx = check c x elt in
       let tn = check c n (TInt IInt) in
       mk (XCall (CBuiltin ("repeat@Array", [ elt ]), [ { amode = MBorrow; a = tx }; { amode = MBorrow; a = tn } ], [])) (TArray elt) l
+  | Comp (body, comps) when comp_over_iter c comps ->
+      (* over an Iter, a comprehension asks for the values one at a time, as the for loop it
+         stands for does: what the source does and what the comprehension does take turns *)
+      let want = match exp with Some t -> Some t | None -> None in
+      check_or_infer c (comp_loop l body comps) want
+  | MapComp (kb, vb, comps) when comp_over_iter c comps ->
+      let k, v = match exp with Some (TNamed ("Map", [ k; v ])) -> (k, v) | _ -> (fresh (), fresh ()) in
+      let pair = TTuple [ k; v ] in
+      let pairs = check c (comp_loop l { d = Syntax.Tuple [ kb; vb ]; loc = l } comps) (TArray pair) in
+      need_key c l k;
+      mk (XCall (CBuiltin ("from_pairs@Map", [ k; v ]), [ { amode = MBorrow; a = pairs } ], [])) (TNamed ("Map", [ k; v ])) l
+  | SetComp (body, comps) when comp_over_iter c comps ->
+      let k = match exp with Some (TNamed ("Set", [ k ])) -> k | _ -> fresh () in
+      let items = check c (comp_loop l body comps) (TArray k) in
+      need_key c l k;
+      mk (XCall (CBuiltin ("from_items@Set", [ k ]), [ { amode = MBorrow; a = items } ], [])) (TNamed ("Set", [ k ])) l
   | Comp (body, comps) ->
       push_frame c ();
       let tcs = List.map (fun cp -> check_comp c cp) comps in
@@ -1257,6 +1278,36 @@ and show_expr c (te : texpr) : texpr =
       if (match t with TVar _ -> true | _ -> false) then c.obligations <- (t, "Show", [], te.l) :: c.obligations;
       mk (XCall (CTrait ("Show", [], "show", te.ty, []), [ { amode = MBorrow; a = te } ], [])) TStr te.l
 
+(* whether a comprehension runs over an Iter anywhere: its sources are looked at, and what that
+   did is undone *)
+and comp_over_iter c (comps : Syntax.comp list) : bool =
+  let snap = snapshot c in
+  iter_seen := false;
+  (try push_frame c (); ignore (List.map (fun cp -> check_comp c cp) comps) with Error _ -> ());
+  restore c snap;
+  !iter_seen
+
+(* `[e for p in a if c for q in b]` as the loops it stands for, giving the array:
+     var acc = []
+     for p in a:
+         if c:
+             for q in b:
+                 push(mut acc, e)
+     acc *)
+and comp_loop l (body : Syntax.expr) (comps : Syntax.comp list) : Syntax.expr =
+  let open Syntax in
+  let acc = Printf.sprintf "__comp_%d_%d" l.line l.col in
+  let e d = { d; loc = l } and st s = { s; sloc = l } in
+  let push = st (Expr (e (Call (e (Name "push"), [ { aname = None; amode = Some MMut; aexpr = e (Name acc); aloc = l };
+                                                  { aname = None; amode = None; aexpr = body; aloc = body.loc } ])))) in
+  let rec loops = function
+    | [] -> push
+    | (cp : comp) :: rest ->
+        let inner = loops rest in
+        let inner = match cp.cif with Some cnd -> st (If ([ (cnd, [ inner ]) ], None)) | None -> inner in
+        st (For (false, cp.cpat, MBorrow, cp.citer, [ inner ])) in
+  e (BlockE [ st (Var (false, acc, None, e (ArrayLit []))); loops comps; st (Expr (e (Name acc))) ])
+
 and check_comp c (cp : Syntax.comp) : tcomp =
   let src, elt = check_iter c cp.citer MBorrow in
   let p = check_pat c cp.cpat elt false in
@@ -1277,6 +1328,7 @@ and check_iter c (it : Syntax.expr) mode : titer * ty =
        (* a comprehension over an Iter runs over the array of its values (a for loop asks for them
           one at a time instead: see the For statement) *)
        | TNamed ("Iter", t :: _) ->
+           iter_seen := true;
            if mode = MMut then err "E0201" it.loc "the values of an Iter cannot be visited with mut: each is handed over as it is made";
            restore c snap;
            let open Syntax in
@@ -1316,6 +1368,10 @@ and infer_name c l n exp : texpr =
                   let sg = Hashtbl.find c.tb.fns u in
                   if sg.slend <> None then
                     err "E0320" l "'%s' lends a place, so it cannot be used as a function value" n;
+                  (* a call of it makes an iterator whose type says what the function fails with and
+                     does: a function value has one type for every call, and cannot say that *)
+                  if List.mem "yield" sg.smods then
+                    err "E0330" l "'%s' is declared -> yield, so it cannot be used as a function value; wrap it, as in fn(...): %s(...)" n n;
                   (* a built-in has no body to make a closure block of, on the interpreter and in C alike *)
                   if is_builtin u then err "E0201" l "'%s' is built in, so it is called directly; wrap it to use it as a value, as in fn(...): %s(...)" n n;
                   let s, ps, ret, eff = instantiate sg in
@@ -1329,6 +1385,8 @@ and infer_name c l n exp : texpr =
                       let sg = Hashtbl.find c.tb.fns u in
                       if sg.slend <> None then
                         err "E0320" l "'%s' lends a place, so it cannot be used as a function value" n;
+                      if List.mem "yield" sg.smods then
+                        err "E0330" l "'%s' is declared -> yield, so it cannot be used as a function value; wrap it, as in fn(...): %s(...)" n n;
                       let s, ps, ret, eff = instantiate sg in
                       let ty = TFn { fps = List.map (fun (m, _, t, _) -> (m, t)) ps; fret = ret; feff = eff } in
                       (match exp with Some t -> unify_at l t ty | None -> ());
@@ -1543,7 +1601,12 @@ and args_finish c l (st : args_state) (all : targ list) : targ list * eff list =
           | TFn pf, TFn af when pf.feff.poly && af.feff.poly -> poly_effs := { errs = []; io = false; poly = true } :: !poly_effs
           | TNamed ("Iter", [ _; pe ]), TNamed ("Iter", [ _; ae ]) when is_iter_any pe -> (
               match repr ae with
-              | TErr es -> if es <> [] then poly_effs := { errs = es; io = false; poly = false } :: !poly_effs
+              | TErr es ->
+                  (* what asking this iterator for a value can fail with and whether it performs
+                     io are this call's, since the function may ask *)
+                  let io = List.exists is_iter_io es in
+                  let es = List.filter (fun e -> not (is_iter_io e)) es in
+                  if es <> [] || io then poly_effs := { errs = es; io; poly = false } :: !poly_effs
               | _ -> poly_effs := { errs = []; io = false; poly = true } :: !poly_effs)
           | _ -> ())
       | _ -> ())
@@ -1725,12 +1788,14 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
   let ret =
     if not yields then ret
     else begin
-      if eff.io then c.io <- true;
       match repr ret with
       | TNamed ("Iter", [ it; open_ ]) ->
           let errs = List.concat_map (fun (e : eff) -> e.errs) (eff :: poly) in
           let errs = List.concat_map (fun e -> match repr e with TErr ts -> ts | _ -> [ e ]) (List.map zonk errs) in
           let errs = List.fold_left (fun acc e -> if mem_ty e acc then acc else acc @ [ e ]) [] errs in
+          (* io that the function, a function it was handed or an iterator it was handed performs
+             is performed when a value is asked for, not here *)
+          let errs = if List.exists (fun (e : eff) -> e.io) (eff :: poly) then errs @ [ iter_io ] else errs in
           let found = TNamed ("Iter", [ it; (if List.exists (fun (e : eff) -> e.poly) poly then iter_any else TErr errs) ]) in
           (* where the call is expected to give an iterator that fails with something else *)
           (match repr open_ with

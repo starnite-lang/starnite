@@ -448,8 +448,32 @@ let each_bodies : (Buffer.t * ty) list ref = ref []
    that is, so that the loop asks it for its values by name and the C compiler can see into it *)
 let gen_known : (int, string) Hashtbl.t = Hashtbl.create 16
 
+(* whether a value of the type holds an iterator anywhere in it: such a value cannot have a second
+   holder either, or the two would advance one iterator between them *)
+let holds_iter st (t : ty) : bool =
+  let seen = Hashtbl.create 8 in
+  let rec go t =
+    match repr t with
+    | TNamed ("Iter", _) -> true
+    | TArray e -> go e
+    | TTuple ts -> List.exists go ts
+    | TNamed (("Map" | "Set"), args) -> List.exists go args
+    | TNamed _ as t when is_struct st t || is_data st t ->
+        let k = mangle t in
+        if Hashtbl.mem seen k then false
+        else begin
+          Hashtbl.replace seen k ();
+          if is_struct st t then List.exists (fun (_, ft) -> go ft) (struct_fields st t)
+          else List.exists (fun (_, fs) -> List.exists (fun (_, ft) -> go ft) fs) (variants st t)
+        end
+    | _ -> false in
+  go t
+
 let dup_expr st t e =
   if not (needs_rc st t) then e
+  else if (match repr t with TNamed ("Iter", _) -> false | _ -> true) && holds_iter st t then
+    raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
+      Printf.sprintf "a value that holds an iterator cannot be copied: this %s is used again after this, or is only lent. Hand it over at its last use, or take the iterator out of it" (show_ty t)))
   else
     match repr t with
     | TStr -> Printf.sprintf "stn_str_dup(%s)" e
@@ -603,6 +627,10 @@ let rec deep_into st (t : ty) : string =
   name
 
 let deep_copy st (t : ty) (e : string) : string =
+  if holds_iter st t then
+    raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
+      Printf.sprintf "a value that holds an iterator cannot be copied, by copy() either: an iterator has one holder (%s)" (show_ty t)))
+  else
   if not (boxy st t) then dup_expr st t e
   else begin
     let into = deep_into st t in

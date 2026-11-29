@@ -23,12 +23,18 @@ type value =
   | VAny of ty * value           (* a trait value: the hidden type and the value (section 3.4) *)
   | VMap of (value * value) array   (* entries in insertion order; never mutated in place (section 3.6) *)
   | VSet of value array
-  | VIter of gen                 (* what a `-> yield T` function gives (section 10.6) *)
+  | VIter of gen_handle          (* what a `-> yield T` function gives (section 10.6) *)
 
 (* A function that yields runs in a thread of its own, which is let run only while a value is
    being asked of it: asking hands the turn over and waits for it to come back, with the value
    or with word that the function has ended. So exactly one of the two runs at any time, and the
    function's locals are simply where its thread left them. *)
+(* What a program holds of an iterator. The thread of the function holds the [gen] and not this,
+   so when the program has let the iterator go this is collected, and its finaliser tells the
+   thread to end: a function that stopped at a yield and will never be asked again does not wait
+   for ever. *)
+and gen_handle = { hg : gen }
+
 and gen = {
   gm : Mutex.t;
   gc : Condition.t;
@@ -37,8 +43,11 @@ and gen = {
   mutable gdone : bool;
   mutable gfail : exn option;    (* what ended it, to be raised where the value was asked for *)
   mutable gstarted : bool;
+  mutable gcancel : bool;        (* nothing holds the iterator any more: the function is to end where it waits *)
   gbody : unit -> unit;
 }
+
+exception Gen_cancelled
 
 exception Failed of ty * value
 exception Partial of value list * exn
@@ -111,10 +120,30 @@ let gen_yield (v : value) =
       g.gitem <- Some v;
       g.gturn <- false;
       Condition.broadcast g.gc;
-      while not g.gturn do Condition.wait g.gc g.gm done;
+      while not (g.gturn || g.gcancel) do Condition.wait g.gc g.gm done;
+      (* let go while it waited: it unwinds, releasing the iterators it holds in turn *)
+      if g.gcancel then raise Gen_cancelled;
       cur_gen := Some g
 
-let new_gen body = { gm = Mutex.create (); gc = Condition.create (); gturn = false; gitem = None; gdone = false; gfail = None; gstarted = false; gbody = body }
+let gens_made = ref 0
+
+let new_gen body : gen_handle =
+  let g = { gm = Mutex.create (); gc = Condition.create (); gturn = false; gitem = None; gdone = false; gfail = None; gstarted = false;
+            gcancel = false; gbody = body } in
+  let h = { hg = g } in
+  Gc.finalise (fun (h : gen_handle) ->
+      let g = h.hg in
+      if g.gstarted && not g.gdone then begin
+        Mutex.lock g.gm;
+        g.gcancel <- true;
+        Condition.broadcast g.gc;
+        Mutex.unlock g.gm
+      end) h;
+  (* iterators that were let go are found by the collector: it is run often enough that the
+     threads of a program that makes many short-lived ones do not pile up *)
+  incr gens_made;
+  if !gens_made land 255 = 0 then Gc.full_major ();
+  h
 
 let scoped f =
   let saved = !busy in
@@ -880,7 +909,7 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
   | "bench_begin@Str", _ -> bench_turn := false; pure VUnit
   | "bench_running@", [] -> bench_turn := not !bench_turn; pure (VBool !bench_turn)
   | "clock_ns@", [] -> pure (VInt (Int64.of_float (Unix.gettimeofday () *. 1e9)))
-  | "next@Iter", [ VIter g ] ->
+  | "next@Iter", [ VIter { hg = g } ] ->
       ((match gen_next g with Some v -> VVariant (1, [| v |]) | None -> VVariant (0, [||])), vals)
   | "len@Array", [ VArr a ] -> pure (VInt (Int64.of_int (Array.length a)))
   | "push@Array", [ VArr a; x ] -> (VUnit, [ VArr (Array.append a [| x |]); x ])
