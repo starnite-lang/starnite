@@ -357,6 +357,24 @@ fn y_total(take it: Iter[Int]) -> Int:
         s = s +% x
     s
 
+fn h_apply(f: fn(Int) -> Int, x: Int) -> Int:
+    f(x)
+
+fn h_twice(f: fn(Int) -> Int, x: Int) -> Int:
+    h_apply(f, h_apply(f, x))
+
+fn h_each(xs: Array[Int], f: fn(Int) -> Int) -> Int:
+    var total = 0
+    for x in xs:
+        total = total +% f(x)
+    total
+
+fn h_keep(f: fn(Int) -> Int) -> fn(Int) -> Int:
+    f
+
+fn h_both(f: fn(Int) -> Int) -> Array[fn(Int) -> Int]:
+    [f, f]
+
 fn y_seen(n: Int, bad: Int) -> Int ! io, YBad:
     var s = 0
     for x in y_upto(n, bad):
@@ -656,6 +674,47 @@ let rec ystmts g ind left d : string list =
     one @ (if chance g 0.6 then ystmts g ind left d else [])
   end
 
+(* Closures (sections 10.1 and 10.2). One written for a parameter that cannot outlive the call, or
+   bound to a name that is only called and lent, is built in the stack frame, and so is the cell of
+   a variable it writes; one that is kept is on the heap. Both must do what the interpreter does. *)
+let cstmt g ind : string list =
+  let p = String.make (4 * ind) ' ' in
+  let body () =
+    match int g 5, vars_of g "Int", vars_of g "Str", vars_of g "Array[Int]" with
+    | 0, v :: _, _, _ -> sprintf "x +%% %s" v
+    | 1, _, s :: _, _ -> sprintf "x +%% len(%s)" s
+    | 2, _, _, a :: _ -> sprintf "x *%% len(%s)" a
+    | 3, _, _, _ -> sprintf "x +%% %s" (expr g "Int" 1)
+    | _ -> sprintf "x *%% %s" (small g) in
+  let lam () = sprintf "fn(x): %s" (body ()) in
+  let xs () = expr g "Array[Int]" 1 in
+  match int g 8 with
+  | 0 -> [ sprintf {|%sprint(f"{h_apply(%s, %s)} {h_twice(%s, %s)}")|} p (lam ()) (small g) (lam ()) (small g) ]
+  | 1 -> [ sprintf {|%sprint(f"{h_each(%s, %s)}")|} p (xs ()) (lam ()) ]
+  | 2 ->
+      (* with a name: called and lent *)
+      let f = fresh g "c" in
+      [ sprintf "%slet %s = fn(x: Int): %s" p f (body ()); sprintf {|%sprint(f"{%s(%s)} {h_each(%s, %s)} {h_twice(%s, 2)}")|} p f (small g) (xs ()) f f ]
+  | 3 ->
+      (* a local function that writes a variable: the variable is a cell *)
+      let n = fresh g "n" and f = fresh g "c" in
+      [ sprintf "%svar %s = %s" p n (small g); sprintf "%sfn %s(x: Int) -> Int:" p f; sprintf "%s    %s = %s +%% x" p n n; sprintf "%s    %s" p n;
+        sprintf {|%sprint(f"{h_each(%s, %s)} {%s(3)}")|} p (xs ()) f f; sprintf {|%sprint(f"{%s}")|} p n ]
+  | 4 ->
+      (* kept: returned by the function it was given to *)
+      let f = fresh g "c" in
+      [ sprintf "%slet %s = h_keep(%s)" p f (lam ()); sprintf {|%sprint(f"{%s(%s)} {h_apply(%s, 1)}")|} p f (small g) f ]
+  | 5 ->
+      let f = fresh g "c" and k = fresh g "c" in
+      [ sprintf "%slet %s = fn(x: Int): %s" p f (body ()); sprintf "%slet %s = h_both(%s)" p k f;
+        sprintf {|%sprint(f"{%s[0](1)} {%s[1](2)} {%s(3)}")|} p k k f ]
+  | 6 ->
+      (* one variable, a closure that stays and one that is kept *)
+      let n = fresh g "n" and f = fresh g "c" and k = fresh g "c" in
+      [ sprintf "%svar %s = %s" p n (small g); sprintf "%sfn %s(x: Int) -> Int:" p f; sprintf "%s    %s = %s +%% x" p n n; sprintf "%s    %s" p n;
+        sprintf "%slet %s = h_keep(fn(x): x +%% %s)" p k n; sprintf {|%sprint(f"{h_each(%s, %s)} {%s(1)}")|} p (xs ()) f k ]
+  | _ -> [ sprintf {|%sprint(f"{h_apply(fn(x): h_apply(fn(y): y +%% x, x), %s)}")|} p (small g) ]
+
 (* A statement that takes values from an iterator. *)
 let ystmt g ind d ~stmts : string list =
   let p = String.make (4 * ind) ' ' in
@@ -716,6 +775,7 @@ and stmt g ind d =
   let k = int g 20 in
   let fallback () = [ sprintf "%sprint(%s)" p (leaf g "Str") ] in
   if d > 0 && chance g 0.12 then ystmt g ind d ~stmts
+  else if chance g 0.08 then cstmt g ind
   else if k <= 1 || d <= 0 then begin
     let t = choice g all_types in
     let n = fresh g "v" in
