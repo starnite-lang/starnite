@@ -6038,7 +6038,11 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   if check_only then begin
     (* What this backend refuses (a copy of an iterator among it, section 10.6) is refused whether or
        not main reaches the function: every function without type parameters is compiled here. *)
-    let plain = List.filter (fun u -> (Hashtbl.find prog.fns u).fsig.stparams = [] && not (List.mem u checked)) prog.fn_order in
+    (* The prelude's own are left out, and so is all of it where the copies are being explained: that
+       is a report on the program that runs. *)
+    let plain =
+      if explain <> None then []
+      else List.filter (fun u -> let sg = (Hashtbl.find prog.fns u).fsig in sg.stparams = [] && sg.smodule <> "core" && not (List.mem u checked)) prog.fn_order in
     List.iter (fun u -> ignore (!request_instance st u [])) (checked @ (if main_u = "" then [] else [ main_u ]) @ plain);
     let rec drain () =
       if not (Queue.is_empty st.queue) then begin
