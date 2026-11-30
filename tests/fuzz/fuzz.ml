@@ -318,6 +318,51 @@ fn u_sum(xs: UList) -> Int:
     match xs:
         UNil -> 0
         UCons(x, rest) -> x +% u_sum(rest)
+
+type YTree = YLeaf | YNode(l: YTree, v: Int, r: YTree)
+type YBad = YBad(n: Int)
+
+fn y_tree(n: Int) -> YTree:
+    if n <= 0:
+        return YLeaf
+    YNode(y_tree(n - 1), n, y_tree(n - 2))
+
+fn y_walk(t: YTree) -> yield Int:
+    match t:
+        YLeaf -> return
+        YNode(l, v, r) ->
+            yield from y_walk(l)
+            yield v
+            yield from y_walk(r)
+
+fn y_count(a: Int, b: Int) -> yield Int:
+    var i = a
+    while i < b:
+        yield i
+        i += 1
+
+fn y_upto(n: Int, bad: Int) -> yield Int ! io, YBad:
+    var i = 0
+    while i < n:
+        if i == bad:
+            fail(YBad(i))
+        let held = f"at {i}"
+        yield i
+        print(held)
+        i += 1
+
+fn y_total(take it: Iter[Int]) -> Int:
+    var s = 0
+    for x in it:
+        s = s +% x
+    s
+
+fn y_seen(n: Int, bad: Int) -> Int ! io, YBad:
+    var s = 0
+    for x in y_upto(n, bad):
+        print(f"seen {x}")
+        s = s +% x
+    s
 |}
 
 (* The text of a program is one file, with a comment line between the prelude and what is generated.
@@ -353,6 +398,7 @@ type gen = {
      loop, multiplies its length at every turn, and the program does not finish in the time a run
      is given. A loop over a range has a fixed number of turns and is no such loop. *)
   mutable array_loops : int;
+  mutable ygens : string list;                             (* functions that yield Int, of (Int, Array[Int]) *)
 }
 
 let int g k = Random.State.int g.rng k
@@ -532,13 +578,145 @@ let with_scope g vars f =
 
 let declare g v = match List.rev g.scopes with last :: rest -> g.scopes <- List.rev ((last @ [ v ]) :: rest) | [] -> ()
 
+
+(* ---------- functions that yield (section 10.6) ---------- *)
+
+(* a small count whatever the expression gives *)
+let few g k = sprintf "(%s) %% %d" (expr g "Int" 1) k
+
+(* An expression of type Iter[Int] with few values: a call of a function that yields, of the
+   prelude or of the program, or one of those through the adapters. The compiler writes some of
+   these in place of the loop that runs over them and makes an iterator of the others; which,
+   depends on the shape, and all of them must do what the interpreter does. *)
+let rec iter_expr g d =
+  let lam () =
+    match int g 4, vars_of g "Int" with
+    | 0, v :: _ -> sprintf "fn(x): x +%% %s" v
+    | 1, _ -> "fn(x): x *% 3"
+    | _ -> sprintf "fn(x): x +%% %s" (small g) in
+  let keep () = choice g [| "fn(x): x % 2 == 0"; "fn(x): x > 1"; "fn(x): x != 3"; "fn(x): true" |] in
+  let base () =
+    match int g 6 with
+    | 0 -> sprintf "y_count(%s, 4 + %s)" (few g 5) (few g 5)
+    | 1 -> sprintf "iter(%s)" (expr g "Array[Int]" 1)
+    | 2 -> sprintf "y_walk(y_tree(%s))" (few g 6)
+    | 3 | 4 when g.ygens <> [] -> sprintf "%s(%s, %s)" (choice_l g g.ygens) (expr g "Int" 1) (expr g "Array[Int]" 1)
+    | _ -> sprintf "y_count(0, %d)" (int g 6) in
+  if d <= 0 then base ()
+  else
+    match int g 8 with
+    | 0 -> sprintf "map(%s, %s)" (iter_expr g (d - 1)) (lam ())
+    | 1 -> sprintf "filter(%s, %s)" (iter_expr g (d - 1)) (keep ())
+    | 2 -> sprintf "limit(%s, %d)" (iter_expr g (d - 1)) (int g 5)
+    | 3 -> sprintf "skip(%s, %d)" (iter_expr g (d - 1)) (int g 4)
+    | _ -> base ()
+
+(* The body of a function that yields Int, with p0: Int and p1: Array[Int] in scope. [left] is
+   how many more yields it may write: up to three are written in place of a loop, more make an
+   iterator. *)
+let rec ystmts g ind left d : string list =
+  let p = String.make (4 * ind) ' ' in
+  let value () = expr g "Int" 2 in
+  if !left <= 0 then []
+  else begin
+    let one =
+      match (if d <= 0 then 0 else int g 10) with
+      | 0 | 1 -> decr left; [ sprintf "%syield %s" p (value ()) ]
+      | 2 ->
+          (* a counter and a string alive across the yield *)
+          let i = fresh g "i" and h = fresh g "h" in
+          decr left;
+          [ sprintf "%svar %s = 0" p i; sprintf "%swhile %s < %s:" p i (few g 4); sprintf {|%s    let %s = f"h{%s}"|} p h i;
+            sprintf "%s    yield %s +%% %s" p i (value ()); sprintf "%s    if len(%s) > 9:" p h; sprintf "%s        return" p;
+            sprintf "%s    %s += 1" p i ]
+      | 3 ->
+          let x = fresh g "x" in
+          let head = sprintf "%sfor %s in p1:" p x in
+          let body = with_scope g [ (x, "Int", false) ] (fun () -> ystmts g (ind + 1) left (d - 1)) in
+          if body = [] then [] else head :: body
+      | 4 ->
+          let c = sprintf "%sif %s:" p (expr g "Bool" 2) in
+          let a = with_scope g [] (fun () -> ystmts g (ind + 1) left (d - 1)) in
+          let b = with_scope g [] (fun () -> ystmts g (ind + 1) left (d - 1)) in
+          if a = [] then [] else (c :: a) @ (if b = [] then [] else sprintf "%selse:" p :: b)
+      | 5 -> decr left; [ sprintf "%syield from %s" p (iter_expr g 1) ]
+      | 6 ->
+          let x = fresh g "x" in
+          decr left;
+          [ sprintf "%sfor %s in %s:" p x (iter_expr g 1); sprintf "%s    yield %s +%% 1" p x ]
+      | 7 ->
+          let head = sprintf "%smatch %s:" p (expr g "Shape" 1) in
+          let arm pat binds =
+            let b = with_scope g (List.map (fun (b, t) -> (b, t, false)) binds) (fun () -> ystmts g (ind + 2) left 0) in
+            sprintf "%s    %s ->" p pat :: (if b = [] then [ sprintf {|%s        print("arm")|} p ] else b) in
+          head :: (arm "Dot" [] @ arm "Box(w, h)" [ ("w", "Int"); ("h", "Int") ] @ arm "Named(nm, xs)" [ ("nm", "Str"); ("xs", "Array[Int]") ])
+      | 8 -> [ sprintf "%sif p0 %% 3 == %d:" p (int g 3); sprintf "%s    return" p ]
+      | _ -> [ sprintf "%sprint(%s)" p (expr g "Str" 2) ]
+    in
+    one @ (if chance g 0.6 then ystmts g ind left d else [])
+  end
+
+(* A statement that takes values from an iterator. *)
+let ystmt g ind d ~stmts : string list =
+  let p = String.make (4 * ind) ' ' in
+  let it () = iter_expr g 2 in
+  match int g 11 with
+  | 0 | 1 ->
+      let x = fresh g "x" in
+      let head = sprintf "%sfor %s in %s:" p x (it ()) in
+      g.array_loops <- g.array_loops + 1;
+      let body = with_scope g [ (x, "Int", false) ] (fun () -> sprintf {|%s    print(f"{%s}")|} p x :: stmts g (ind + 1) (int g 2) (d - 1)) in
+      g.array_loops <- g.array_loops - 1;
+      head :: body
+  | 2 ->
+      let i = fresh g "i" and x = fresh g "x" in
+      [ sprintf "%sfor (%s, %s) in enumerate(%s):" p i x (it ()); sprintf {|%s    print(f"{%s} {%s}")|} p i x ]
+  | 3 ->
+      let a = fresh g "x" and b = fresh g "x" in
+      [ sprintf "%sfor (%s, %s) in zip(%s, %s):" p a b (it ()) (it ()); sprintf {|%s    print(f"{%s} {%s}")|} p a b ]
+  | 4 | 5 ->
+      (* stepped by hand, then run out, handed on or let go where it stands *)
+      let v = fresh g "it" in
+      let steps = List.init (int g 4) (fun _ -> sprintf {|%sprint(f"{next(mut %s)}")|} p v) in
+      let rest =
+        match int g 4 with
+        | 0 -> let x = fresh g "x" in [ sprintf "%sfor %s in %s:" p x v; sprintf {|%s    print(f"{%s}")|} p x ]
+        | 1 -> [ sprintf {|%sprint(f"{y_total(take %s)}")|} p v ]
+        | 2 -> [ sprintf {|%sprint(f"{collect(limit(take %s, 2))}")|} p v ]
+        | _ -> [] in
+      (sprintf "%svar %s = %s" p v (it ()) :: steps) @ rest
+  | 6 ->
+      let e =
+        match int g 5 with
+        | 0 -> sprintf "collect(%s)" (it ())
+        | 1 -> sprintf "fold(%s, 0, fn(a, x): a +%% x)" (it ())
+        | 2 -> sprintf "any(%s, fn(x): x > 2)" (it ())
+        | 3 -> sprintf "all(%s, fn(x): x < 4)" (it ())
+        | _ -> sprintf "y_total(%s)" (it ()) in
+      [ sprintf {|%sprint(f"{%s}")|} p e ]
+  | 7 ->
+      let v = fresh g "v" and x = fresh g "x" in
+      let line = sprintf "%slet %s: Array[Int] = [%s +%% 1 for %s in %s%s]" p v x x (it ()) (if chance g 0.4 then sprintf " if %s %% 2 == 0" x else "") in
+      declare g (v, "Array[Int]", false);
+      [ line ]
+  | 8 ->
+      (* an iterator that fails part way: what was seen before it is seen, and the failure is caught here *)
+      let n = fresh g "v" and e = fresh g "e" in
+      let call = if chance g 0.5 then sprintf "y_seen(%d, %d)" (int g 6) (int g 6) else sprintf "y_total(y_upto(%d, %d))" (int g 6) (int g 6) in
+      [ sprintf "%smatch try %s:" p call; sprintf {|%s    Ok(%s) -> print(f"ok {%s}")|} p n n; sprintf {|%s    Err(YBad(%s)) -> print(f"bad {%s}")|} p e e ]
+  | _ ->
+      (* left before its end *)
+      let x = fresh g "x" in
+      [ sprintf "%sfor %s in %s:" p x (it ()); sprintf "%s    if %s > %s:" p x (small g); sprintf "%s        break" p; sprintf {|%s    print(f"{%s}")|} p x ]
+
 let rec stmts g ind k d = List.concat (List.init k (fun _ -> stmt g ind d))
 
 and stmt g ind d =
   let p = String.make (4 * ind) ' ' in
   let k = int g 20 in
   let fallback () = [ sprintf "%sprint(%s)" p (leaf g "Str") ] in
-  if k <= 1 || d <= 0 then begin
+  if d > 0 && chance g 0.12 then ystmt g ind d ~stmts
+  else if k <= 1 || d <= 0 then begin
     let t = choice g all_types in
     let n = fresh g "v" in
     let mut = chance g 0.5 in
@@ -780,7 +958,7 @@ and stmt g ind d =
     | _ -> [ sprintf "%sprint(%s)" p (if chance g 0.5 then sprintf "describe(%s)" (expr g "any Fig" 2) else expr g "Str" 3) ]
 
 let program seed =
-  let g = { rng = Random.State.make [| seed |]; scopes = [ [] ]; n = 0; fns = []; array_loops = 0 } in
+  let g = { rng = Random.State.make [| seed |]; scopes = [ [] ]; n = 0; fns = []; array_loops = 0; ygens = [] } in
   let fns =
     List.init (int g 3) (fun _ ->
         let name = fresh g "f" in
@@ -795,8 +973,19 @@ let program seed =
         (sprintf "fn %s(%s) -> Int:" name (String.concat ", " (List.mapi (fun i t -> sprintf "p%d: %s" i t) ps)) :: body)
         @ [ sprintf "    (%s)" ret; "" ])
   in
+  let ygens =
+    List.init (int g 3) (fun _ ->
+        let name = fresh g "y" in
+        let saved = g.scopes in
+        g.scopes <- [ [ ("p0", "Int", false); ("p1", "Array[Int]", false) ] ];
+        let left = ref (1 + int g 5) in
+        let body = ystmts g 1 left 2 in
+        g.scopes <- saved;
+        g.ygens <- g.ygens @ [ name ];
+        (sprintf "fn %s(p0: Int, p1: Array[Int]) -> yield Int:" name :: (if body = [] then [ "    yield p0" ] else body)) @ [ "" ])
+  in
   let main = stmts g 1 (range g 3 12) 3 in
-  let text = String.concat "\n" ((prelude :: generated_marker :: List.concat fns) @ ("fn main():" :: main) @ [ {|    print("end")|}; ""; local_block ]) ^ "\n" in
+  let text = String.concat "\n" ((prelude :: generated_marker :: List.concat fns @ List.concat ygens) @ ("fn main():" :: main) @ [ {|    print("end")|}; ""; local_block ]) ^ "\n" in
   (* half of the programs are split across a module: see [render]. The generator's own random numbers are
      not used for it, so that a seed gives the same statements either way. *)
   if Random.State.bool (Random.State.make [| seed; 0x6d6f64 |]) then module_header ^ "\n" ^ text else text
@@ -1158,6 +1347,13 @@ let mutations : mutation list =
               ok (insert_after lines i [ at ind (sprintf "let moved_%s = %s(take %s)" n (taker t) n); at ind (sprintf "print(f\"{len(%s)}\")" n) ])
           | None -> None);
       own = [ Statements [ "let neg_s: Str = \"x\""; "let neg_t = eat(take neg_s)"; "print(f\"{len(neg_s)}\")" ] ] };
+    (* an iterator has one holder (section 10.6) *)
+    { kind = "iterator with two holders";
+      expect = Code "E0331";
+      in_context = (fun _ _ -> None);
+      own = [ Statements [ "var neg_it = y_count(0, 3)"; "let neg_c = neg_it"; "print(f\"{next(mut neg_it)}\")" ];
+              Statements [ "let neg_a = [y_count(0, 3); 2]"; "print(f\"{len(neg_a)}\")" ];
+              Statements [ "var neg_it = y_count(0, 3)"; "let neg_f = fn(): y_total(neg_it)"; "print(f\"{neg_f()}\")" ] ] };
     { kind = "take in a loop";
       expect = Code "E0302";
       in_context =
@@ -1571,7 +1767,7 @@ type outcome = Exited of int | Signaled of int
    in a file of its own, so that what a compiler says of itself is not taken for what a program prints; without
    it both go to one file, in the order they were written, and the last of the three is empty. [what] says what
    was run, for the report of one that does not end. *)
-let spawn ~separate tmp (argv : string array) what : outcome * string * string =
+let spawn ?(env : (string * string) list = []) ~separate tmp (argv : string array) what : outcome * string * string =
   let out = Filename.concat tmp "out.txt" and err = Filename.concat tmp "err.txt" in
   let open_file p = Unix.openfile p [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600 in
   let fd = open_file out in
@@ -1585,6 +1781,9 @@ let spawn ~separate tmp (argv : string array) what : outcome * string * string =
           ignore (Unix.setsid ());
           Unix.dup2 fd Unix.stdout;
           Unix.dup2 efd Unix.stderr;
+          (* what this one invocation is to see in its environment: set here, in the child, so that
+             the fuzzer's own environment, and with it every other invocation, is as it was given *)
+          List.iter (fun (k, v) -> Unix.putenv k v) env;
           (* execvp searches PATH, so STARNITE may name an installed command *)
           Unix.execvp argv.(0) argv
         with e ->
@@ -1616,8 +1815,8 @@ let spawn ~separate tmp (argv : string array) what : outcome * string * string =
   (outcome, read_file out, if separate then read_file err else "")
 
 (* Run the compiler on a file, with its output in a temporary file and a time limit. *)
-let run starnite tmp args path : int * string =
-  match spawn ~separate:false tmp (Array.of_list ((starnite :: args) @ [ path ])) (String.concat " " args) with
+let run ?(env = []) ?what starnite tmp args path : int * string =
+  match spawn ~env ~separate:false tmp (Array.of_list ((starnite :: args) @ [ path ])) (match what with Some w -> w | None -> String.concat " " args) with
   | Exited c, out, _ -> (c, out)
   | Signaled s, out, _ -> (128 + abs s, out)
 
@@ -1639,6 +1838,19 @@ let first_difference a b =
 (* The oracles of a program: it checks, and the interpreter and the C build agree. A program that is split
    across a module is also the one file that its text is, and the interpreter must do the same with that.
    A shrink for the difference between the two does not need the C build. *)
+(* The second C build of a program with functions that yield: these are set for that one
+   invocation of the compiler and for no other. *)
+let forced_forms = [ "STN_NO_FUSE"; "STN_NO_EACH"; "STN_GEN_ALL" ]
+let forced_what = "run, with every function that yields made an iterator (STN_NO_FUSE, STN_NO_EACH, STN_GEN_ALL)"
+(* whether the difference last reported by [differential] is that of the second build *)
+let forced_differs = ref false
+
+(* whether what was generated, after the prelude, has a function that yields or takes values from one *)
+let uses_yield text =
+  match index_of text generated_marker with
+  | Some i -> let rest = String.sub text i (String.length text - i) in List.exists (contains rest) [ "yield"; "y_"; "iter(" ]
+  | None -> contains text "yield"
+
 let differential ?(c_build = true) starnite tmp path text =
   write_program path text;
   let ci, oi = run starnite tmp [ "check" ] path in
@@ -1651,6 +1863,17 @@ let differential ?(c_build = true) starnite tmp path text =
   else
     let ri, out_i = run starnite tmp [ "run"; "--interp" ] path in
     let rc, out_c = if c_build then run starnite tmp [ "run" ] path else (ri, out_i) in
+    (* A program with functions that yield is built once more with each of them made an iterator and
+       every local kept in its frame: the compiler chooses between three forms for a loop over one, and
+       all of them must do what the interpreter does. *)
+    forced_differs := false;
+    let rc, out_c =
+      if c_build && ri = rc && out_i = out_c && uses_yield text then begin
+        let r = run ~env:(List.map (fun v -> (v, "1")) forced_forms) ~what:forced_what starnite tmp [ "run" ] path in
+        if r <> (rc, out_c) then forced_differs := true;
+        r
+      end
+      else (rc, out_c) in
     if ri <> rc || out_i <> out_c then `Differ (ri, out_i, rc, out_c)
     else if not (is_split text) then `Agreed
     else begin
@@ -1864,6 +2087,7 @@ let () =
       ("--arm", Arg.String (fun a -> match_arms := !match_arms @ [ a ]), "HEAD  with --keeping-match: the head of an arm of that match");
       ("--rejected", Arg.String (fun c -> rejected := Some c), "CODE  with --reduce: keep what the checker rejects with CODE (for a mutation rejected with the wrong code)");
       ("--no-negative", Arg.Clear negative, "  do not mutate programs to be rejected");
+      ("--time-limit", Arg.Set_float time_limit, "SECONDS  how long one invocation of the compiler may take (default 120)");
       ("--crash", Arg.Set crash_mode, "  instead of the other oracles, corrupt the bytes of each program and require the compiler not to crash");
       ("--corruptions", Arg.Set_int corruptions, "N  with --crash: how many corruptions of each program (default 4)");
       ("--negative-only", Arg.Clear differential_runs, "  only the mutated programs: no run of the interpreter or the C build") ]
@@ -2025,6 +2249,7 @@ let () =
           true
       | `Differ (ri, out_i, rc, out_c) ->
           Printf.printf "case %d: interpreter (exit %d) and C (exit %d) differ\n" case ri rc;
+          if !forced_differs then Printf.printf "  in the C build with every function that yields made an iterator (%s); the first C build agreed\n" (String.concat ", " forced_forms);
           (match first_difference out_i out_c with
            | Some (a, b) -> Printf.printf "  interp: %s\n  c:      %s\n%!" a b
            | None -> Printf.printf "  interp tail: %S\n  c tail:      %S\n%!" (tail out_i 200) (tail out_c 200));
