@@ -2089,7 +2089,8 @@ and any_call fc (e : texpr) tr ta m (self : ty) (targs : targ list) convs : r =
   let ps = List.map (fun (md, _, pt, _) -> (md, subst s pt)) (List.tl sg.sparams) in
   let recv = List.hd targs in
   let rv = tmp fc self (borrow fc (expr fc recv.a) recv.a.ty) in
-  let avs = args_c fc ps (List.tl targs) in
+  (* a parameter the trait's method declares local stays, whichever impl runs (section 10.5) *)
+  let avs = args_c ~stays:(fun i -> Escape.trait_local tr m (i + 1)) fc ps (List.tl targs) in
   let rest = String.concat "" (List.map (fun a -> ", " ^ a) avs) in
   let fp = Printf.sprintf "%s.vt->%s" rv (vt_member m) in
   if sig_can_fail_sg sg then begin

@@ -1,0 +1,53 @@
+# `local` before the type of a parameter is a promise that it does not outlive the call (section
+# 10.5). The compiler checks the body against it, and a caller relies on it without seeing the
+# body: through a trait, where it cannot know which impl runs, a closure or a trait value passed
+# to a local parameter is still built in the caller's stack frame.
+trait Visitor:
+    fn visit(v: Self, xs: Array[Int], f: local fn(Int) -> Int) -> Int
+    fn show(v: Self, s: local any Show) -> Str
+
+type Sum = struct(scale: Int)
+type Last = struct(label: Str)
+
+impl Visitor for Sum:
+    fn visit(v: Sum, xs: Array[Int], f: local fn(Int) -> Int) -> Int:
+        var total = 0
+        for x in xs:
+            total += f(x) * v.scale
+        total
+    fn show(v: Sum, s: local any Show) -> Str:
+        f"sum of {s}"
+
+impl Visitor for Last:
+    fn visit(v: Last, xs: Array[Int], f: local fn(Int) -> Int) -> Int:
+        var last = 0
+        for x in xs:
+            last = apply(f, x)
+        last
+    fn show(v: Last, s: local any Show) -> Str:
+        f"{v.label}: {s}"
+
+# a local parameter can be called and passed to another that stays
+fn apply(f: local fn(Int) -> Int, x: Int) -> Int:
+    f(x)
+
+fn through(v: any Visitor, xs: Array[Int], k: Int) -> Int:
+    v.visit(xs, fn(x): x + k)
+
+fn main():
+    let xs = [1, 2, 3]
+    let label = "a label that is long enough to be a counted string"
+    print(f"{apply(fn(x): x + len(label), 1)}")
+    # through a trait value: which impl runs is not known here
+    let vs: Array[any Visitor] = [Sum(2), Last(label)]
+    for v in vs:
+        let k = len(xs)
+        print(f"{v.visit(xs, fn(x): x * k + len(label))} {through(v, xs, 10)}")
+        print(v.show((k, k + 1)))
+        print(v.show(f"{label} {k}"))
+    # a local function that writes a variable, passed to a local parameter of a trait's method
+    var seen = 0
+    fn note(x: Int) -> Int:
+        seen += x
+        seen
+    print(f"{vs[0].visit(xs, note)} {seen}")

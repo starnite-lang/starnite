@@ -240,12 +240,13 @@ and parse_param ?(lambda = false) st =
   let l = loc st in
   let m = if accept_kw st "mut" then MMut else if accept_kw st "take" then MTake else MBorrow in
   let name = ident st in
+  let is_local = ref false in
   let ty =
-    if accept_op st ":" then (ignore (accept_kw st "local"); Some (parse_type_errs st))
+    if accept_op st ":" then (is_local := accept_kw st "local"; Some (parse_type_errs st))
     else (if not lambda then raise (Error ("E0104", l, Printf.sprintf "parameter '%s' needs a type" name)); None)
   in
   let def = if accept_op st "=" then Some (parse_expr st) else None in
-  { pmode = m; pname = name; pty = ty; pdefault = def; ploc = l }
+  { pmode = m; pname = name; pty = ty; pdefault = def; ploc = l; plocal = !is_local }
 
 and parse_or st =
   let l = loc st in
@@ -1009,7 +1010,7 @@ let parse_tokens file toks =
                      let self = TyPath ([ td.tname ], [], l) in
                      let body = [ { s = Expr (mk (Call (mk (Name v.vname) l, [ { aname = None; amode = None; aexpr = mk (Name "x") l; aloc = l } ])) l); sloc = l } ] in
                      let fd = { fname = "from"; fexport = false; fmods = []; fgenerics = [];
-                                fparams = [ { pmode = MBorrow; pname = "x"; pty = Some f.fdty; pdefault = None; ploc = l } ];
+                                fparams = [ { pmode = MBorrow; pname = "x"; pty = Some f.fdty; pdefault = None; ploc = l; plocal = false } ];
                                 fret = Some self; fret_lend = None; feffects = None; fwhere = None; fensures = None; fbody = Some body; floc = l } in
                      impls := IImpl { igenerics = []; itrait = [ "From" ]; itargs = [ f.fdty ]; ifor = self; imethods = [ fd ]; iloc = l } :: !impls;
                      { v with vfields = Some [ { f with fdname = None } ] }

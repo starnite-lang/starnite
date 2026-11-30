@@ -3213,7 +3213,7 @@ let make_sig tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (str
   { sname = uname; sdisplay = fd.fname; stparams = tps; sparams = params; sret = ret; seff = eff;
     sdeclared = declared; sexport = fd.fexport; smods = fd.fmods; sloc = fd.floc; smodule = modname;
     slend = (match fd.fret_lend with Some "lend mut" -> Some true | Some _ -> Some false | None -> None);
-    suniq; sruniq }
+    suniq; sruniq; slocal = List.map (fun (p : Syntax.param) -> p.plocal) fd.fparams }
 
 let register_fn tb (sg : fsig) =
   Hashtbl.replace tb.fns sg.sname sg;
@@ -3628,7 +3628,7 @@ let check_const tb n =
     Fun.protect ~finally:(fun () -> const_in_progress := List.filter (fun x -> x <> n) !const_in_progress) @@ fun () ->
     in_module tb cmod @@ fun () ->
     let sg = { sname = "const:" ^ n; sdisplay = n; stparams = []; sparams = []; sret = TUnit; seff = no_eff; sdeclared = false;
-               sexport = false; smods = []; sloc = e.loc; smodule = ""; slend = None; suniq = []; sruniq = false } in
+               sexport = false; smods = []; sloc = e.loc; smodule = ""; slend = None; suniq = []; sruniq = false; slocal = [] } in
     let c = new_ctx tb sg None in
     let te = match t with Some t -> check c e t | None -> infer c e in
     finish_ctx c e.loc;
@@ -3711,7 +3711,7 @@ let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) lis
       (function
         | ITest t when t.tsrejects = None ->
             let sg = { sname = "test"; sdisplay = t.tsname; stparams = []; sparams = []; sret = TUnit; seff = no_eff;
-                       sdeclared = false; sexport = false; smods = []; sloc = t.tsloc; smodule = entry; slend = None; suniq = []; sruniq = false } in
+                       sdeclared = false; sexport = false; smods = []; sloc = t.tsloc; smodule = entry; slend = None; suniq = []; sruniq = false; slocal = [] } in
             in_module tb entry @@ fun () ->
             let c = new_ctx tb sg None in
             (* the inputs of a property test are variables of its body and of its where clause *)

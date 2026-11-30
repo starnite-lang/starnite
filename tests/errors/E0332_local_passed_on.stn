@@ -1,0 +1,11 @@
+# expect: E0332 7:18
+# passed to a parameter that is kept
+fn keep(f: fn(Int) -> Int) -> fn(Int) -> Int:
+    f
+
+fn through(f: local fn(Int) -> Int) -> Int:
+    let g = keep(f)
+    g(1)
+
+fn main() ! io:
+    print(f"{through(fn(x): x + 1)}")

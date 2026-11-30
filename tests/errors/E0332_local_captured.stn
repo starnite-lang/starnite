@@ -1,0 +1,7 @@
+# expect: E0332 3:5
+fn later(f: local fn(Int) -> Int) -> fn() -> Int:
+    fn(): f(1)
+
+fn main() ! io:
+    let g = later(fn(x): x + 1)
+    print(f"{g()}")
