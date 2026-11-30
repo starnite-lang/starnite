@@ -1767,7 +1767,7 @@ type outcome = Exited of int | Signaled of int
    in a file of its own, so that what a compiler says of itself is not taken for what a program prints; without
    it both go to one file, in the order they were written, and the last of the three is empty. [what] says what
    was run, for the report of one that does not end. *)
-let spawn ~separate tmp (argv : string array) what : outcome * string * string =
+let spawn ?(env : (string * string) list = []) ~separate tmp (argv : string array) what : outcome * string * string =
   let out = Filename.concat tmp "out.txt" and err = Filename.concat tmp "err.txt" in
   let open_file p = Unix.openfile p [ Unix.O_WRONLY; Unix.O_CREAT; Unix.O_TRUNC ] 0o600 in
   let fd = open_file out in
@@ -1781,6 +1781,9 @@ let spawn ~separate tmp (argv : string array) what : outcome * string * string =
           ignore (Unix.setsid ());
           Unix.dup2 fd Unix.stdout;
           Unix.dup2 efd Unix.stderr;
+          (* what this one invocation is to see in its environment: set here, in the child, so that
+             the fuzzer's own environment, and with it every other invocation, is as it was given *)
+          List.iter (fun (k, v) -> Unix.putenv k v) env;
           (* execvp searches PATH, so STARNITE may name an installed command *)
           Unix.execvp argv.(0) argv
         with e ->
@@ -1812,8 +1815,8 @@ let spawn ~separate tmp (argv : string array) what : outcome * string * string =
   (outcome, read_file out, if separate then read_file err else "")
 
 (* Run the compiler on a file, with its output in a temporary file and a time limit. *)
-let run starnite tmp args path : int * string =
-  match spawn ~separate:false tmp (Array.of_list ((starnite :: args) @ [ path ])) (String.concat " " args) with
+let run ?(env = []) ?what starnite tmp args path : int * string =
+  match spawn ~env ~separate:false tmp (Array.of_list ((starnite :: args) @ [ path ])) (match what with Some w -> w | None -> String.concat " " args) with
   | Exited c, out, _ -> (c, out)
   | Signaled s, out, _ -> (128 + abs s, out)
 
@@ -1835,6 +1838,13 @@ let first_difference a b =
 (* The oracles of a program: it checks, and the interpreter and the C build agree. A program that is split
    across a module is also the one file that its text is, and the interpreter must do the same with that.
    A shrink for the difference between the two does not need the C build. *)
+(* The second C build of a program with functions that yield: these are set for that one
+   invocation of the compiler and for no other. *)
+let forced_forms = [ "STN_NO_FUSE"; "STN_NO_EACH"; "STN_GEN_ALL" ]
+let forced_what = "run, with every function that yields made an iterator (STN_NO_FUSE, STN_NO_EACH, STN_GEN_ALL)"
+(* whether the difference last reported by [differential] is that of the second build *)
+let forced_differs = ref false
+
 (* whether what was generated, after the prelude, has a function that yields or takes values from one *)
 let uses_yield text =
   match index_of text generated_marker with
@@ -1856,12 +1866,11 @@ let differential ?(c_build = true) starnite tmp path text =
     (* A program with functions that yield is built once more with each of them made an iterator and
        every local kept in its frame: the compiler chooses between three forms for a loop over one, and
        all of them must do what the interpreter does. *)
+    forced_differs := false;
     let rc, out_c =
       if c_build && ri = rc && out_i = out_c && uses_yield text then begin
-        let forms = [ "STN_NO_FUSE"; "STN_NO_EACH"; "STN_GEN_ALL" ] in
-        List.iter (fun v -> Unix.putenv v "1") forms;
-        let r = run starnite tmp [ "run" ] path in
-        List.iter (fun v -> Unix.putenv v "") forms;
+        let r = run ~env:(List.map (fun v -> (v, "1")) forced_forms) ~what:forced_what starnite tmp [ "run" ] path in
+        if r <> (rc, out_c) then forced_differs := true;
         r
       end
       else (rc, out_c) in
@@ -2078,6 +2087,7 @@ let () =
       ("--arm", Arg.String (fun a -> match_arms := !match_arms @ [ a ]), "HEAD  with --keeping-match: the head of an arm of that match");
       ("--rejected", Arg.String (fun c -> rejected := Some c), "CODE  with --reduce: keep what the checker rejects with CODE (for a mutation rejected with the wrong code)");
       ("--no-negative", Arg.Clear negative, "  do not mutate programs to be rejected");
+      ("--time-limit", Arg.Set_float time_limit, "SECONDS  how long one invocation of the compiler may take (default 120)");
       ("--crash", Arg.Set crash_mode, "  instead of the other oracles, corrupt the bytes of each program and require the compiler not to crash");
       ("--corruptions", Arg.Set_int corruptions, "N  with --crash: how many corruptions of each program (default 4)");
       ("--negative-only", Arg.Clear differential_runs, "  only the mutated programs: no run of the interpreter or the C build") ]
@@ -2239,6 +2249,7 @@ let () =
           true
       | `Differ (ri, out_i, rc, out_c) ->
           Printf.printf "case %d: interpreter (exit %d) and C (exit %d) differ\n" case ri rc;
+          if !forced_differs then Printf.printf "  in the C build with every function that yields made an iterator (%s); the first C build agreed\n" (String.concat ", " forced_forms);
           (match first_difference out_i out_c with
            | Some (a, b) -> Printf.printf "  interp: %s\n  c:      %s\n%!" a b
            | None -> Printf.printf "  interp tail: %S\n  c tail:      %S\n%!" (tail out_i 200) (tail out_c 200));
