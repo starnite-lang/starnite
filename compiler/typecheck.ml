@@ -3177,7 +3177,7 @@ let tparams_of ?(outer = []) tb (gs : gparam list) self =
           g.gbounds ))
     gs
 
-let make_sig tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (string * ty list) list) list) self : fsig =
+let make_sig ?(like : (ty list * ty) option) tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (string * ty list) list) list) self : fsig =
   in_module tb modname @@ fun () ->
   List.iter
     (fun (p : Syntax.param) ->
@@ -3189,9 +3189,12 @@ let make_sig tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (str
   (* unique is written on the type of a parameter or of the result, and is not part of the type *)
   let strip = function Syntax.TyQual ("unique", t, _) -> (true, t) | t -> (false, t) in
   let params =
-    List.map
-      (fun (p : Syntax.param) ->
+    List.mapi
+      (fun i (p : Syntax.param) ->
         match p.pty with
+        (* the method of an impl may leave a type to the trait, which says it already *)
+        | None when (match like with Some (pts, _) -> i < List.length pts | None -> false) ->
+            (p.pmode, p.pname, List.nth (fst (Option.get like)) i, p.pdefault)
         | Some t ->
             let ty = conv_ty tb names self (snd (strip t)) in
             (* `Iter[T]` on a parameter takes an iterator whatever it can fail with *)
@@ -3199,6 +3202,9 @@ let make_sig tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (str
               | Syntax.TyPath ([ "Iter" ], [ _ ], _), TNamed ("Iter", [ it; _ ]) -> TNamed ("Iter", [ it; iter_any ])
               | _ -> ty in
             (p.pmode, p.pname, ty, p.pdefault)
+        | None when like <> None ->
+            err "E0104" p.ploc "parameter '%s' has no type to take from the trait, whose method '%s' takes %d parameter(s)" p.pname fd.fname
+              (List.length (fst (Option.get like)))
         | None -> err "E0104" p.ploc "parameter '%s' needs a type" p.pname)
       fd.fparams
   in
@@ -3208,7 +3214,10 @@ let make_sig tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (str
         err "E0611" p.ploc "a read-only parameter cannot be 'unique': write 'take %s: unique ...' or 'mut %s: unique ...'" p.pname p.pname)
     fd.fparams suniq;
   let sruniq = match fd.fret with Some t -> fst (strip t) | None -> false in
-  let ret = match fd.fret with Some t -> conv_ty tb names self (snd (strip t)) | None -> TUnit in
+  let ret = match fd.fret, like with
+    | Some t, _ -> conv_ty tb names self (snd (strip t))
+    | None, Some (_, r) -> r
+    | None, None -> TUnit in
   (* a lend function hands back a place inside its argument: what unique would promise of its
      parameters is not checked there, so it is not said *)
   if fd.fret_lend <> None && (sruniq || List.mem true suniq) then
@@ -3411,7 +3420,11 @@ let declare_items tb modname (items : item list) =
                   err "E0101" fd.floc "method '%s' is defined twice in this impl of %s" fd.fname trn;
                 Hashtbl.replace seen_m fd.fname ();
                 let uname = unique_name tb modname (trn ^ "_" ^ head fty ^ "_" ^ fd.fname) in
-                let sg = make_sig tb ~modname ~uname fd tps (Some fty) in
+                let like =
+                  let tsig = List.assoc fd.fname info.trmethods_ in
+                  let ts0 = ("Self", fty) :: List.combine info.trparams targs in
+                  (List.map (fun (_, _, t, _) -> subst ts0 t) tsig.sparams, subst ts0 tsig.sret) in
+                let sg = make_sig ~like tb ~modname ~uname fd tps (Some fty) in
                 if sg.sruniq || List.mem true sg.suniq then
                   err "E0611" fd.floc "'unique' is not allowed in the method of a trait yet: a call through 'any' could not check it";
                 (* the impl's effects may be fewer than the trait's, never more *)
@@ -3670,6 +3683,65 @@ let imports_of (f : Syntax.file) : (string * string) list =
 (* Check a whole program: the prelude, the modules the program imports (each after the ones
    it imports), and the module of the file given to the compiler. Effects of private
    functions are inferred by iterating to a fixpoint (section 7.2). *)
+(* The shorter ways to write an impl (section 3.4, Syntax.sugar) are expanded here to the methods
+   they stand for, before the items are declared. What a method takes is left to the trait, which
+   the checker fills in (make_sig): only the names and the bodies are made. *)
+let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
+  let traits : (string, Syntax.trait_def) Hashtbl.t = Hashtbl.create 16 in
+  List.iter (fun (_, (f : Syntax.file)) -> List.iter (function ITrait tr -> Hashtbl.replace traits tr.trname tr | _ -> ()) f.items) mods;
+  let mk d l : expr = { d; loc = l } in
+  let arg l (p : Syntax.param) : Syntax.arg =
+    { aname = None; amode = (match p.pmode with MBorrow -> None | m -> Some m); aexpr = mk (Name p.pname) l; aloc = l } in
+  (* the method [tm] of the trait, with [body] for what it does and [names] for its parameters *)
+  let method_ (tm : Syntax.fn_def) (l : loc) names body : Syntax.fn_def =
+    { tm with
+      fexport = false;
+      fparams = List.map2 (fun (p : Syntax.param) n -> { p with pname = n; pty = None; pdefault = None }) tm.fparams names;
+      fret = None; fret_lend = None; feffects = None; fwhere = None; fensures = None;
+      fbody = Some [ { s = Expr body; sloc = l } ];
+      (* a place of its own: the checker tells functions apart by it *)
+      floc = { l with line = l.line } } in
+  (* the method that is the function [f]: its body where it is written out, or a call of it *)
+  let from_fn (tm : Syntax.fn_def) l (f : expr) : Syntax.fn_def =
+    match f.d with
+    | Lambda (ps, LExpr body) when List.length ps = List.length tm.fparams ->
+        method_ tm l (List.map (fun (p : Syntax.param) -> p.pname) ps) body
+    | _ ->
+        let names = List.map (fun (p : Syntax.param) -> p.pname) tm.fparams in
+        method_ tm l names (mk (Call (f, List.map (arg l) tm.fparams)) l) in
+  let expand (im : Syntax.impl_def) : Syntax.impl_def =
+    let trname = String.concat "." im.itrait in
+    match im.isugar, Hashtbl.find_opt traits (List.nth im.itrait (List.length im.itrait - 1)) with
+    | SNone, _ | _, None -> im      (* an unknown trait is reported where the impl is declared *)
+    | SVia fields, Some tr ->
+        let methods =
+          List.map
+            (fun (tm : Syntax.fn_def) ->
+              match tm.fparams with
+              | [] -> err "E0101" im.iloc "'via' cannot hand on '%s' of %s, which takes nothing to read the field of; write that method out" tm.fname trname
+              | first :: rest ->
+                  let inner = List.fold_left (fun e f -> mk (Field (e, f)) im.iloc) (mk (Name first.pname) im.iloc) fields in
+                  method_ tm im.iloc (List.map (fun (p : Syntax.param) -> p.pname) tm.fparams)
+                    (mk (Call (mk (Field (inner, tm.fname)) im.iloc, List.map (arg im.iloc) rest)) im.iloc))
+            tr.trmethods in
+        { im with imethods = methods; isugar = SNone }
+    | STable entries, Some tr ->
+        let methods =
+          List.map
+            (fun (name, value, l) ->
+              match List.find_opt (fun (tm : Syntax.fn_def) -> tm.fname = name) tr.trmethods with
+              | Some tm -> from_fn tm l value
+              | None -> err "E0101" l "trait %s has no method '%s'" trname name)
+            entries in
+        { im with imethods = methods; isugar = SNone }
+    | SSingle f, Some tr -> (
+        match List.filter (fun (tm : Syntax.fn_def) -> tm.fbody = None) tr.trmethods with
+        | [ tm ] -> { im with imethods = [ from_fn tm im.iloc f ]; isugar = SNone }
+        | ms ->
+            err "E0101" im.iloc "'= ...' gives the one method of a trait, and %s has %d to write; use a block of methods, or a table: { name = ..., ... }"
+              trname (List.length ms)) in
+  List.map (fun (m, (f : Syntax.file)) -> (m, { f with items = List.map (function IImpl im -> IImpl (expand im) | it -> it) f.items })) mods
+
 (* Show without an impl (section 3.4). A struct or a data type of the program that has no impl
    of Show written for it is given one, when everything it holds can be shown: it prints as it is
    constructed, `Book(Dune, 899)`, a variant with no fields as its name. The impl is written here
@@ -3764,7 +3836,7 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
       { igenerics = List.map (fun (g : gparam) -> { g with gbounds = g.gbounds @ [ bound ] }) td.tgenerics;
         itrait = [ "Show" ]; itargs = [];
         ifor = TyPath ([ td.tname ], List.map (fun (g : gparam) -> TyPath ([ g.gname ], [], l)) td.tgenerics, l);
-        imethods = [ show ]; iloc = l } in
+        imethods = [ show ]; iloc = l; isugar = SNone } in
   List.map
     (fun (m, (f : Syntax.file)) ->
       let more =
@@ -3792,6 +3864,7 @@ let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) lis
   List.iter (fun (m, f) -> declare_type_names tb m f.items) mods;
   List.iter (fun (m, f) -> declare_type_bodies tb m f.items) mods;
   let mods = derive_shows tb mods in
+  let mods = expand_impls mods in
   List.iter (fun (m, f) -> declare_items tb m f.items) mods;
   validate_any_uses tb;
   Hashtbl.iter (fun n _ -> check_const tb n) tb.consts;

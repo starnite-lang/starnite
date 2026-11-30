@@ -1,0 +1,9 @@
+# expect: E0201 7:16
+trait Priced:
+    fn price(x: Self) -> Int
+    fn label(x: Self) -> Str
+type Book = struct(title: Str, cents: Int)
+type Signed = struct(book: Book, by: Str)
+Book: Priced { price = .title, label = .title }
+fn main() ! io:
+    print("x")
