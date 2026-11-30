@@ -697,8 +697,10 @@ let cstmt g ind : string list =
       [ sprintf "%slet %s = fn(x: Int): %s" p f (body ()); sprintf {|%sprint(f"{%s(%s)} {h_each(%s, %s)} {h_twice(%s, 2)}")|} p f (small g) (xs ()) f f ]
   | 3 ->
       (* a local function that writes a variable: the variable is a cell *)
+      (* its result is parenthesized, as a function's is: a mutation is put after a statement, and a
+         line that starts with a parenthesis is not taken for one *)
       let n = fresh g "n" and f = fresh g "c" in
-      [ sprintf "%svar %s = %s" p n (small g); sprintf "%sfn %s(x: Int) -> Int:" p f; sprintf "%s    %s = %s +%% x" p n n; sprintf "%s    %s" p n;
+      [ sprintf "%svar %s = %s" p n (small g); sprintf "%sfn %s(x: Int) -> Int:" p f; sprintf "%s    %s = %s +%% x" p n n; sprintf "%s    (%s)" p n;
         sprintf {|%sprint(f"{h_each(%s, %s)} {%s(3)}")|} p (xs ()) f f; sprintf {|%sprint(f"{%s}")|} p n ]
   | 4 ->
       (* kept: returned by the function it was given to *)
@@ -711,7 +713,7 @@ let cstmt g ind : string list =
   | 6 ->
       (* one variable, a closure that stays and one that is kept *)
       let n = fresh g "n" and f = fresh g "c" and k = fresh g "c" in
-      [ sprintf "%svar %s = %s" p n (small g); sprintf "%sfn %s(x: Int) -> Int:" p f; sprintf "%s    %s = %s +%% x" p n n; sprintf "%s    %s" p n;
+      [ sprintf "%svar %s = %s" p n (small g); sprintf "%sfn %s(x: Int) -> Int:" p f; sprintf "%s    %s = %s +%% x" p n n; sprintf "%s    (%s)" p n;
         sprintf "%slet %s = h_keep(fn(x): x +%% %s)" p k n; sprintf {|%sprint(f"{h_each(%s, %s)} {%s(1)}")|} p (xs ()) f k ]
   | _ -> [ sprintf {|%sprint(f"{h_apply(fn(x): h_apply(fn(y): y +%% x, x), %s)}")|} p (small g) ]
 
