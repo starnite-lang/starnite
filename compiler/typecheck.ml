@@ -3770,6 +3770,15 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
               | _ -> ())
             f.items))
     mods;
+  (* The impl reads a variant, and a struct whose fields have no names, with a pattern, and a
+     pattern names a constructor by a name that starts with a capital. A type that would need
+     another is left without. *)
+  let capital s = s <> "" && s.[0] >= 'A' && s.[0] <= 'Z' in
+  let patterns_can_name (td : Syntax.type_def) =
+    match td.tbody with
+    | BStruct fs -> fs = [] || List.for_all (fun (f : Syntax.field) -> f.fdname <> None) fs || capital td.tname
+    | BData vs -> List.for_all (fun (v : Syntax.variant) -> capital v.vname) vs
+    | _ -> false in
   (* the candidates, by the key of their declaration *)
   let live : (string, string * Syntax.type_def) Hashtbl.t = Hashtbl.create 16 in
   List.iter
@@ -3777,12 +3786,14 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
       if m <> "core" then
         List.iter
           (function
-            | IType td when (not td.tresource) && (not td.topen) && (match td.tbody with BStruct _ | BData _ -> true | _ -> false) ->
+            | IType td when (not td.tresource) && (not td.topen) && (match td.tbody with BStruct _ | BData _ -> true | _ -> false)
+                            && patterns_can_name td ->
                 let k = gkey tb m td.tname in
                 if Hashtbl.mem tb.decls k && not (Hashtbl.mem written k) then Hashtbl.replace live k (m, td)
             | _ -> ())
           f.items)
     mods;
+  ignore patterns_can_name;
   let rec showable (t : ty) =
     match repr t with
     | TInt _ | TFloat | TF32 | TBool | TChar | TStr | TUnit | TDur | TBytes | TParam _ -> true
@@ -3822,6 +3833,10 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
     let arms =
       match td.tbody with
       | BStruct [] -> [ Printf.sprintf "        _ -> \"%s()\"" td.tname ]
+      (* fields with names are read by them: a pattern needs a name that starts with a capital *)
+      | BStruct fs when List.for_all (fun (f : Syntax.field) -> f.fdname <> None) fs ->
+          [ Printf.sprintf "        _ -> f\"%s(%s)\"" td.tname
+              (String.concat ", " (List.map (fun (f : Syntax.field) -> "{self." ^ Option.get f.fdname ^ "}") fs)) ]
       | BStruct fs -> [ arm td.tname (List.length fs) ]
       | BData vs -> List.map (fun (v : Syntax.variant) -> arm v.vname (match v.vfields with Some fs -> List.length fs | None -> 0)) vs
       | _ -> [] in
