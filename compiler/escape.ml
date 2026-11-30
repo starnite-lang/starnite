@@ -31,6 +31,9 @@ let stays (f : string) (i : int) : bool =
   | Some a -> i < Array.length a && a.(i)
   | None -> false
 
+(* the impls of each trait of the program, as the functions that are its methods *)
+let impls_of : (string, (string * string) list list) Hashtbl.t = Hashtbl.create 16
+
 exception Escapes of int * loc   (* the vid of a tracked parameter that was seen to escape, and where *)
 
 (* The traits of the program being compiled, for the parameters their methods declare local
@@ -44,6 +47,18 @@ let trait_local (tr : string) (m : string) (i : int) : bool =
   match Hashtbl.find_opt !traits tr with
   | Some info -> (match List.assoc_opt m info.trmethods_ with Some sg -> declared_local sg i | None -> false)
   | None -> false
+
+(* Does parameter [i] of the trait's method stay, whichever impl runs? It does when the method
+   declares it local, and also when the parameter stays in every impl there is: the compiler sees
+   the whole program, so it can look at each of them. The traits of the prelude are left to what
+   they declare, since the backends implement them for the built-in types with no function to
+   look at. *)
+let trait_stays (tr : string) (m : string) (i : int) : bool =
+  trait_local tr m i
+  || (match Hashtbl.find_opt !traits tr, Hashtbl.find_opt impls_of tr with
+      | Some info, Some (_ :: _ as impls) when info.trmodule <> "core" ->
+          List.for_all (fun methods -> match List.assoc_opt m methods with Some g -> stays g i | None -> false) impls
+      | _ -> false)
 
 (* Walks [e]. [tracked v] says whether v is a parameter whose uses are being judged; a use that
    is not one of the two allowed raises. *)
@@ -65,8 +80,8 @@ let rec walk tracked (e : texpr) : unit =
           (* the receiver of a method of a trait value *)
           | CTrait (_, _, _, self, _), MBorrow, XVar v
             when i = 0 && tracked v && (match repr self, repr v.vty with TAny _, TAny _ -> true | _ -> false) -> ()
-          (* a parameter that the trait's method declares local *)
-          | CTrait (tr, _, m, _, _), MBorrow, XVar v when tracked v && trait_local tr m i -> ()
+          (* a parameter that the trait's method declares local, or that stays in every impl *)
+          | CTrait (tr, _, m, _, _), MBorrow, XVar v when tracked v && trait_stays tr m i -> ()
           | _ -> w ta.a)
         targs
   | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
@@ -112,6 +127,11 @@ let eligible (f : tfn) : bool array =
 let compute (prog : tprog) : unit =
   Hashtbl.reset summaries;
   traits := prog.traits;
+  Hashtbl.reset impls_of;
+  List.iter
+    (fun (im : impl_info) ->
+      Hashtbl.replace impls_of im.itrait_ (im.imethods_ :: (match Hashtbl.find_opt impls_of im.itrait_ with Some l -> l | None -> [])))
+    prog.impls;
   Hashtbl.iter
     (fun name (f : tfn) ->
       if List.length f.fsig.sparams = List.length f.fparams then Hashtbl.replace summaries name (eligible f))
@@ -279,7 +299,7 @@ let compute_cells (body : texpr) : unit =
           List.iteri
             (fun i (ta : targ) ->
               match ta.amode, ta.a.e with
-              | MBorrow, XLambda lam when trait_local tr m i -> Hashtbl.replace short_lived lam.lname ()
+              | MBorrow, XLambda lam when trait_stays tr m i -> Hashtbl.replace short_lived lam.lname ()
               | _ -> ())
             targs
       | _ -> ())

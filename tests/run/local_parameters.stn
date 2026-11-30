@@ -34,6 +34,54 @@ fn apply(f: local fn(Int) -> Int, x: Int) -> Int:
 fn through(v: any Visitor, xs: Array[Int], k: Int) -> Int:
     v.visit(xs, fn(x): x + k)
 
+# Without `local`: a parameter of a trait's method stays when it stays in every impl of the trait
+# that the program has, and then a call through the trait builds its closure in the frame all the
+# same. One impl that keeps it is enough for it to be on the heap for every call.
+trait Walker:
+    fn visit(v: Self, xs: Array[Int], f: fn(Int) -> Int) -> Int
+
+trait Keeper:
+    fn hold(k: Self, f: fn(Int) -> Int) -> fn(Int) -> Int
+
+type Total = struct(scale: Int)
+type Final = struct(n: Int)
+type Plain = struct(n: Int)
+type Wrap = struct(n: Int)
+
+impl Walker for Total:
+    fn visit(v: Total, xs: Array[Int], f: fn(Int) -> Int) -> Int:
+        var total = 0
+        for x in xs:
+            total += f(x) * v.scale
+        total
+
+impl Walker for Final:
+    fn visit(v: Final, xs: Array[Int], f: fn(Int) -> Int) -> Int:
+        var last = v.n
+        for x in xs:
+            last = f(x)
+        last
+
+# one impl keeps it, so no caller through the trait may build it in the frame
+impl Keeper for Plain:
+    fn hold(k: Plain, f: fn(Int) -> Int) -> fn(Int) -> Int:
+        fn(x): f(x) + k.n
+
+impl Keeper for Wrap:
+    fn hold(k: Wrap, f: fn(Int) -> Int) -> fn(Int) -> Int:
+        f
+
+fn inferred():
+    let xs = [1, 2, 3]
+    let k = len(xs)
+    let vs: Array[any Walker] = [Total(2), Final(0)]
+    for v in vs:
+        print(f"{v.visit(xs, fn(x): x * k)}")
+    let ks: Array[any Keeper] = [Plain(10), Wrap(0)]
+    for h in ks:
+        let g = h.hold(fn(x): x + k)
+        print(f"{g(1)}")
+
 fn main():
     let xs = [1, 2, 3]
     let label = "a label that is long enough to be a counted string"
@@ -51,3 +99,4 @@ fn main():
         seen += x
         seen
     print(f"{vs[0].visit(xs, note)} {seen}")
+    inferred()
