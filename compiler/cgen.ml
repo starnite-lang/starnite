@@ -404,6 +404,11 @@ and drop_stmt st t e =
   (* a cell that no constructor took over *)
   | TNamed ("__token", _) -> Printf.sprintf "if (%s) stn_free(%s);" e e
   | TNamed ("__array_length", _) -> e ^ ";"
+  (* a closure built in the stack frame (section 10.2): what it captured is released, and there is no block to free *)
+  | TNamed ("__stack_cell", [ ct_ ]) ->
+      (if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a cell kept on the stack was kept\"); " e else "")
+      ^ (if needs_rc st ct_ then drop_stmt st ct_ (e ^ "->value") else "")
+  | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_drop(%s, stn_map_release);" e
@@ -432,6 +437,11 @@ type lazy_gen = { lu : string; ltys : ty list; largs : lazy_arg list }
 and lazy_arg = LVal of string * ty | LCode of string * string * ty | LGen of lazy_gen
 let inl_lazy : (int, lazy_gen) Hashtbl.t = Hashtbl.create 8
 let known_code : (int, string) Hashtbl.t = Hashtbl.create 8
+(* The parameters of the function being compiled that are closures, by their C name: the code of
+   each is read once, where the function starts, into a local of that name with _code after it. A
+   closure does not change, and a call that reads the code from the block each time cannot be
+   seen through once the block's address has been handed to a call. *)
+let code_locals : (string, unit) Hashtbl.t = Hashtbl.create 8
 let last_closure : string ref = ref ""
 (* the calls of one chain that are to be written in place, while its arguments are evaluated *)
 let fuse_pending : string list ref = ref []
@@ -821,6 +831,11 @@ type gen = {
   mutable grel : (int * string) list;       (* what to drop when released at each state *)
 }
 let gen_mode : gen option ref = ref None
+(* set for the closure literal that comes next: it is an argument for a parameter that stays *)
+let stack_closure = ref false
+(* the closure last built in a frame: its name, and the type that its release is registered with *)
+let last_stack_closure : (string * ty) ref = ref ("", TUnit)
+let stacks_on () = (match !gen_mode with None -> true | Some _ -> false) && not (env_on "STN_NO_STACK")
 
 let gen_hoist (g : gen) (whole : string) : string =
   let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
@@ -1601,7 +1616,10 @@ and expr_at fc (e : texpr) : r =
           line fc "}";
           { c = res; owned = true })
   | XMatch (s, arms) -> match_ fc t s arms
-  | XLambda lam -> { c = closure fc lam; owned = true }
+  | XLambda lam ->
+      let on_stack = !stack_closure in
+      stack_closure := false;
+      { c = closure ~on_stack fc lam; owned = not on_stack }
   | XBin (And, a, b) | XBin (Or, a, b) ->
       let is_and = match e.e with XBin (And, _, _) -> true | _ -> false in
       let av = cond fc a in
@@ -1850,7 +1868,7 @@ and u_argument ?soft fc (a : texpr) (what : string) : string =
     c
   end
 
-and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
+and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
   (* Arguments are evaluated left to right (section 4.4). A read-only argument is a C expression
      that is read when the call is made, after the arguments that follow it have run; when it
      names something they can change, a variable declared with var or a place inside one, and
@@ -1874,9 +1892,11 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
      Once they all have been, it is the callee's. *)
   let taken = ref [] in
   let handed c t = (if rc fc t then (own_in fc c t; taken := c :: !taken)); `Arg c in
+  let position = ref (-1) in
   let strings = arg_strings fc
     (List.map2
        (fun (need, soft) (((m, pt), ta), later) ->
+         incr position;
          match m with
          | MMut when need && not (match u_base ta.a with Some r -> Hashtbl.mem u_vars r.vid | None -> false) ->
              raise (Syntax.Error ("E0607", ta.a.l, Printf.sprintf
@@ -1888,7 +1908,12 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
              `Addr (finish, ts fc ta.a.ty)
          | MTake -> handed (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty)) ta.a.ty
          | MBorrow ->
+             (* a closure written here for a parameter that stays is built in this frame (section 10.2) *)
+             (match ta.a.e with
+              | XLambda _ when stays !position && stacks_on () -> stack_closure := true
+              | _ -> ());
              let x = expr fc ta.a in
+             stack_closure := false;
              let later_writes = List.exists (fun ((_, (la : targ))) -> la.amode = MMut || not (writes_nothing la.a)) later in
              if later_writes && can_change ta.a && not x.owned then begin
                if rc fc ta.a.ty then begin
@@ -1955,6 +1980,8 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
           (String.concat "" (List.map (fun (m, pt) -> ", " ^ (match m with MMut -> ct fc pt ^ "*" | _ -> ct fc pt)) ps)) in
       let code = match f.e with
         | XVar v when Hashtbl.mem known_code v.vid -> Hashtbl.find known_code v.vid
+        | XVar v when (match Hashtbl.find_opt fc.vars v.vid with Some (VDirect n) -> Hashtbl.mem code_locals n | _ -> false) ->
+            Printf.sprintf "((%s)%s_code)" sigc (var_name v)
         | _ -> Printf.sprintf "((%s)%s->code)" sigc fv in
       line fc "if (__builtin_expect(%s(%s, &%s, &%s%s), 0)) {" code fv res ev
         (String.concat "" (List.map (fun a -> ", " ^ a) avs));
@@ -2091,7 +2118,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
     line fc "%s* %s = %s(%s);" (ct fc t) p name (String.concat ", " avs);
     { c = "(*" ^ p ^ ")"; owned = false }
   end else
-  let avs = args_c ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
+  let avs = args_c ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
   if sig_can_fail sg then begin
     let res = fresh st "_r" and ev = fresh st "_e" in
     line fc "%s %s; StnError %s;" (ct fc t) res ev;
@@ -2908,7 +2935,7 @@ and match_ ?tail fc t (s : texpr) arms : r =
 
 (* ---------- closures (section 13) ---------- *)
 
-and closure fc (lam : lambda) : string =
+and closure ?(on_stack = false) ?(register = true) fc (lam : lambda) : string =
   let st = fc.st in
   let name = fresh st ("clo_" ^ c_ident lam.lname ^ "_") in
   last_closure := name ^ "_code";
@@ -2969,9 +2996,27 @@ and closure fc (lam : lambda) : string =
   line fc' "return 0;";
   pr b "}\n";
   Buffer.add_buffer st.funcs b;
-  (* build the heap block *)
+  (* Build the block: on the heap, or in this frame when the closure cannot outlive the statement.
+     One in the frame is not counted, and what it captured is released where the statement ends.
+     A debug build counts it all the same and checks there that nothing kept it. *)
   let o = fresh st "_clo" in
-  line fc "%s_t* %s = (%s_t*)stn_alloc(sizeof(%s_t));" name o name name;
+  if on_stack then begin
+    pr st.protos "static inline void %s_unbind(%s_t* self);\n" name name;
+    pr st.helpers "static inline void %s_unbind(%s_t* self) { (void)self; %s%s }\n" name name
+      (if st.debug then "if (self->base.h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a closure built on the stack was kept\"); " else "")
+      (String.concat " "
+         (List.map
+            (fun v ->
+              if is_cell fc v then Printf.sprintf "stn_drop(self->%s, release_%s);" (cap_field v) (cell_type st (ts fc v.vty))
+              else if rc fc v.vty then drop_stmt st (ts fc v.vty) ("self->" ^ cap_field v)
+              else "")
+            caps));
+    line fc "%s_t %s_s; %s_t* %s = &%s_s;" name o name o o;
+    line fc "%s->base.h = (stn_header){ .rc = 1, .flags = %s };" o (if st.debug then "0" else "STN_NOCOUNT");
+    last_stack_closure := (o, TNamed ("__stack_closure", [ TNamed (name, []) ]));
+    if register then own_in fc o (snd !last_stack_closure)
+  end
+  else line fc "%s_t* %s = (%s_t*)stn_alloc(sizeof(%s_t));" name o name name;
   line fc "%s->base.code = (void*)%s_code; %s->base.release = %s_release;" o name o name;
   List.iter
     (fun (v : var) ->
@@ -2980,6 +3025,8 @@ and closure fc (lam : lambda) : string =
         line fc "stn_dup(%s); %s->%s = %s;" p o (cap_field v) p
       end else line fc "%s->%s = %s;" o (cap_field v) (dup_expr st (ts fc v.vty) (var_read fc v)))
     caps;
+  (* closures inside this one were compiled since: the code named last is this one's again *)
+  last_closure := name ^ "_code";
   Printf.sprintf "((StnClosure*)%s)" o
 
 (* ---------- places ---------- *)
@@ -3766,16 +3813,30 @@ and hoistable (v : var) (body : texpr list) : bool option =
 
 (* ---------- statements ---------- *)
 
+(* The cell of a variable that closures share (section 13.3): a heap block, or a place in this frame
+   when none of those closures can outlive the block (section 10.2). The result is the kind its
+   release is registered with. *)
+and new_cell fc (v : var) cn n init : string =
+  if Escape.cell_stays v && stacks_on () then begin
+    line fc "%s %s_s; %s* %s = &%s_s; %s->h = (stn_header){ .rc = 1, .flags = %s }; %s->busy = 0; %s->value = %s;" cn n cn n n n
+      (if fc.st.debug then "0" else "STN_NOCOUNT") n n init;
+    "__stack_cell"
+  end
+  else begin
+    line fc "%s* %s = (%s*)stn_alloc(sizeof(%s)); %s->busy = 0; %s->value = %s;" cn n cn cn n n init;
+    "__cell"
+  end
+
 and declare_var ?(owned = true) fc (v : var) (init : string) =
   let st = fc.st in
   let n = var_name v in
   let t = ts fc v.vty in
   if v.vcell then begin
     let cn = cell_type st t in
-    line fc "%s* %s = (%s*)stn_alloc(sizeof(%s)); %s->busy = 0; %s->value = %s;" cn n cn cn n n init;
+    let kind = new_cell fc v cn n init in
     Hashtbl.replace fc.vars v.vid (VCell (n, t));
     match fc.frames with
-    | f :: _ -> f.owned <- (Printf.sprintf "%s" n, TNamed ("__cell", [ t ])) :: f.owned
+    | f :: _ -> f.owned <- (Printf.sprintf "%s" n, TNamed (kind, [ t ])) :: f.owned
     | [] -> ()
   end else begin
     line fc "%s %s = %s;" (cty st t) n init;
@@ -4772,6 +4833,9 @@ and stmt_at fc (s : tstmt) =
        declare_var ~owned:false fc v (Printf.sprintf "stn_str_as_view(%s)" from);
        Hashtbl.replace st.view_vars v.vid ();
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SLet (TPVar v, { e = XLambda lam; _ }) when Escape.named_stays v && not v.vcell && stacks_on () ->
+       named_closure fc v lam;
+       u_declare fc v
    | SLet (TPVar v, e) | SVar (v, e) ->
        let x = expr fc e in
        (* evaluate fully before the statement's temporaries are released *)
@@ -5063,13 +5127,27 @@ and stmt_at fc (s : tstmt) =
        drop_until fc (fun _ -> false);
        line fc "return %s;" pv
    | SLocalFn (v, lam) ->
-       let c = closure fc lam in
-       let f = List.hd fc.frames in
-       fc.frames <- List.tl fc.frames;
-       emit_drops fc f;
-       declare_var fc v c;
-       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames);
+       named_closure fc v lam);
   pop fc
+
+(* A closure with a name: a local function, or a let of a closure that stays. One that stays is
+   built in the frame of the block (section 10.2), released where the block ends, and the name
+   holds no count of its own. *)
+and named_closure fc (v : var) (lam : lambda) =
+  let stays = Escape.named_stays v && not v.vcell && stacks_on () in
+  let c = closure ~on_stack:stays ~register:false fc lam in
+  (* a call of the name calls the closure's code, which is known here *)
+  if not v.vcell then Hashtbl.replace known_code v.vid !last_closure;
+  let f = List.hd fc.frames in
+  fc.frames <- List.tl fc.frames;
+  emit_drops fc f;
+  if stays then begin
+    let o, t = !last_stack_closure in
+    own_in fc o t;
+    declare_var ~owned:false fc v c
+  end
+  else declare_var fc v c;
+  fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
 
 (* ---------- built-in functions ---------- *)
 
@@ -5633,7 +5711,10 @@ let compile_instance st cname uname tys =
   note_moves st (List.filter_map (fun (v, m, _) -> if m = MTake then Some v else None) params) tf.fbody;
   let yields = List.mem "yield" sg.smods && not each in
   if yields then gen_mode := Some { gbuf = b; gfields = []; gstates = 0; grel = [] }
-  else pr b "%s%s {\n" (if is_main then "" else "STN_HOT ") header;
+  else pr b "%s%s%s {\n" (if is_main then "" else "STN_HOT ")
+      (* a small function that is handed a closure is written into its callers (see Escape) *)
+      (if (not st.debug) && (not is_main) && (not lend) && Escape.inline_hint uname && stacks_on () then "__attribute__((always_inline)) " else "")
+      header;
   let body_start = Buffer.length b in
   (* the entry main calls this through, if it loops: the same parameters, hot, never inlined *)
   if not (is_main || lend || yields || each) then begin
@@ -5649,6 +5730,7 @@ let compile_instance st cname uname tys =
   end;
   st.in_main := is_main;
   push fc FFun;
+  Hashtbl.reset code_locals;
   List.iter
     (fun (v, m, t) ->
       let n = var_name v in
@@ -5658,9 +5740,9 @@ let compile_instance st cname uname tys =
           if v.vcell then begin
             let cn = cell_type st t in
             let c = n ^ "_cell" in
-            line fc "%s* %s = (%s*)stn_alloc(sizeof(%s)); %s->busy = 0; %s->value = %s;" cn c cn cn c c n;
+            let kind = new_cell fc v cn c n in
             Hashtbl.replace fc.vars v.vid (VCell (c, t));
-            (List.hd fc.frames).owned <- (c, TNamed ("__cell", [ t ])) :: (List.hd fc.frames).owned
+            (List.hd fc.frames).owned <- (c, TNamed (kind, [ t ])) :: (List.hd fc.frames).owned
           end else begin
             Hashtbl.replace fc.vars v.vid (VDirect n);
             if needs_rc st t then own_in fc n t
@@ -5669,10 +5751,17 @@ let compile_instance st cname uname tys =
           if v.vcell then begin
             let cn = cell_type st t in
             let c = n ^ "_cell" in
-            line fc "%s* %s = (%s*)stn_alloc(sizeof(%s)); %s->busy = 0; %s->value = %s;" cn c cn cn c c (dup_expr st t n);
+            let kind = new_cell fc v cn c (dup_expr st t n) in
             Hashtbl.replace fc.vars v.vid (VCell (c, t));
-            (List.hd fc.frames).owned <- (c, TNamed ("__cell", [ t ])) :: (List.hd fc.frames).owned
-          end else Hashtbl.replace fc.vars v.vid (if lend then VPtr n else VDirect n))
+            (List.hd fc.frames).owned <- (c, TNamed (kind, [ t ])) :: (List.hd fc.frames).owned
+          end else begin
+            Hashtbl.replace fc.vars v.vid (if lend then VPtr n else VDirect n);
+            match repr t with
+            | TFn _ when not (lend || yields || each) ->
+                line fc "void* %s_code = %s->code;" n n;
+                Hashtbl.replace code_locals n ()
+            | _ -> ()
+          end)
     params;
   (* the parameters that are handed a value with no other holder (section 6.2) *)
   if not lend then
@@ -5982,6 +6071,9 @@ let verify_text st =
   ^ String.concat "" (Hashtbl.fold (fun name _ acc -> match Hashtbl.find_opt st.entry_defs name with Some (_, def) -> def :: acc | None -> acc) st.entries [])
 
 let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~debug : string =
+  Escape.compute prog;
+  Escape.compute_locals prog;
+  Escape.compute_inlined prog;
   if not !u_inferring then begin
     (* which results are unique without being declared so: see u_inferred *)
     Hashtbl.reset u_inferred;

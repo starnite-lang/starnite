@@ -1,0 +1,169 @@
+# Forty closures and forty local functions in one function: checking one used to double the work
+# of checking the next, and some twenty were more than the compiler could take.
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+    f(x)
+
+fn main():
+    let k = 1
+    var total = 0
+    total += apply(fn(x): x + k + 0, 0)
+    total += apply(fn(x): x + k + 1, 1)
+    total += apply(fn(x): x + k + 2, 2)
+    total += apply(fn(x): x + k + 3, 3)
+    total += apply(fn(x): x + k + 4, 4)
+    total += apply(fn(x): x + k + 5, 5)
+    total += apply(fn(x): x + k + 6, 6)
+    total += apply(fn(x): x + k + 7, 7)
+    total += apply(fn(x): x + k + 8, 8)
+    total += apply(fn(x): x + k + 9, 9)
+    total += apply(fn(x): x + k + 10, 10)
+    total += apply(fn(x): x + k + 11, 11)
+    total += apply(fn(x): x + k + 12, 12)
+    total += apply(fn(x): x + k + 13, 13)
+    total += apply(fn(x): x + k + 14, 14)
+    total += apply(fn(x): x + k + 15, 15)
+    total += apply(fn(x): x + k + 16, 16)
+    total += apply(fn(x): x + k + 17, 17)
+    total += apply(fn(x): x + k + 18, 18)
+    total += apply(fn(x): x + k + 19, 19)
+    total += apply(fn(x): x + k + 20, 20)
+    total += apply(fn(x): x + k + 21, 21)
+    total += apply(fn(x): x + k + 22, 22)
+    total += apply(fn(x): x + k + 23, 23)
+    total += apply(fn(x): x + k + 24, 24)
+    total += apply(fn(x): x + k + 25, 25)
+    total += apply(fn(x): x + k + 26, 26)
+    total += apply(fn(x): x + k + 27, 27)
+    total += apply(fn(x): x + k + 28, 28)
+    total += apply(fn(x): x + k + 29, 29)
+    total += apply(fn(x): x + k + 30, 30)
+    total += apply(fn(x): x + k + 31, 31)
+    total += apply(fn(x): x + k + 32, 32)
+    total += apply(fn(x): x + k + 33, 33)
+    total += apply(fn(x): x + k + 34, 34)
+    total += apply(fn(x): x + k + 35, 35)
+    total += apply(fn(x): x + k + 36, 36)
+    total += apply(fn(x): x + k + 37, 37)
+    total += apply(fn(x): x + k + 38, 38)
+    total += apply(fn(x): x + k + 39, 39)
+    fn local0(x: Int) -> Int:
+        x + k + 0
+    total += local0(0)
+    fn local1(x: Int) -> Int:
+        x + k + 1
+    total += local1(1)
+    fn local2(x: Int) -> Int:
+        x + k + 2
+    total += local2(2)
+    fn local3(x: Int) -> Int:
+        x + k + 3
+    total += local3(3)
+    fn local4(x: Int) -> Int:
+        x + k + 4
+    total += local4(4)
+    fn local5(x: Int) -> Int:
+        x + k + 5
+    total += local5(5)
+    fn local6(x: Int) -> Int:
+        x + k + 6
+    total += local6(6)
+    fn local7(x: Int) -> Int:
+        x + k + 7
+    total += local7(7)
+    fn local8(x: Int) -> Int:
+        x + k + 8
+    total += local8(8)
+    fn local9(x: Int) -> Int:
+        x + k + 9
+    total += local9(9)
+    fn local10(x: Int) -> Int:
+        x + k + 10
+    total += local10(10)
+    fn local11(x: Int) -> Int:
+        x + k + 11
+    total += local11(11)
+    fn local12(x: Int) -> Int:
+        x + k + 12
+    total += local12(12)
+    fn local13(x: Int) -> Int:
+        x + k + 13
+    total += local13(13)
+    fn local14(x: Int) -> Int:
+        x + k + 14
+    total += local14(14)
+    fn local15(x: Int) -> Int:
+        x + k + 15
+    total += local15(15)
+    fn local16(x: Int) -> Int:
+        x + k + 16
+    total += local16(16)
+    fn local17(x: Int) -> Int:
+        x + k + 17
+    total += local17(17)
+    fn local18(x: Int) -> Int:
+        x + k + 18
+    total += local18(18)
+    fn local19(x: Int) -> Int:
+        x + k + 19
+    total += local19(19)
+    fn local20(x: Int) -> Int:
+        x + k + 20
+    total += local20(20)
+    fn local21(x: Int) -> Int:
+        x + k + 21
+    total += local21(21)
+    fn local22(x: Int) -> Int:
+        x + k + 22
+    total += local22(22)
+    fn local23(x: Int) -> Int:
+        x + k + 23
+    total += local23(23)
+    fn local24(x: Int) -> Int:
+        x + k + 24
+    total += local24(24)
+    fn local25(x: Int) -> Int:
+        x + k + 25
+    total += local25(25)
+    fn local26(x: Int) -> Int:
+        x + k + 26
+    total += local26(26)
+    fn local27(x: Int) -> Int:
+        x + k + 27
+    total += local27(27)
+    fn local28(x: Int) -> Int:
+        x + k + 28
+    total += local28(28)
+    fn local29(x: Int) -> Int:
+        x + k + 29
+    total += local29(29)
+    fn local30(x: Int) -> Int:
+        x + k + 30
+    total += local30(30)
+    fn local31(x: Int) -> Int:
+        x + k + 31
+    total += local31(31)
+    fn local32(x: Int) -> Int:
+        x + k + 32
+    total += local32(32)
+    fn local33(x: Int) -> Int:
+        x + k + 33
+    total += local33(33)
+    fn local34(x: Int) -> Int:
+        x + k + 34
+    total += local34(34)
+    fn local35(x: Int) -> Int:
+        x + k + 35
+    total += local35(35)
+    fn local36(x: Int) -> Int:
+        x + k + 36
+    total += local36(36)
+    fn local37(x: Int) -> Int:
+        x + k + 37
+    total += local37(37)
+    fn local38(x: Int) -> Int:
+        x + k + 38
+    total += local38(38)
+    fn local39(x: Int) -> Int:
+        x + k + 39
+    total += local39(39)
+    print(f"{total}")

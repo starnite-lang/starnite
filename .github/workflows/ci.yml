@@ -53,6 +53,9 @@ jobs:
         # every local kept in the frame gives the same output, and no local is read after a
         # resume jumped past it (tests/yield.sh)
         run: tests/yield.sh
+      - name: Closures in the stack frame
+        # every closure and cell on the heap gives the same output (tests/stack.sh)
+        run: tests/stack.sh
 
   portable:
     name: portable (byte-wise and big-endian)

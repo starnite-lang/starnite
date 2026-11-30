@@ -1,0 +1,160 @@
+# A closure written as an argument for a parameter that cannot outlive the call is built in the
+# caller's stack frame (sections 10.1 and 10.2). Whether a parameter stays is worked out from
+# what the function does with it; where it may be kept, the closure is on the heap as before.
+# Either way the program does the same.
+type Bad = Bad(n: Int)
+type Holder = struct:
+    f: fn(Int) -> Int
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+    f(x)
+
+fn twice(f: fn(Int) -> Int, x: Int) -> Int:
+    apply(f, apply(f, x))
+
+# stays through a call of itself
+fn times(f: fn(Int) -> Int, n: Int, x: Int) -> Int:
+    if n == 0:
+        return x
+    times(f, n - 1, f(x))
+
+fn each(xs: Array[Int], f: fn(Int) -> Int) -> Int:
+    var total = 0
+    for x in xs:
+        total += f(x)
+    total
+
+fn checked(f: fn(Int) -> Int ! Bad, x: Int) -> Int ! Bad:
+    f(x) + 1
+
+fn small(n: Int) -> Int ! Bad:
+    if n > 3:
+        fail(Bad(n))
+    n
+
+# kept: returned, stored, bound to a name, captured, handed over, given to a function that yields
+fn keep(f: fn(Int) -> Int) -> fn(Int) -> Int:
+    f
+
+fn hold(f: fn(Int) -> Int) -> Holder:
+    Holder(f)
+
+fn listed(f: fn(Int) -> Int) -> Array[fn(Int) -> Int]:
+    [f, f]
+
+fn named(f: fn(Int) -> Int, x: Int) -> Int:
+    let g = f
+    g(x)
+
+fn wrapped(f: fn(Int) -> Int) -> fn(Int) -> Int:
+    fn(x): f(f(x))
+
+fn owned(take f: fn(Int) -> Int, x: Int) -> Int:
+    f(x)
+
+fn mapped(f: fn(Int) -> Int) -> yield Int:
+    for x in [1, 2, 3]:
+        yield f(x)
+
+fn through(g: fn(fn(Int) -> Int) -> Int, f: fn(Int) -> Int) -> Int:
+    g(f)
+
+# a variable that a closure writes is both through a cell: on the heap where the closure is kept
+fn counter(start: Int) -> fn() -> Int:
+    var n = start
+    fn step() -> Int:
+        n += 1
+        n
+    step
+
+# a cell in the frame, with a closure that fails part way
+fn sum_small(xs: Array[Int]) -> Int ! Bad:
+    var total = 0
+    fn add(x: Int) -> Int ! Bad:
+        total += small(x)
+        total
+    for x in xs:
+        let now = checked(add, x)
+        if now > 100:
+            break
+    total
+
+fn main():
+    let k = 10
+    let label = "a string that is long enough to be counted, held by the closure"
+    let xs = [1, 2, 3]
+    print(f"{apply(fn(x): x + k, 1)} {twice(fn(x): x * k, 2)} {times(fn(x): x + len(xs), 4, 0)}")
+    print(f"{apply(fn(x): x + len(label), 1)} {each(xs, fn(x): x * len(label))}")
+    # a local function that writes a variable: the variable is a both cell
+    var seen = 0
+    fn add(x: Int) -> Int:
+        seen += x
+        seen
+    let n = each(xs, add)
+    print(f"{n} {seen}")
+    # one in a loop: the same place in the frame each time round
+    var total = 0
+    for i in 0..5:
+        let tag = f"tag {i} and some more text to make it a counted string"
+        total += apply(fn(x): x + len(tag) + i, i)
+    print(f"{total}")
+    # one that fails: what it captured is released on that way out too
+    for i in 2..6:
+        match try checked(fn(x): small(x + len(label) - len(label)), i):
+            Ok(v) -> print(f"ok {v}")
+            Err(Bad(b)) -> print(f"bad {b}")
+    # one inside another
+    print(f"{apply(fn(x): apply(fn(y): y + x + k, x), 5)}")
+    # kept: these outlive the call that was given them
+    let a = keep(fn(x): x + k)
+    let h = hold(fn(x): x + len(label))
+    let l = listed(fn(x): x * k)
+    let w = wrapped(fn(x): x + len(xs))
+    let hf = h.f
+    print(f"{a(1)} {hf(1)} {l[0](2)} {l[1](3)} {w(1)}")
+    var it = mapped(fn(x): x + len(label))
+    print(f"{named(fn(x): x + k, 1)} {owned(fn(x): x + k, 2)} {next(mut it)}")
+    print(f"{collect(it)}")
+    print(f"{through(fn(f): f(1) + f(2), fn(x): x * k)}")
+    # closures with a name: built in the frame of the block when the name is only called or lent
+    let f = fn(x: Int): x + k + len(label)
+    var tally = 0
+    fn gather(x: Int) -> Int:
+        tally += x
+        tally
+    print(f"{f(1)} {each(xs, f)} {each(xs, gather)} {gather(10)}")
+    print(f"{tally}")
+    for i in 0..3:
+        let scaled = fn(x: Int): x * i + len(label)
+        var hits = 0
+        fn count(x: Int) -> Int:
+            hits += 1
+            x + hits
+        if i == 1:
+            continue
+        print(f"{each(xs, scaled)} {each(xs, count)} {hits}")
+    # with a name and kept: on the heap
+    let g = fn(x: Int): x * k
+    let kept = keep(g)
+    let next_one = counter(5)
+    print(f"{kept(3)} {g(4)} {next_one()} {next_one()}")
+    # one variable, a closure that stays and one that is kept: the cell is on the heap
+    var both = 0
+    fn bump(x: Int) -> Int:
+        both += x
+        both
+    let later = keep(fn(x): x + both)
+    print(f"{each(xs, bump)} {later(1)}")
+    match try sum_small([1, 2, 3]):
+        Ok(v) -> print(f"ok {v}")
+        Err(Bad(b)) -> print(f"bad {b}")
+    match try sum_small([1, 2, 9, 3]):
+        Ok(v) -> print(f"ok {v}")
+        Err(Bad(b)) -> print(f"bad {b}")
+    # a closure with a name that has another inside it: a call of the name runs the outer one
+    let outer = fn(x: Int): apply(fn(y): y * 100 + k, x) + 1
+    fn inside(x: Int) -> Int:
+        let inner = fn(y: Int): y * 1000
+        inner(x) + apply(fn(z): z + k, x)
+    let held_one = keep(fn(x): apply(fn(y): y * 7, x) + 2)
+    print(f"{outer(2)} {inside(2)} {apply(outer, 3)} {apply(inside, 3)} {held_one(1)}")
