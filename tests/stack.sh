@@ -1,9 +1,9 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Closures and cells in the stack frame (sections 10.1 and 10.2), checked beyond the corpus. The
+# Closures, cells and the boxes of trait values in the stack frame (sections 10.1 and 10.2), checked beyond the corpus. The
 # corpus runs every program with the closures that stay built in the frame, which is what the
-# compiler does. Here each program of tests/run that has a closure or a local function is built
-# again with STN_NO_STACK, which puts every closure and every cell on the heap, in debug and
+# compiler does. Here each program of tests/run that has a closure, a local function or a trait value is built
+# again with STN_NO_STACK, which puts every closure, cell and box on the heap, in debug and
 # release: the output must be the one in its .out file each time, so where a closure is kept
 # changes nothing a program can see.
 here=$(cd "$(dirname "$0")" && pwd)
@@ -14,7 +14,7 @@ trap 'rm -rf "$tmp"' EXIT
 fail=0; pass=0
 for f in "$here"/run/*.stn; do
     name=$(basename "$f" .stn)
-    grep -q 'fn(\|^  *fn ' "$f" || continue
+    grep -q 'fn(\|^  *fn \|any ' "$f" || continue
     [ -f "$here/run/$name.stdin-dir" ] && continue
     rel=${f#"$root/"}
     for mode in "" --release; do

@@ -9,6 +9,9 @@
    every use of it in the body is one of
      - calling it;
      - passing it, read-only, to a parameter of a named function that itself stays.
+   A parameter that is a trait value (`any Trait`) stays on the same terms, where calling it is
+   calling one of its methods with it as the receiver, read-only: the method is handed what is in
+   the box, never the box.
    Anything else makes it escape: returning it, storing it, binding it to another name,
    capturing it in a closure, passing it to a function value, a trait method or a built-in, or
    handing it over with take. The parameters of a function that yields all escape: they live in
@@ -47,6 +50,9 @@ let rec walk tracked (e : texpr) : unit =
         (fun i (ta : targ) ->
           match callee, ta.amode, ta.a.e with
           | CFn (g, _), MBorrow, XVar v when tracked v && stays g i -> ()
+          (* the receiver of a method of a trait value *)
+          | CTrait (_, _, _, self, _), MBorrow, XVar v
+            when i = 0 && tracked v && (match repr self, repr v.vty with TAny _, TAny _ -> true | _ -> false) -> ()
           | _ -> w ta.a)
         targs
   | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
@@ -86,7 +92,7 @@ let eligible (f : tfn) : bool array =
   let yields = List.mem "yield" f.fsig.smods in
   Array.of_list
     (List.map2
-       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ -> true | _ -> false))
+       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ | TAny _ -> true | _ -> false))
        f.fsig.sparams f.fparams)
 
 let compute (prog : tprog) : unit =

@@ -1,0 +1,99 @@
+# A value passed as `any Trait` is put in a box. Where the parameter it is passed to cannot
+# outlive the call, the box is in the caller's stack frame (sections 10.1 and 10.2): the function
+# only calls its methods, or lends it to a function that does. Where it may be kept, the box is on
+# the heap as before. Either way the program does the same.
+trait Shape:
+    fn area(s: Self) -> Int
+    fn name(s: Self) -> Str
+
+type Sq = struct(side: Int)
+type Rc = struct(w: Int, h: Int)
+type Named = struct(label: Str, sizes: Array[Int])
+type Bad = Bad(n: Int)
+
+impl Shape for Sq:
+    fn area(s: Sq) -> Int:
+        s.side * s.side
+    fn name(s: Sq) -> Str:
+        "square"
+
+impl Shape for Rc:
+    fn area(s: Rc) -> Int:
+        s.w * s.h
+    fn name(s: Rc) -> Str:
+        f"rectangle {s.w} by {s.h}, a name long enough to be counted"
+
+impl Shape for Named:
+    fn area(s: Named) -> Int:
+        var total = 0
+        for x in s.sizes:
+            total += x
+        total
+    fn name(s: Named) -> Str:
+        s.label
+
+trait Check:
+    fn check(c: Self, n: Int) -> Int ! Bad
+
+type Limit = struct(most: Int)
+impl Check for Limit:
+    fn check(c: Limit, n: Int) -> Int ! Bad:
+        if n > c.most:
+            fail(Bad(n))
+        n
+
+# stays: only its methods are called
+fn describe(s: any Shape) -> Str:
+    f"{s.name()}: {s.area()}"
+
+# stays through another function, and through a call of itself
+fn twice(s: any Shape) -> Str:
+    f"{describe(s)} and {describe(s)}"
+
+fn nth(s: any Shape, n: Int) -> Int:
+    if n == 0:
+        return s.area()
+    nth(s, n - 1) + 1
+
+fn checked(c: any Check, n: Int) -> Int ! Bad:
+    c.check(n) + 1
+
+# kept: returned, stored, bound to another name, captured
+fn keep(s: any Shape) -> any Shape:
+    s
+
+fn listed(s: any Shape) -> Array[any Shape]:
+    [s, s]
+
+fn renamed(s: any Shape) -> Int:
+    let t = s
+    t.area()
+
+fn later(s: any Shape) -> fn() -> Int:
+    fn(): s.area()
+
+fn main():
+    let label = "a label that is long enough to be a counted string"
+    print(describe(Sq(3)))
+    print(twice(Rc(2, 5)))
+    print(describe(Named(label, [1, 2, 3])))
+    print(f"{nth(Sq(2), 3)} {nth(Named(label, [4, 5]), 2)}")
+    # in a loop: the same place in the frame each time round
+    var total = 0
+    for i in 0..5:
+        total += nth(Rc(i, i + 1), i)
+        print(describe(Named(f"shape number {i}, with a long name", [i, i])))
+    print(f"{total}")
+    # one whose method fails: what the box holds is released on that way out too
+    for i in 2..6:
+        match try checked(Limit(3), i):
+            Ok(v) -> print(f"ok {v}")
+            Err(Bad(b)) -> print(f"bad {b}")
+    # a trait value that already is one is passed on as it is
+    let held: any Shape = Rc(3, 4)
+    print(describe(held))
+    # kept: these outlive the call
+    let a = keep(Named(label, [7]))
+    let l = listed(Rc(1, 2))
+    let f = later(Sq(5))
+    print(f"{a.name()} {a.area()} {l[0].area()} {l[1].name()} {renamed(Sq(4))} {f()}")

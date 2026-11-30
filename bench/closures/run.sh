@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Closures that stay in the stack frame (closures.stn), against the same program with every
+# Closures and trait values that stay in the stack frame (closures.stn), against the same program with every
 # closure and cell on the heap (heap), and against Rust's closures, static, behind &dyn Fn and
 # boxed at each call (closures.rs): the best wall time of five runs as nanoseconds per call, and
 # the peak memory. Rust is left out when rustc is not there.
@@ -16,9 +16,9 @@ if command -v rustc >/dev/null 2>&1; then rustc -C opt-level=3 -C overflow-check
 python3 - "$out" "$rust" <<'PY'
 import os, subprocess, sys, time
 out, rust = sys.argv[1], sys.argv[2] == "1"
-names = ("direct", "arg", "named", "cell", "each", "kept")
+names = ("direct", "arg", "named", "cell", "each", "kept", "boxed")
 cases = [("starnite", c) for c in names] + [("heap", c) for c in names if c != "direct"]
-if rust: cases += [("rust", c) for c in ("arg-static", "arg-dyn", "arg-box", "each-static", "each-dyn")]
+if rust: cases += [("rust", c) for c in ("arg-static", "arg-dyn", "arg-box", "each-static", "each-dyn", "boxed-dyn", "boxed-box")]
 sums = {}
 print(f"{'build':9s} {'case':12s} {'ns per call':>12s} {'peak MiB':>9s}")
 for exe, case in cases:
