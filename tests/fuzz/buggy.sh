@@ -7,6 +7,12 @@
 #   accept:CODE  the checker accepts a program it rejects with CODE (accept:E0302, a use after take;
 #                accept:E0202, a match that does not cover every case)
 #   wrong-code   the checker says E0303 where it says E0304 (a mut marker left out)
+#   forced-output  the C build prints one line more when it is told to make every function that yields an
+#                iterator (STN_GEN_ALL is set): only the fuzzer's second C build differs
+#   forced-hang  that build does not end for the first program it is given; and any run by the interpreter that
+#                finds STN_GEN_ALL set prints one line more, which is what a setting left behind would look like
+#   baseline-lost  the C build prints one line more when STN_NO_FUSE is not set: the fuzzer was started with it
+#                set, and every build it asks for must still find it
 #   split        both backends print one line more for a program that imports fuzzlib, which
 #                the same program in one file does not
 #   crash        the checker dies with an exception that nothing caught, for a program that has a main
@@ -48,6 +54,27 @@ wrong-code)
     if [ "$1" = check ]; then
         out=$("$real" "$@" 2>&1); status=$?
         printf '%s\n' "$out" | sed 's/"code":"E0304"/"code":"E0303"/'; exit $status
+    fi ;;
+forced-output)
+    if [ "$1" = run ] && [ "$2" != --interp ]; then
+        "$real" "$@"; status=$?
+        if [ -n "${STN_GEN_ALL:-}" ]; then echo BUG; fi
+        exit $status
+    fi ;;
+forced-hang)
+    if [ "$1" = run ] && [ "$2" != --interp ] && [ -n "${STN_GEN_ALL:-}" ] && mkdir "${BUGGY_ONCE:?}" 2>/dev/null; then
+        sleep 600
+    fi
+    if [ "$1" = run ] && [ "$2" = --interp ]; then
+        "$real" "$@"; status=$?
+        if [ -n "${STN_GEN_ALL:-}" ]; then echo LEFT; fi
+        exit $status
+    fi ;;
+baseline-lost)
+    if [ "$1" = run ] && [ "$2" != --interp ]; then
+        "$real" "$@"; status=$?
+        if [ -z "${STN_NO_FUSE:-}" ]; then echo LOST; fi
+        exit $status
     fi ;;
 split)
     if [ "$1" = run ]; then

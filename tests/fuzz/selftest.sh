@@ -100,6 +100,55 @@ fault_c_output() {
     else ok "fault c-output: $(lines "$d/case$seed.stn") lines shrunk to $(lines "$m")"; fi
 }
 
+# A program with functions that yield is built a second time with every one of them made an iterator.
+# The settings for that are given to that one build and to nothing else.
+
+# a seed whose program has a function that yields or takes values from one
+yield_seed() {
+    for s in $(seq "$1" 400); do
+        if "$fuzz" --print --seed "$s" | awk '/^# generated/{g=1} g' | grep -q 'yield\|y_\|iter('; then echo "$s"; return; fi
+    done
+}
+
+# a fault that only the second build has: seen, and the report says which build it was
+fault_forced_output() {
+    seed=$(yield_seed 1)
+    if [ -z "$seed" ]; then bad "fault forced-output: no program yields"; return; fi
+    out=$(with_fault forced-output --no-negative --seed "$seed" --count 1 2>&1); status=$?
+    if [ $status != 1 ] || ! printf '%s\n' "$out" | grep -q "differ"; then
+        bad "fault forced-output: the fuzzer did not report a difference (seed $seed)"; printf '%s\n' "$out" | tail -10
+    elif ! printf '%s\n' "$out" | grep -q "STN_NO_FUSE, STN_NO_EACH, STN_GEN_ALL"; then
+        bad "fault forced-output: the report does not say which build differed"; printf '%s\n' "$out" | tail -10
+    else ok "fault forced-output: a difference in the second C build alone is reported as that build's"; fi
+}
+
+# the second build of the first program does not end: the report names it, and the programs after it
+# are run with nothing of its settings left behind (the faulty interpreter prints a line more if it
+# finds one, which would be a difference)
+fault_forced_hang() {
+    seed=$(yield_seed 1)
+    if [ -z "$seed" ]; then bad "fault forced-hang: no program yields"; return; fi
+    out=$(BUGGY_ONCE="$tmp/once" with_fault forced-hang --no-negative --time-limit 20 --seed "$seed" --count 4 2>&1); status=$?
+    if [ $status != 1 ] || ! printf '%s\n' "$out" | grep -q "case $seed: 'run, with every function that yields made an iterator.*timed out"; then
+        bad "fault forced-hang: the fuzzer did not say that the second build timed out (seed $seed)"; printf '%s\n' "$out" | tail -10
+    elif printf '%s\n' "$out" | grep -q "differ"; then
+        bad "fault forced-hang: a setting of the second build was left for the runs after it"; printf '%s\n' "$out" | tail -10
+    elif ! printf '%s\n' "$out" | grep -q "^3 of 4 agreed"; then
+        bad "fault forced-hang: the three programs after it did not all agree"; printf '%s\n' "$out" | tail -10
+    else ok "fault forced-hang: a second build that does not end is named, and leaves nothing for the runs after it"; fi
+}
+
+# the fuzzer is started with a setting of its own: every build it asks for still finds it, after a
+# second build as before one (the faulty C build prints a line more where it is missing)
+baseline_kept() {
+    seed=$(yield_seed 1)
+    if [ -z "$seed" ]; then bad "baseline kept: no program yields"; return; fi
+    out=$(STN_NO_FUSE=1 with_fault baseline-lost --no-negative --seed "$seed" --count 4 2>&1); status=$?
+    if [ $status != 0 ] || ! printf '%s\n' "$out" | grep -q "^4 of 4 agreed"; then
+        bad "baseline kept: a setting the fuzzer was started with was lost"; printf '%s\n' "$out" | tail -10
+    else ok "a setting the fuzzer is started with reaches every build, after a second build as before"; fi
+}
+
 # a compiler that prints one line more for a program that imports a module, and so does not do what
 # the same program in one file does: seen, and the program is shrunk to one that is still split, which
 # the real compiler runs alike in two files and in one
@@ -436,7 +485,7 @@ STN
 n=0
 pids=""
 names=""
-for check in negative_fuzzing fault_accept_take fault_accept_match fault_wrong_code fault_c_output fault_split fault_split_stdout reduce_keeping reduce_next_to_a_module reduce_ordinary_module_comment reduce_keeps_a_sibling_module reduce_rejected_next_to_a_module reduce_keeping_a_match reduce_name_taken reduce_without_compiler fault_crash fault_crash_run fault_silent_crash fault_killed fault_cc_fails fault_no_exe fault_leak fault_leak_kept unsupported_is_not_a_crash fault_cc_says_unsupported fault_exception_unsupported crash_phrase_is_output; do
+for check in negative_fuzzing fault_accept_take fault_accept_match fault_wrong_code fault_c_output fault_forced_output fault_forced_hang baseline_kept fault_split fault_split_stdout reduce_keeping reduce_next_to_a_module reduce_ordinary_module_comment reduce_keeps_a_sibling_module reduce_rejected_next_to_a_module reduce_keeping_a_match reduce_name_taken reduce_without_compiler fault_crash fault_crash_run fault_silent_crash fault_killed fault_cc_fails fault_no_exe fault_leak fault_leak_kept unsupported_is_not_a_crash fault_cc_says_unsupported fault_exception_unsupported crash_phrase_is_output; do
     n=$((n + 1))
     # each check runs in a directory of its own: they run at the same time, and a file one of them
     # writes must never be one another reads
