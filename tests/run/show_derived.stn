@@ -1,0 +1,44 @@
+# Show without an impl (section 3.4): a struct or a data type prints as it is constructed when
+# everything it holds can be shown, as Eq and Hash are had without writing them. An impl that is
+# written takes its place.
+type Book = struct(title: Str, cents: Int)
+type Color = Red | Green(shade: Int) | Mix(a: Color, b: Color)
+type Pair[A, B] = struct(first: A, second: B)
+type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
+type Shelf = struct(books: Array[Book], tags: Set[Str], counts: Map[Str, Int], best: Book?)
+type Empty = struct()
+type Money = struct(cents: Int)
+type Bad = Bad(why: Str)
+
+# written: this is what prints, not Money(1250)
+impl Show for Money:
+    fn show(m: Money) -> Str:
+        f"{m.cents / 100}.{m.cents % 100}"
+
+trait Named:
+    fn name(x: Self) -> Str
+
+fn describe(x: any Show) -> Str:
+    f"<{x}>"
+
+fn fails(n: Int) -> Int ! Bad:
+    if n > 1:
+        fail(Bad("too many"))
+    n
+
+fn main():
+    let dune = Book("Dune", 899)
+    print(f"{dune} {Red} {Green(2)} {Mix(Red, Green(3))}")
+    print(f"{Pair(1, "one")} {Pair(dune, [Red, Green(1)])} {Empty()}")
+    print(f"{Node(Node(Leaf, 1, Leaf), 2, Leaf)}")
+    print(f"{Shelf([dune, Book("Emma", 599)], {"new"}, {"read": 2}, Some(dune))}")
+    print(f"{Money(1250)} {Pair(Money(5), Money(105))}")
+    # as part of what the prelude shows, and as a trait value
+    let books = [dune]
+    let found: Book? = Some(dune)
+    let by_title = {"Dune": dune}
+    print(f"{books} {found} {by_title} {(dune, 1)}")
+    print(describe(dune))
+    match try fails(2):
+        Ok(n) -> print(f"{n}")
+        Err(e) -> print(f"{e}")

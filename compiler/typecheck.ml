@@ -49,6 +49,14 @@ let prim_names =
    `path.Name`, so two modules can both have a type, a trait or a constant of one name. *)
 let gkey tb m n = if m = "core" || m = tb.entry then n else m ^ "." ^ n
 
+(* Why a type of the program was given no Show (see derive_shows), by the key of its declaration:
+   what it holds that cannot be shown. *)
+let no_show_because : (string, string) Hashtbl.t = Hashtbl.create 8
+let why_no_show (t : ty) (tr : string) : string =
+  match tr, repr t with
+  | "Show", TNamed (n, _) -> (match Hashtbl.find_opt no_show_because n with Some why -> ": " ^ why | None -> "")
+  | _ -> ""
+
 (* `alias.name` as written in the program, or as put together by the checker for a name
    qualified with an import; a name in the source has no dot *)
 let split_qual n =
@@ -662,7 +670,7 @@ let check_known_bounds c l (sg : fsig) s =
           (fun (tr, ta) ->
             let ta = List.map (fun x -> zonk (subst s x)) ta in
             if (not (List.exists has_tvar ta)) && find_impl (rtab_of c.tb) ~bounds:c.tparams tr ta t = None then
-              err "E0204" l "%s does not implement %s" (show_ty t) tr)
+              err "E0204" l "%s does not implement %s%s" (show_ty t) tr (why_no_show t tr))
           bs)
     sg.stparams
 
@@ -1274,7 +1282,7 @@ and show_expr c (te : texpr) : texpr =
   | TStr -> te
   | t ->
       if find_impl (rtab_of c.tb) ~bounds:c.tparams "Show" [] t = None && (match t with TVar _ -> false | _ -> true) then
-        err "E0204" te.l "%s does not implement Show" (show_ty t);
+        err "E0204" te.l "%s does not implement Show%s" (show_ty t) (why_no_show t "Show");
       if (match t with TVar _ -> true | _ -> false) then c.obligations <- (t, "Show", [], te.l) :: c.obligations;
       mk (XCall (CTrait ("Show", [], "show", te.ty, []), [ { amode = MBorrow; a = te } ], [])) TStr te.l
 
@@ -2605,7 +2613,7 @@ and infer_binop_typed c l op (ta : texpr) (b : Syntax.expr) : texpr =
       let tb = infer c b in
       if (match t with TParam _ -> false | _ -> true)
          && not (List.exists (fun im -> im.itrait_ = tr && (let s = ref [] in match_ty (List.map fst im.itparams) s im.ifor_ t)) c.tb.impls) then
-        err "E0204" l "%s does not implement %s" (show_ty t) tr;
+        err "E0204" l "%s does not implement %s%s" (show_ty t) tr (why_no_show t tr);
       c.obligations <- (t, tr, [ tb.ty ], l) :: c.obligations;
       mk (XCall (CTrait (tr, [ tb.ty ], String.lowercase_ascii tr, t, []), [ { amode = MBorrow; a = ta }; { amode = MBorrow; a = tb } ], [])) t l)
 
@@ -3526,7 +3534,7 @@ let finish_ctx c l =
       let t = zonk t in
       if has_tvar t then ()
       else if find_impl (rtab_of c.tb) ~bounds:c.tparams tr (List.map zonk ta) t = None then
-        err "E0204" l "%s does not implement %s" (show_ty t) tr)
+        err "E0204" l "%s does not implement %s%s" (show_ty t) tr (why_no_show t tr))
     c.obligations;
   List.iter (fun (t, l, msg) -> if has_tvar t then err "E0210" l "%s" msg) (List.rev c.unsolved)
 
@@ -3662,6 +3670,113 @@ let imports_of (f : Syntax.file) : (string * string) list =
 (* Check a whole program: the prelude, the modules the program imports (each after the ones
    it imports), and the module of the file given to the compiler. Effects of private
    functions are inferred by iterating to a fixpoint (section 7.2). *)
+(* Show without an impl (section 3.4). A struct or a data type of the program that has no impl
+   of Show written for it is given one, when everything it holds can be shown: it prints as it is
+   constructed, `Book(Dune, 899)`, a variant with no fields as its name. The impl is written here
+   as the program would write it, before the items are declared, so that the checker and both
+   backends see an impl like any other. A type that holds itself can be shown if the rest of it
+   can, so the types are all taken to be shown and taken down until nothing changes.
+
+   Left out: the prelude's own types, which say what they print; a resource; an open data type,
+   whose variants are not all in one place; and a type that holds something with no Show, a
+   function or an iterator, say. *)
+let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
+  let written = Hashtbl.create 16 in
+  List.iter
+    (fun (m, (f : Syntax.file)) ->
+      in_module tb m (fun () ->
+          List.iter
+            (function
+              | IImpl im -> (
+                  match find_trait tb (String.concat "." im.itrait) with
+                  | Found ("Show", _) -> (
+                      match repr (conv_ty tb (List.map (fun g -> g.gname) im.igenerics) None im.ifor) with
+                      | TNamed (n, _) -> Hashtbl.replace written n ()
+                      | _ -> ()
+                      | exception Error _ -> ())
+                  | _ -> ())
+              | _ -> ())
+            f.items))
+    mods;
+  (* the candidates, by the key of their declaration *)
+  let live : (string, string * Syntax.type_def) Hashtbl.t = Hashtbl.create 16 in
+  List.iter
+    (fun (m, (f : Syntax.file)) ->
+      if m <> "core" then
+        List.iter
+          (function
+            | IType td when (not td.tresource) && (not td.topen) && (match td.tbody with BStruct _ | BData _ -> true | _ -> false) ->
+                let k = gkey tb m td.tname in
+                if Hashtbl.mem tb.decls k && not (Hashtbl.mem written k) then Hashtbl.replace live k (m, td)
+            | _ -> ())
+          f.items)
+    mods;
+  let rec showable (t : ty) =
+    match repr t with
+    | TInt _ | TFloat | TF32 | TBool | TChar | TStr | TUnit | TDur | TBytes | TParam _ -> true
+    | TArray e -> showable e
+    | TTuple ts -> List.for_all showable ts
+    | TAny ("Show", _) -> true
+    | TNamed ("Iter", _) -> false
+    | TNamed (n, args) -> (Hashtbl.mem written n || Hashtbl.mem live n) && List.for_all showable args
+    | _ -> false in
+  let fields k =
+    match (Hashtbl.find tb.decls k).dbody with
+    | DStruct fs -> List.map (fun fi -> (fi.fname_, fi.fty)) fs
+    | DData vs -> List.concat_map (fun v -> List.map (fun fi -> (v.vname_ ^ "." ^ fi.fname_, fi.fty)) v.vfields) vs
+    | DAlias _ | DBuiltin -> [] in
+  Hashtbl.reset no_show_because;
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    Hashtbl.iter
+      (fun k _ ->
+        match List.find_opt (fun (_, ft) -> not (showable ft)) (fields k) with
+        | Some (fname, ft) ->
+            Hashtbl.remove live k;
+            Hashtbl.replace no_show_because k
+              (Printf.sprintf "it is shown without an impl only when everything it holds can be, and its field '%s' is %s, which cannot" fname (show_ty ft));
+            changed := true
+        | None -> ())
+      (Hashtbl.copy live)
+  done;
+  let impl_for (td : Syntax.type_def) : item =
+    let arm name n =
+      if n = 0 then Printf.sprintf "        %s -> \"%s\"" name name
+      else
+        let vars = List.init n (fun i -> Printf.sprintf "d%d" i) in
+        Printf.sprintf "        %s(%s) -> f\"%s(%s)\"" name (String.concat ", " vars) name
+          (String.concat ", " (List.map (fun v -> "{" ^ v ^ "}") vars)) in
+    let arms =
+      match td.tbody with
+      | BStruct [] -> [ Printf.sprintf "        _ -> \"%s()\"" td.tname ]
+      | BStruct fs -> [ arm td.tname (List.length fs) ]
+      | BData vs -> List.map (fun (v : Syntax.variant) -> arm v.vname (match v.vfields with Some fs -> List.length fs | None -> 0)) vs
+      | _ -> [] in
+    let text = "fn show(self: Self) -> Str:\n    match self:\n" ^ String.concat "\n" arms ^ "\n" in
+    let show =
+      match (Parser.parse_file (Printf.sprintf "<Show for %s>" td.tname) text).items with
+      | [ IFn fd ] -> fd
+      | _ -> assert false in
+    let l = td.tloc in
+    let bound = TyPath ([ "Show" ], [], l) in
+    IImpl
+      { igenerics = List.map (fun (g : gparam) -> { g with gbounds = g.gbounds @ [ bound ] }) td.tgenerics;
+        itrait = [ "Show" ]; itargs = [];
+        ifor = TyPath ([ td.tname ], List.map (fun (g : gparam) -> TyPath ([ g.gname ], [], l)) td.tgenerics, l);
+        imethods = [ show ]; iloc = l } in
+  List.map
+    (fun (m, (f : Syntax.file)) ->
+      let more =
+        List.filter_map
+          (function
+            | IType td when (match Hashtbl.find_opt live (gkey tb m td.tname) with Some (m', td') -> m' = m && td' == td | None -> false) ->
+                Some (impl_for td)
+            | _ -> None)
+          f.items in
+      (m, { f with items = f.items @ more }))
+    mods
+
 let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) list) (user : Syntax.file) : tprog =
   let tb = new_tables () in
   default_modules := [];
@@ -3676,6 +3791,7 @@ let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) lis
   List.iter (fun (m, f) -> declare_trait_names tb m f.items) mods;
   List.iter (fun (m, f) -> declare_type_names tb m f.items) mods;
   List.iter (fun (m, f) -> declare_type_bodies tb m f.items) mods;
+  let mods = derive_shows tb mods in
   List.iter (fun (m, f) -> declare_items tb m f.items) mods;
   validate_any_uses tb;
   Hashtbl.iter (fun n _ -> check_const tb n) tb.consts;
