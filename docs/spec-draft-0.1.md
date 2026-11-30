@@ -226,6 +226,13 @@ fn largest[T: Ord](xs: Array[T]) -> T? : ...
 - Each use of a generic function or type with distinct type arguments produces a separate copy. Dynamic dispatch is explicit, through trait values (below).
 - Operators are trait methods: `+` is `Add.add`, `==` is `Eq.eq`, indexing is `Index.at`.
 - The compiler derives these traits automatically when all fields allow it: `Copy` (section 6), `Eq`, `Hash`, `Send` (section 14).
+- `Show` is had the same way by a struct or a data type of the program: it prints as it is constructed, `Book(Dune, 899)`, a variant with no fields as its name, and a string inside it as its text. An impl that is written takes its place. A resource, an open data type and a type that holds something with no `Show` are left without, and the error names the field.
+- An impl may be written in shorter forms, each of which stands for `impl Trait for Type:` with the methods it is expanded to, so the trait is named next to the type and every method is checked against the trait as before:
+  - `Type: Trait:` and a block of methods; type parameters come first, `[T: Priced] Array[T]: Priced:`.
+  - In a method of an impl, a parameter may leave out its type and the method its result, which the trait says; `name(params) = expression` is a method of one expression.
+  - `Type: Trait { name = value, ... }`, a table: each value is `.field`, a closure, or the name of a function.
+  - `Type: Trait, Other via .field`: every method of each trait calls the same method on that field of its first parameter.
+  - `Type: Trait = function`, for a trait with one method to write.
 - An impl must be in the module that defines the trait or the module that defines the type.
 
 **Trait values.** `any Figure` is a value of some type that implements the trait `Figure`, chosen at run time. This resolves open issue 4.
