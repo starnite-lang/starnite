@@ -408,6 +408,9 @@ and drop_stmt st t e =
   | TNamed ("__stack_cell", [ ct_ ]) ->
       (if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a cell kept on the stack was kept\"); " e else "")
       ^ (if needs_rc st ct_ then drop_stmt st ct_ (e ^ "->value") else "")
+  | TNamed ("__stack_any", [ at ]) ->
+      (if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a trait value boxed on the stack was kept\"); " e else "")
+      ^ (if needs_rc st at then drop_stmt st at (Printf.sprintf "(*(%s*)%s->data)" (cty st at) e) else "")
   | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
@@ -833,6 +836,8 @@ type gen = {
 let gen_mode : gen option ref = ref None
 (* set for the closure literal that comes next: it is an argument for a parameter that stays *)
 let stack_closure = ref false
+(* the same for the value that is boxed next as a trait value *)
+let stack_any = ref false
 (* the closure last built in a frame: its name, and the type that its release is registered with *)
 let last_stack_closure : (string * ty) ref = ref ("", TUnit)
 let stacks_on () = (match !gen_mode with None -> true | Some _ -> false) && not (env_on "STN_NO_STACK")
@@ -1667,11 +1672,25 @@ and expr_at fc (e : texpr) : r =
            expr fc a
        | _ ->
       let vt = any_vtable fc.st e.l t at in
+      let on_stack = !stack_any in
+      stack_any := false;
       let v = own fc (expr fc a) a.ty in
       let b = fresh st "_b" in
+      if on_stack then begin
+        (* The box is in this frame (section 10.2): the parameter it is for cannot outlive the call.
+           It is not counted, and what it holds is released where the statement ends. A debug build
+           counts it all the same and checks there that nothing kept it. *)
+        line fc "struct { StnAnyBox h; %s v; } %s_s; StnAnyBox* %s = &%s_s.h;" (cty st at) b b b;
+        line fc "%s->h = (stn_header){ .rc = 1, .flags = %s };" b (if st.debug then "0" else "STN_NOCOUNT");
+        line fc "%s->release = anyrel_%s; *(%s*)%s->data = %s;" b (mangle at) (cty st at) b v;
+        own_in fc b (TNamed ("__stack_any", [ at ]));
+        { c = tmp fc t (Printf.sprintf "(%s){ %s, &%s }" (ct fc t) b vt); owned = false }
+      end
+      else begin
       line fc "StnAnyBox* %s = (StnAnyBox*)stn_alloc(sizeof(StnAnyBox) + sizeof(%s));" b (cty st at);
       line fc "%s->release = anyrel_%s; *(%s*)%s->data = %s;" b (mangle at) (cty st at) b v;
-      { c = tmp fc t (Printf.sprintf "(%s){ %s, &%s }" (ct fc t) b vt); owned = true })
+      { c = tmp fc t (Printf.sprintf "(%s){ %s, &%s }" (ct fc t) b vt); owned = true }
+      end)
   | XFail a ->
       let at = ts fc a.ty in
       let v = own fc (expr fc a) a.ty in
@@ -1911,9 +1930,11 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
              (* a closure written here for a parameter that stays is built in this frame (section 10.2) *)
              (match ta.a.e with
               | XLambda _ when stays !position && stacks_on () -> stack_closure := true
+              | XPack p when stays !position && stacks_on () && (match repr (ts fc p.ty) with TAny _ -> false | _ -> true) -> stack_any := true
               | _ -> ());
              let x = expr fc ta.a in
              stack_closure := false;
+             stack_any := false;
              let later_writes = List.exists (fun ((_, (la : targ))) -> la.amode = MMut || not (writes_nothing la.a)) later in
              if later_writes && can_change ta.a && not x.owned then begin
                if rc fc ta.a.ty then begin
@@ -2068,7 +2089,8 @@ and any_call fc (e : texpr) tr ta m (self : ty) (targs : targ list) convs : r =
   let ps = List.map (fun (md, _, pt, _) -> (md, subst s pt)) (List.tl sg.sparams) in
   let recv = List.hd targs in
   let rv = tmp fc self (borrow fc (expr fc recv.a) recv.a.ty) in
-  let avs = args_c fc ps (List.tl targs) in
+  (* a parameter that the trait's method declares local, or that stays in every impl, stays whichever impl runs (section 10.5) *)
+  let avs = args_c ~stays:(fun i -> Escape.trait_stays tr m (i + 1)) fc ps (List.tl targs) in
   let rest = String.concat "" (List.map (fun a -> ", " ^ a) avs) in
   let fp = Printf.sprintf "%s.vt->%s" rv (vt_member m) in
   if sig_can_fail_sg sg then begin

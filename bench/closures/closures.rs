@@ -12,6 +12,14 @@ fn apply_box(f: Box<dyn Fn(i64) -> i64>, x: i64) -> i64 { f(x) }
 fn each_static<F: Fn(i64) -> i64>(xs: &[i64], f: F) -> i64 { let mut t = 0; for &x in xs { t += f(x); } t }
 fn each_dyn(xs: &[i64], f: &dyn Fn(i64) -> i64) -> i64 { let mut t = 0; for &x in xs { t += f(x); } t }
 
+trait Shape { fn area(&self) -> i64; }
+struct Rect { w: i64, h: i64 }
+impl Shape for Rect { fn area(&self) -> i64 { self.w * self.h + 1 } }
+#[inline(never)]
+fn area_dyn(s: &dyn Shape) -> i64 { s.area() }
+#[inline(never)]
+fn area_box(s: Box<dyn Shape>) -> i64 { s.area() }
+
 fn main() {
     let mut which = String::new();
     std::io::stdin().read_to_string(&mut which).unwrap();
@@ -30,6 +38,8 @@ fn main() {
             let xs: Vec<i64> = (0..1000).collect();
             for r in 0..100_000i64 { let k = r % 7; sum += each_dyn(std::hint::black_box(&xs), &|x| x + k); }
         }
+        "boxed-dyn" => for i in 0..n { sum += area_dyn(&Rect { w: i % 7, h: 3 }); },
+        "boxed-box" => for i in 0..n { sum += area_box(Box::new(Rect { w: i % 7, h: 3 })); },
         _ => panic!("unknown case"),
     }
     println!("{}", sum);

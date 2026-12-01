@@ -1,0 +1,7 @@
+# expect: E0332 2:10
+fn later(f: local fn(Int) -> Int) -> yield Int:
+    yield f(1)
+
+fn main() ! io:
+    for x in later(fn(x): x + 1):
+        print(f"{x}")

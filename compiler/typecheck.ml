@@ -3236,10 +3236,29 @@ let make_sig ?(like : (ty list * ty) option) tb ~modname ~uname (fd : Syntax.fn_
     | Some es -> (true, conv_effects tb names self es)
     | None -> (fd.fexport, no_eff)
   in
+  (* `local` is a promise that a caller relies on, so it is taken only where the body is checked
+     against it (section 10.5): on a read-only parameter that is a function or a trait value, of a
+     function that does not yield. Anywhere else it would be trusted and never checked, a type
+     parameter that a caller fills with a closure among them, so it is refused. *)
+  let slocal =
+    List.map2
+      (fun (p : Syntax.param) (m, _, ty, _) ->
+        if p.plocal then begin
+          let refuse why =
+            err "E0332" p.ploc "'local' cannot be promised of '%s': %s. It is checked on a read-only parameter that is a function or a trait value, in a function that does not yield" p.pname why in
+          if List.mem "yield" fd.fmods then refuse "a function that yields keeps its parameters in its frame, which outlives the call";
+          if m <> MBorrow then refuse (if m = MTake then "a parameter taken with 'take' is the function's to keep" else "a 'mut' parameter is a place of the caller's");
+          (match repr ty with
+           | TFn _ | TAny _ -> ()
+           | TParam n -> refuse (Printf.sprintf "its type is the type parameter %s, which a caller may fill with anything, and the promise is not checked for those yet" n)
+           | _ -> refuse (Printf.sprintf "its type is %s, and the promise is not checked for that yet" (show_ty ty)))
+        end;
+        p.plocal)
+      fd.fparams params in
   { sname = uname; sdisplay = fd.fname; stparams = tps; sparams = params; sret = ret; seff = eff;
     sdeclared = declared; sexport = fd.fexport; smods = fd.fmods; sloc = fd.floc; smodule = modname;
     slend = (match fd.fret_lend with Some "lend mut" -> Some true | Some _ -> Some false | None -> None);
-    suniq; sruniq }
+    suniq; sruniq; slocal }
 
 let register_fn tb (sg : fsig) =
   Hashtbl.replace tb.fns sg.sname sg;
@@ -3658,7 +3677,7 @@ let check_const tb n =
     Fun.protect ~finally:(fun () -> const_in_progress := List.filter (fun x -> x <> n) !const_in_progress) @@ fun () ->
     in_module tb cmod @@ fun () ->
     let sg = { sname = "const:" ^ n; sdisplay = n; stparams = []; sparams = []; sret = TUnit; seff = no_eff; sdeclared = false;
-               sexport = false; smods = []; sloc = e.loc; smodule = ""; slend = None; suniq = []; sruniq = false } in
+               sexport = false; smods = []; sloc = e.loc; smodule = ""; slend = None; suniq = []; sruniq = false; slocal = [] } in
     let c = new_ctx tb sg None in
     let te = match t with Some t -> check c e t | None -> infer c e in
     finish_ctx c e.loc;
@@ -4036,7 +4055,7 @@ let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) lis
       (function
         | ITest t when t.tsrejects = None ->
             let sg = { sname = "test"; sdisplay = t.tsname; stparams = []; sparams = []; sret = TUnit; seff = no_eff;
-                       sdeclared = false; sexport = false; smods = []; sloc = t.tsloc; smodule = entry; slend = None; suniq = []; sruniq = false } in
+                       sdeclared = false; sexport = false; smods = []; sloc = t.tsloc; smodule = entry; slend = None; suniq = []; sruniq = false; slocal = [] } in
             in_module tb entry @@ fun () ->
             let c = new_ctx tb sg None in
             (* the inputs of a property test are variables of its body and of its where clause *)

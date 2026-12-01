@@ -389,6 +389,7 @@ type fsig = {
   smods : string list;         (* inplace, noalloc and the other words before fn (section 9.6) *)
   slend : bool option;         (* Some false: -> lend T; Some true: -> lend mut T (4.6) *)
   suniq : bool list;           (* which parameters are declared unique (section 6.2) *)
+  slocal : bool list;          (* which parameters are declared local (section 10.5); empty for none *)
   sruniq : bool;               (* the result is declared unique *)
   sloc : loc;
   smodule : string;
