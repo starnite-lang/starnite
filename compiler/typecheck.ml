@@ -3809,7 +3809,7 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
   let written : (string, loc) Hashtbl.t = Hashtbl.create 16 in
   let covers : (string, [ `Every | `Exact of ty | `Unknown ] list) Hashtbl.t = Hashtbl.create 16 in
   let declined : (string, loc) Hashtbl.t = Hashtbl.create 4 in
-  let asked : (string, loc) Hashtbl.t = Hashtbl.create 4 in
+  let asked : (ty * loc) list ref = ref [] in
   Hashtbl.reset no_show_because;
   List.iter
     (fun (m, (f : Syntax.file)) ->
@@ -3831,7 +3831,8 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
                   (* `Type: Show` with nothing written: it has the one that is had without an impl,
                      and saying so asks that it can be *)
                   match repr (conv_ty tb (List.map (fun g -> g.gname) im.igenerics) None im.ifor) with
-                  | TNamed (n, _) -> Hashtbl.replace asked n im.iloc
+                  (* the form that was written, with its place: one type may be asked of in several *)
+                  | TNamed _ as whole -> asked := (whole, im.iloc) :: !asked
                   | t -> err "E0204" im.iloc "%s has no Show to be had without an impl: write its methods" (show_ty t))
               | IImpl im -> (
                   match find_trait tb (String.concat "." im.itrait) with
@@ -3929,13 +3930,19 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
         | None -> ())
       (Hashtbl.copy live)
   done;
-  (* a type that was said to have Show, and cannot be given it *)
-  Hashtbl.iter
-    (fun n l ->
-      if not (Hashtbl.mem live n || Hashtbl.mem written n) then
-        err "E0204" l "%s cannot be given Show without an impl%s" n
-          (match Hashtbl.find_opt no_show_because n with Some why -> ": " ^ why | None -> ": it is not a struct or a data type of the program that can be read by a pattern"))
-    asked;
+  (* A type that was said to have Show, and does not: the form that was written is asked of, as a
+     field's is, so that `Wrap[Str]: Show` is not taken for true because Wrap[Int] has an impl. *)
+  List.iter
+    (fun ((whole : ty), l) ->
+      if not (showable whole) then begin
+        let n = match repr whole with TNamed (n, _) -> n | _ -> "" in
+        err "E0204" l "%s cannot be given Show without an impl%s" (show_ty whole)
+          (match Hashtbl.find_opt no_show_because n with
+           | Some why -> ": " ^ why
+           | None when Hashtbl.mem covers n -> ": the impls of Show written for it are for other forms of it, or under bounds that are not looked into here"
+           | None -> ": it is not a struct or a data type of the program that can be read by a pattern")
+      end)
+    (List.rev !asked);
   let impl_for (td : Syntax.type_def) : item =
     let arm name n =
       if n = 0 then Printf.sprintf "        %s -> \"%s\"" name name

@@ -32,6 +32,12 @@ type Tagged = struct(t: Tag[Id])
 # holds a form of an impl for every form: shown where the argument is
 type Boxed = struct(b: Box[Inner], c: Box[Int])
 
+# saying that a form has Show is checked for that form: these have it, by the impl for the one
+# form, by the impl for every form, and by the one had without an impl
+Wrap[Int]: Show
+Box[Inner]: Show
+Inner: Show
+
 fn main():
     let o = Outer(Wrap("s"))
     let t = Tagged(Tag(Id(7)))
