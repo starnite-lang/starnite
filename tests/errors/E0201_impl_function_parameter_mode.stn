@@ -1,0 +1,10 @@
+# expect: E0201 8:1
+trait Scaled:
+    fn scale(x: Self, by: Int) -> Int
+trait Priced:
+    fn price(x: Self) -> Int
+    fn label(x: Self) -> Str
+type Book = struct(title: Str, cents: Int)
+Book: Scaled = fn(mut x, by): by
+fn main() ! io:
+    print("x")

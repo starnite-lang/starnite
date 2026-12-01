@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A trait named Priced, for tests/run/impl_same_named_traits.stn: another module has one of the
+# same name with other methods.
+trait Priced*:
+    fn price(x: Self) -> Int
+    fn label(x: Self) -> Str
+
+fn receipt*(x: any Priced) -> Str:
+    f"{x.label()}: {x.price()}"

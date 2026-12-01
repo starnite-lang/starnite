@@ -3686,17 +3686,30 @@ let imports_of (f : Syntax.file) : (string * string) list =
 (* The shorter ways to write an impl (section 3.4, Syntax.sugar) are expanded here to the methods
    they stand for, before the items are declared. What a method takes is left to the trait, which
    the checker fills in (make_sig): only the names and the bodies are made. *)
-let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
+let expand_impls tb (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
+  (* A trait as it was written, by the key the checker knows it by: two modules may each have a
+     trait of one name, and the one an impl means is found as the checker finds it (find_trait),
+     from the module the impl is in. *)
   let traits : (string, Syntax.trait_def) Hashtbl.t = Hashtbl.create 16 in
-  List.iter (fun (_, (f : Syntax.file)) -> List.iter (function ITrait tr -> Hashtbl.replace traits tr.trname tr | _ -> ()) f.items) mods;
+  List.iter (fun (m, (f : Syntax.file)) -> List.iter (function ITrait tr -> Hashtbl.replace traits (gkey tb m tr.trname) tr | _ -> ()) f.items) mods;
+  let key_of m (im : Syntax.impl_def) : string option =
+    in_module tb m (fun () -> match find_trait tb (String.concat "." im.itrait) with Found (k, _) -> Some k | Private _ | Absent -> None) in
   let mk d l : expr = { d; loc = l } in
   let arg l (p : Syntax.param) : Syntax.arg =
     { aname = None; amode = (match p.pmode with MBorrow -> None | m -> Some m); aexpr = mk (Name p.pname) l; aloc = l } in
   (* the method [tm] of the trait, with [body] for what it does and [names] for its parameters *)
-  let method_ (tm : Syntax.fn_def) (l : loc) names body : Syntax.fn_def =
+  let method_ ?written (tm : Syntax.fn_def) (l : loc) names body : Syntax.fn_def =
     { tm with
       fexport = false;
-      fparams = List.map2 (fun (p : Syntax.param) n -> { p with pname = n; pty = None; pdefault = None }) tm.fparams names;
+      fparams =
+        (match written with
+         (* The parameters of a closure given as the method. A type that is written is kept, and
+            so is a `mut` or `take`: the method is then checked against the trait like one written
+            in a block, and what does not fit is an error. What is left out is the trait's. *)
+         | Some (ps : Syntax.param list) ->
+             List.map2 (fun (p : Syntax.param) (w : Syntax.param) ->
+                 { p with pname = w.pname; pty = w.pty; pmode = (if w.pmode = MBorrow then p.pmode else w.pmode); pdefault = None }) tm.fparams ps
+         | None -> List.map2 (fun (p : Syntax.param) n -> { p with pname = n; pty = None; pdefault = None }) tm.fparams names);
       fret = None; fret_lend = None; feffects = None; fwhere = None; fensures = None;
       fbody = Some [ { s = Expr body; sloc = l } ];
       (* a place of its own: the checker tells functions apart by it *)
@@ -3705,21 +3718,21 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
   let from_fn (tm : Syntax.fn_def) l (f : expr) : Syntax.fn_def =
     match f.d with
     | Lambda (ps, LExpr body) when List.length ps = List.length tm.fparams ->
-        method_ tm l (List.map (fun (p : Syntax.param) -> p.pname) ps) body
+        method_ ~written:ps tm l (List.map (fun (p : Syntax.param) -> p.pname) ps) body
     | _ ->
         let names = List.map (fun (p : Syntax.param) -> p.pname) tm.fparams in
         method_ tm l names (mk (Call (f, List.map (arg l) tm.fparams)) l) in
   (* `Type: Show`, `Type: Eq` or `Type: Hash` with nothing written is the one a type has without an
      impl: no impl is made here (derive_shows has checked that Show can be had) *)
-  let derived_trait (im : Syntax.impl_def) = im.isugar = SScope && (match im.itrait with [ ("Show" | "Eq" | "Hash") ] -> true | _ -> false) in
+  let derived_trait m (im : Syntax.impl_def) = im.isugar = SScope && (match key_of m im with Some ("Show" | "Eq" | "Hash") -> true | _ -> false) in
   let functions : (string, unit) Hashtbl.t = Hashtbl.create 64 in
   List.iter (fun (_, (f : Syntax.file)) -> List.iter (function IFn fd -> Hashtbl.replace functions fd.fname () | _ -> ()) f.items) mods;
-  let expand (im : Syntax.impl_def) : Syntax.impl_def =
+  let expand m (im : Syntax.impl_def) : Syntax.impl_def =
     let trname = String.concat "." im.itrait in
-    match im.isugar, Hashtbl.find_opt traits (List.nth im.itrait (List.length im.itrait - 1)) with
+    match im.isugar, (match key_of m im with Some k -> Hashtbl.find_opt traits k | None -> None) with
     | SNone, _ | _, None -> im      (* an unknown trait is reported where the impl is declared *)
     | SNot, _ -> im                 (* taken out below: it makes no impl *)
-    | SScope, Some _ when derived_trait im -> im     (* taken out below: the one had without an impl *)
+    | SScope, Some _ when derived_trait m im -> im     (* taken out below: the one had without an impl *)
     | SScope, Some tr ->
         (* Each method of the trait is the function of its name: the method calls
            it with what it was given. A call by a bare name is never a call of a trait's method, so
@@ -3768,8 +3781,8 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
     (fun (m, (f : Syntax.file)) ->
       (m, { f with items = List.filter_map (function
           | IImpl { isugar = SNot; _ } -> None
-          | IImpl im when derived_trait im -> None
-          | IImpl im -> Some (IImpl (expand im))
+          | IImpl im when derived_trait m im -> None
+          | IImpl im -> Some (IImpl (expand m im))
           | it -> Some it) f.items }))
     mods
 
@@ -3943,7 +3956,7 @@ let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) lis
   List.iter (fun (m, f) -> declare_type_names tb m f.items) mods;
   List.iter (fun (m, f) -> declare_type_bodies tb m f.items) mods;
   let mods = derive_shows tb mods in
-  let mods = expand_impls mods in
+  let mods = expand_impls tb mods in
   List.iter (fun (m, f) -> declare_items tb m f.items) mods;
   validate_any_uses tb;
   Hashtbl.iter (fun n _ -> check_const tb n) tb.consts;
