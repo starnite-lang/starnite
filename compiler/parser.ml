@@ -980,6 +980,13 @@ let parse_item st : item =
       let gens = parse_generics st in
       let fty = parse_type st in
       expect_op st ":";
+      (* `Type: !Show` declares the type without a trait it would have had without an impl *)
+      if is_op st "!" then begin
+        advance st;
+        let tr = parse_path st in
+        expect_newline st;
+        IImpl { igenerics = gens; itrait = tr; itargs = []; ifor = fty; imethods = []; iloc = l; isugar = SNot }
+      end else
       let rec traits acc =
         let tr = parse_path st in
         let ta = parse_targs_opt st in
@@ -1036,7 +1043,7 @@ let parse_item st : item =
            let e = parse_expr st in
            expect_newline st;
            impl (one "a method given as a function") [] (SSingle e)
-       | _ -> expect_newline st; several SNone)
+       | _ -> expect_newline st; several SScope)
   | _ ->
       (* fn or type definitions, with modifiers *)
       let rec mods acc =

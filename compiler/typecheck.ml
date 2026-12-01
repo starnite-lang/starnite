@@ -3709,10 +3709,30 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
     | _ ->
         let names = List.map (fun (p : Syntax.param) -> p.pname) tm.fparams in
         method_ tm l names (mk (Call (f, List.map (arg l) tm.fparams)) l) in
+  let functions : (string, unit) Hashtbl.t = Hashtbl.create 64 in
+  List.iter (fun (_, (f : Syntax.file)) -> List.iter (function IFn fd -> Hashtbl.replace functions fd.fname () | _ -> ()) f.items) mods;
   let expand (im : Syntax.impl_def) : Syntax.impl_def =
     let trname = String.concat "." im.itrait in
     match im.isugar, Hashtbl.find_opt traits (List.nth im.itrait (List.length im.itrait - 1)) with
     | SNone, _ | _, None -> im      (* an unknown trait is reported where the impl is declared *)
+    | SNot, _ -> im                 (* taken out below: it makes no impl *)
+    | SScope, Some tr ->
+        (* Each method of the trait is the function of its name: the method calls
+           it with what it was given. A call by a bare name is never a call of a trait's method, so
+           it is that function or an error, and the types are checked there as in any call. *)
+        let methods =
+          List.filter_map
+            (fun (tm : Syntax.fn_def) ->
+              begin
+                if not (Hashtbl.mem functions tm.fname) then
+                  err "E0204" im.iloc
+                    "no methods are written here, so each is the function of its name, and there is no function '%s' for the '%s' of %s: write that function, or give the methods"
+                    tm.fname tm.fname trname;
+                Some (method_ tm im.iloc (List.map (fun (p : Syntax.param) -> p.pname) tm.fparams)
+                        (mk (Call (mk (Name tm.fname) im.iloc, List.map (arg im.iloc) tm.fparams)) im.iloc))
+              end)
+            tr.trmethods in
+        { im with imethods = methods; isugar = SNone }
     | SVia fields, Some tr ->
         let methods =
           List.map
@@ -3735,12 +3755,18 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
             entries in
         { im with imethods = methods; isugar = SNone }
     | SSingle f, Some tr -> (
-        match List.filter (fun (tm : Syntax.fn_def) -> tm.fbody = None) tr.trmethods with
+        match tr.trmethods with
         | [ tm ] -> { im with imethods = [ from_fn tm im.iloc f ]; isugar = SNone }
         | ms ->
             err "E0101" im.iloc "'= ...' gives the one method of a trait, and %s has %d to write; use a block of methods, or a table: { name = ..., ... }"
               trname (List.length ms)) in
-  List.map (fun (m, (f : Syntax.file)) -> (m, { f with items = List.map (function IImpl im -> IImpl (expand im) | it -> it) f.items })) mods
+  List.map
+    (fun (m, (f : Syntax.file)) ->
+      (m, { f with items = List.filter_map (function
+          | IImpl { isugar = SNot; _ } -> None
+          | IImpl im -> Some (IImpl (expand im))
+          | it -> Some it) f.items }))
+    mods
 
 (* Show without an impl (section 3.4). A struct or a data type of the program that has no impl
    of Show written for it is given one, when everything it holds can be shown: it prints as it is
@@ -3753,23 +3779,43 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
    whose variants are not all in one place; and a type that holds something with no Show, a
    function or an iterator, say. *)
 let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
-  let written = Hashtbl.create 16 in
+  let written : (string, loc) Hashtbl.t = Hashtbl.create 16 in
+  let declined : (string, loc) Hashtbl.t = Hashtbl.create 4 in
+  Hashtbl.reset no_show_because;
   List.iter
     (fun (m, (f : Syntax.file)) ->
       in_module tb m (fun () ->
           List.iter
             (function
+              | IImpl ({ isugar = SNot; _ } as im) -> (
+                  (* `Type: !Show`: declared without it, so that what it holds is not printed *)
+                  (match find_trait tb (String.concat "." im.itrait) with
+                   | Found ("Show", _) -> ()
+                   | _ ->
+                       err "E0101" im.iloc "only Show can be declined with '!': it is the trait a type is given for printing without an impl, and '%s' is not"
+                         (String.concat "." im.itrait));
+                  match repr (conv_ty tb (List.map (fun g -> g.gname) im.igenerics) None im.ifor) with
+                  | TNamed (n, _) when (match Hashtbl.find_opt tb.decls n with Some d -> d.dmodule = m && (match d.dbody with DStruct _ | DData _ -> true | _ -> false) | None -> false) ->
+                      Hashtbl.replace declined n im.iloc
+                  | t -> err "E0101" im.iloc "'!Show' is for a struct or a data type of this module, and %s is not one" (show_ty t))
               | IImpl im -> (
                   match find_trait tb (String.concat "." im.itrait) with
                   | Found ("Show", _) -> (
                       match repr (conv_ty tb (List.map (fun g -> g.gname) im.igenerics) None im.ifor) with
-                      | TNamed (n, _) -> Hashtbl.replace written n ()
+                      | TNamed (n, _) -> Hashtbl.replace written n im.iloc
                       | _ -> ()
                       | exception Error _ -> ())
                   | _ -> ())
               | _ -> ())
             f.items))
     mods;
+  Hashtbl.iter
+    (fun n l ->
+      (match Hashtbl.find_opt written n with
+       | Some wl -> err "E0101" (if (wl.line, wl.col) > (l.line, l.col) then wl else l) "%s is declared without Show, and has an impl of Show: one of the two is not meant" n
+       | None -> ());
+      Hashtbl.replace no_show_because n "it is declared without it ('!Show'), so that what it holds is not printed")
+    declined;
   (* The impl reads a variant, and a struct whose fields have no names, with a pattern, and a
      pattern names a constructor by a name that starts with a capital. A type that would need
      another is left without. *)
@@ -3789,7 +3835,7 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
             | IType td when (not td.tresource) && (not td.topen) && (match td.tbody with BStruct _ | BData _ -> true | _ -> false)
                             && patterns_can_name td ->
                 let k = gkey tb m td.tname in
-                if Hashtbl.mem tb.decls k && not (Hashtbl.mem written k) then Hashtbl.replace live k (m, td)
+                if Hashtbl.mem tb.decls k && not (Hashtbl.mem written k) && not (Hashtbl.mem declined k) then Hashtbl.replace live k (m, td)
             | _ -> ())
           f.items)
     mods;
@@ -3808,7 +3854,6 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
     | DStruct fs -> List.map (fun fi -> (fi.fname_, fi.fty)) fs
     | DData vs -> List.concat_map (fun v -> List.map (fun fi -> (v.vname_ ^ "." ^ fi.fname_, fi.fty)) v.vfields) vs
     | DAlias _ | DBuiltin -> [] in
-  Hashtbl.reset no_show_because;
   let changed = ref true in
   while !changed do
     changed := false;

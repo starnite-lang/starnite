@@ -6,4 +6,5 @@ Shelf([Book(Dune, 899), Book(Emma, 599)], {new}, {read: 2}, Some(Book(Dune, 899)
 [Book(Dune, 899)] Some(Book(Dune, 899)) {Dune: Book(Dune, 899)} (Book(Dune, 899), 1)
 <Book(Dune, 899)>
 Bad(too many)
+Session(ada, ...) 12 true
 exit 0

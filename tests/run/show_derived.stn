@@ -15,6 +15,14 @@ impl Show for Money:
     fn show(m: Money) -> Str:
         f"{m.cents / 100}.{m.cents % 100}"
 
+# declared without Show: what it holds is not printed, by this or by anything that holds it
+type ApiKey = struct(secret: Str)
+ApiKey: !Show
+type Session = struct(user: Str, key: ApiKey)
+
+# what holds one can say what it prints
+Session: Show = fn(s): f"Session({s.user}, ...)"
+
 trait Named:
     fn name(x: Self) -> Str
 
@@ -42,3 +50,5 @@ fn main():
     match try fails(2):
         Ok(n) -> print(f"{n}")
         Err(e) -> print(f"{e}")
+    let s = Session("ada", ApiKey("sk-live-1234"))
+    print(f"{s} {len(s.key.secret)} {s.key == ApiKey("sk-live-1234")}")

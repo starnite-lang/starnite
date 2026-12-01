@@ -1,0 +1,14 @@
+# expect: E0201 12:1
+trait Priced:
+    fn price(x: Self) -> Int
+    fn label(x: Self) -> Str
+type Book = struct(title: Str, cents: Int)
+type Key = struct(secret: Str)
+type Holder = struct(name: Str, key: Key)
+fn price(b: Book) -> Int:
+    b.cents
+fn label(k: Key) -> Str:
+    k.secret
+Book: Priced
+fn main() ! io:
+    print("x")
