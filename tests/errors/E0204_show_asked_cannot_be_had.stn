@@ -1,0 +1,4 @@
+# expect: E0204 2:11
+type Bad: Show = struct(f: fn(Int) -> Int)
+fn main() ! io:
+    print("x")

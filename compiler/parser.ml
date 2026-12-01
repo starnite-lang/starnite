@@ -1068,6 +1068,20 @@ let parse_item st : item =
         let n = ident st in
         let ex = accept_op st "*" in
         let gens = parse_generics st in
+        (* `type Book: Priced, !Show = ...`: the traits the type has, said where it is defined. Each
+           is the line `Book: Priced` or `Book: !Show` written after the type (section 3.4). *)
+        if accept_op st ":" then begin
+          let self = TyPath ([ n ], List.map (fun (g : gparam) -> TyPath ([ g.gname ], [], l)) gens, l) in
+          let rec traits acc =
+            let tl = loc st in
+            let declined = accept_op st "!" in
+            let tr = parse_path st in
+            let ta = if declined then [] else parse_targs_opt st in
+            let it = IImpl { igenerics = gens; itrait = tr; itargs = ta; ifor = self; imethods = []; iloc = tl;
+                             isugar = (if declined then SNot else SScope) } in
+            if accept_op st "," then traits (it :: acc) else List.rev (it :: acc) in
+          pending_items := traits []
+        end;
         let ended = ref false in
         let body =
           if accept_op st "=" then begin

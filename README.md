@@ -168,7 +168,7 @@ Not done yet:
   - In a method of an impl, in either form, a parameter may leave out its type and the method its result: the trait says them. `name(params) = expression` is a method of one expression.
   - In a table, a value is `.field` (or `.a.b`), a closure, or the name of a function. A method the table leaves out is missing, as in a block.
   - `Ticket: Priced, Scaled` with nothing after it: each method is the function of its name, `price(t: Ticket) -> Int` for `price`. The method calls that function with what it was given, and a call by a bare name is never a call of a trait's method, so it is that function or an error: a function that is missing is named (E0204), and one of another type is a type error at the line.
-  - Not done: the same on the line of the type (`type Book: Priced = ...`).
+  - `type Ticket: Priced, Scaled, !Show = struct(...)` says the same on the line that defines the type: it is the type, then `Ticket: Priced`, `Ticket: Scaled` and `Ticket: !Show`. `Show`, `Eq` and `Hash` named with nothing written are the ones a type has without an impl; naming `Show` asks that it can be had, and is an error where it cannot (E0204).
 
 ## Milestone 2 so far
 

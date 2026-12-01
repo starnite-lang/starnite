@@ -3709,6 +3709,9 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
     | _ ->
         let names = List.map (fun (p : Syntax.param) -> p.pname) tm.fparams in
         method_ tm l names (mk (Call (f, List.map (arg l) tm.fparams)) l) in
+  (* `Type: Show`, `Type: Eq` or `Type: Hash` with nothing written is the one a type has without an
+     impl: no impl is made here (derive_shows has checked that Show can be had) *)
+  let derived_trait (im : Syntax.impl_def) = im.isugar = SScope && (match im.itrait with [ ("Show" | "Eq" | "Hash") ] -> true | _ -> false) in
   let functions : (string, unit) Hashtbl.t = Hashtbl.create 64 in
   List.iter (fun (_, (f : Syntax.file)) -> List.iter (function IFn fd -> Hashtbl.replace functions fd.fname () | _ -> ()) f.items) mods;
   let expand (im : Syntax.impl_def) : Syntax.impl_def =
@@ -3716,6 +3719,7 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
     match im.isugar, Hashtbl.find_opt traits (List.nth im.itrait (List.length im.itrait - 1)) with
     | SNone, _ | _, None -> im      (* an unknown trait is reported where the impl is declared *)
     | SNot, _ -> im                 (* taken out below: it makes no impl *)
+    | SScope, Some _ when derived_trait im -> im     (* taken out below: the one had without an impl *)
     | SScope, Some tr ->
         (* Each method of the trait is the function of its name: the method calls
            it with what it was given. A call by a bare name is never a call of a trait's method, so
@@ -3764,6 +3768,7 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
     (fun (m, (f : Syntax.file)) ->
       (m, { f with items = List.filter_map (function
           | IImpl { isugar = SNot; _ } -> None
+          | IImpl im when derived_trait im -> None
           | IImpl im -> Some (IImpl (expand im))
           | it -> Some it) f.items }))
     mods
@@ -3781,6 +3786,7 @@ let expand_impls (mods : (string * Syntax.file) list) : (string * Syntax.file) l
 let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
   let written : (string, loc) Hashtbl.t = Hashtbl.create 16 in
   let declined : (string, loc) Hashtbl.t = Hashtbl.create 4 in
+  let asked : (string, loc) Hashtbl.t = Hashtbl.create 4 in
   Hashtbl.reset no_show_because;
   List.iter
     (fun (m, (f : Syntax.file)) ->
@@ -3798,6 +3804,12 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
                   | TNamed (n, _) when (match Hashtbl.find_opt tb.decls n with Some d -> d.dmodule = m && (match d.dbody with DStruct _ | DData _ -> true | _ -> false) | None -> false) ->
                       Hashtbl.replace declined n im.iloc
                   | t -> err "E0101" im.iloc "'!Show' is for a struct or a data type of this module, and %s is not one" (show_ty t))
+              | IImpl ({ isugar = SScope; _ } as im) when (match find_trait tb (String.concat "." im.itrait) with Found ("Show", _) -> true | _ -> false) -> (
+                  (* `Type: Show` with nothing written: it has the one that is had without an impl,
+                     and saying so asks that it can be *)
+                  match repr (conv_ty tb (List.map (fun g -> g.gname) im.igenerics) None im.ifor) with
+                  | TNamed (n, _) -> Hashtbl.replace asked n im.iloc
+                  | t -> err "E0204" im.iloc "%s has no Show to be had without an impl: write its methods" (show_ty t))
               | IImpl im -> (
                   match find_trait tb (String.concat "." im.itrait) with
                   | Found ("Show", _) -> (
@@ -3868,6 +3880,13 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
         | None -> ())
       (Hashtbl.copy live)
   done;
+  (* a type that was said to have Show, and cannot be given it *)
+  Hashtbl.iter
+    (fun n l ->
+      if not (Hashtbl.mem live n || Hashtbl.mem written n) then
+        err "E0204" l "%s cannot be given Show without an impl%s" n
+          (match Hashtbl.find_opt no_show_because n with Some why -> ": " ^ why | None -> ": it is not a struct or a data type of the program that can be read by a pattern"))
+    asked;
   let impl_for (td : Syntax.type_def) : item =
     let arm name n =
       if n = 0 then Printf.sprintf "        %s -> \"%s\"" name name
