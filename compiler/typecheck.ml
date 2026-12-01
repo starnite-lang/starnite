@@ -3210,10 +3210,29 @@ let make_sig tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (str
     | Some es -> (true, conv_effects tb names self es)
     | None -> (fd.fexport, no_eff)
   in
+  (* `local` is a promise that a caller relies on, so it is taken only where the body is checked
+     against it (section 10.5): on a read-only parameter that is a function or a trait value, of a
+     function that does not yield. Anywhere else it would be trusted and never checked, a type
+     parameter that a caller fills with a closure among them, so it is refused. *)
+  let slocal =
+    List.map2
+      (fun (p : Syntax.param) (m, _, ty, _) ->
+        if p.plocal then begin
+          let refuse why =
+            err "E0332" p.ploc "'local' cannot be promised of '%s': %s. It is checked on a read-only parameter that is a function or a trait value, in a function that does not yield" p.pname why in
+          if List.mem "yield" fd.fmods then refuse "a function that yields keeps its parameters in its frame, which outlives the call";
+          if m <> MBorrow then refuse (if m = MTake then "a parameter taken with 'take' is the function's to keep" else "a 'mut' parameter is a place of the caller's");
+          (match repr ty with
+           | TFn _ | TAny _ -> ()
+           | TParam n -> refuse (Printf.sprintf "its type is the type parameter %s, which a caller may fill with anything, and the promise is not checked for those yet" n)
+           | _ -> refuse (Printf.sprintf "its type is %s, and the promise is not checked for that yet" (show_ty ty)))
+        end;
+        p.plocal)
+      fd.fparams params in
   { sname = uname; sdisplay = fd.fname; stparams = tps; sparams = params; sret = ret; seff = eff;
     sdeclared = declared; sexport = fd.fexport; smods = fd.fmods; sloc = fd.floc; smodule = modname;
     slend = (match fd.fret_lend with Some "lend mut" -> Some true | Some _ -> Some false | None -> None);
-    suniq; sruniq; slocal = List.map (fun (p : Syntax.param) -> p.plocal) fd.fparams }
+    suniq; sruniq; slocal }
 
 let register_fn tb (sg : fsig) =
   Hashtbl.replace tb.fns sg.sname sg;
