@@ -233,6 +233,8 @@ fn largest[T: Ord](xs: Array[T]) -> T? : ...
   - `Type: Trait { name = value, ... }`, a table: each value is `.field`, a closure, or the name of a function.
   - `Type: Trait, Other via .field`: every method of each trait calls the same method on that field of its first parameter.
   - `Type: Trait = function`, for a trait with one method to write.
+  - `Type: Trait, Other` with nothing after it: each method is the function of its name in scope, which the method calls with what it was given. A call by a bare name is never a call of a trait's method, so a function that is missing or of another type is an error at the line.
+- `Type: !Show` declares a struct or a data type of the module without `Show`: showing it, or a type that holds it and has no impl of its own, is E0204. Only `Show` can be declined.
 - An impl must be in the module that defines the trait or the module that defines the type.
 
 **Trait values.** `any Figure` is a value of some type that implements the trait `Figure`, chosen at run time. This resolves open issue 4.
