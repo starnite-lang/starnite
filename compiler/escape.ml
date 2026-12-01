@@ -9,6 +9,9 @@
    every use of it in the body is one of
      - calling it;
      - passing it, read-only, to a parameter of a named function that itself stays.
+   A parameter that is a trait value (`any Trait`) stays on the same terms, where calling it is
+   calling one of its methods with it as the receiver, read-only: the method is handed what is in
+   the box, never the box.
    Anything else makes it escape: returning it, storing it, binding it to another name,
    capturing it in a closure, passing it to a function value, a trait method or a built-in, or
    handing it over with take. The parameters of a function that yields all escape: they live in
@@ -28,14 +31,41 @@ let stays (f : string) (i : int) : bool =
   | Some a -> i < Array.length a && a.(i)
   | None -> false
 
-exception Escapes of int   (* the vid of a tracked parameter that was seen to escape *)
+(* the impls of each trait of the program, as the functions that are its methods *)
+let impls_of : (string, (string * string) list list) Hashtbl.t = Hashtbl.create 16
+
+exception Escapes of int * loc   (* the vid of a tracked parameter that was seen to escape, and where *)
+
+(* The traits of the program being compiled, for the parameters their methods declare local
+   (section 10.5): a promise in a signature, which a caller relies on without the body. *)
+let traits : (string, trait_info) Hashtbl.t ref = ref (Hashtbl.create 1)
+
+let declared_local (sg : fsig) (i : int) : bool = match List.nth_opt sg.slocal i with Some b -> b | None -> false
+
+(* does the trait's method declare its parameter [i] local? *)
+let trait_local (tr : string) (m : string) (i : int) : bool =
+  match Hashtbl.find_opt !traits tr with
+  | Some info -> (match List.assoc_opt m info.trmethods_ with Some sg -> declared_local sg i | None -> false)
+  | None -> false
+
+(* Does parameter [i] of the trait's method stay, whichever impl runs? It does when the method
+   declares it local, and also when the parameter stays in every impl there is: the compiler sees
+   the whole program, so it can look at each of them. The traits of the prelude are left to what
+   they declare, since the backends implement them for the built-in types with no function to
+   look at. *)
+let trait_stays (tr : string) (m : string) (i : int) : bool =
+  trait_local tr m i
+  || (match Hashtbl.find_opt !traits tr, Hashtbl.find_opt impls_of tr with
+      | Some info, Some (_ :: _ as impls) when info.trmodule <> "core" ->
+          List.for_all (fun methods -> match List.assoc_opt m methods with Some g -> stays g i | None -> false) impls
+      | _ -> false)
 
 (* Walks [e]. [tracked v] says whether v is a parameter whose uses are being judged; a use that
    is not one of the two allowed raises. *)
 let rec walk tracked (e : texpr) : unit =
   let w = walk tracked in
   match e.e with
-  | XVar v -> if tracked v then raise (Escapes v.vid)
+  | XVar v -> if tracked v then raise (Escapes (v.vid, e.l))
   | XLit _ | XFnRef _ | XNone -> ()
   | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
   | XCall (callee, targs, _) ->
@@ -47,6 +77,11 @@ let rec walk tracked (e : texpr) : unit =
         (fun i (ta : targ) ->
           match callee, ta.amode, ta.a.e with
           | CFn (g, _), MBorrow, XVar v when tracked v && stays g i -> ()
+          (* the receiver of a method of a trait value *)
+          | CTrait (_, _, _, self, _), MBorrow, XVar v
+            when i = 0 && tracked v && (match repr self, repr v.vty with TAny _, TAny _ -> true | _ -> false) -> ()
+          (* a parameter that the trait's method declares local, or that stays in every impl *)
+          | CTrait (tr, _, m, _, _), MBorrow, XVar v when tracked v && trait_stays tr m i -> ()
           | _ -> w ta.a)
         targs
   | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
@@ -54,14 +89,14 @@ let rec walk tracked (e : texpr) : unit =
   | XSlice (a, b, c) | XIf (a, b, c) -> w a; w b; w c
   | XBlock (ss, r) -> List.iter (stmt tracked) ss; w r
   | XMatch (s, arms) -> w s; List.iter (fun (a : tarm) -> Option.iter w a.guard; w a.body) arms
-  | XLambda lam -> lambda tracked lam
+  | XLambda lam -> lambda tracked e.l lam
   | XComp (body, comps) ->
       w body;
       List.iter (fun (c : tcomp) -> iter tracked c.csrc; Option.iter w c.ccond) comps
 
-and lambda tracked (lam : lambda) =
+and lambda tracked l (lam : lambda) =
   (* a closure that captures it may itself outlive the call *)
-  List.iter (fun (v : var) -> if tracked v then raise (Escapes v.vid)) lam.lcaps;
+  List.iter (fun (v : var) -> if tracked v then raise (Escapes (v.vid, l))) lam.lcaps;
   walk tracked lam.lbody
 
 and iter tracked = function
@@ -73,28 +108,39 @@ and stmt tracked (s : tstmt) : unit =
   match s.st with
   | SLet (_, e) | SVar (_, e) | SExpr e | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
   | SAssign (p, e) ->
-      if tracked p.root then raise (Escapes p.root.vid);
+      if tracked p.root then raise (Escapes (p.root.vid, s.sl));
       Option.iter w p.via;
       List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
       w e
   | SBreak | SContinue -> ()
   | SWhile (c, b) -> w c; w b
   | SFor (_, it, b) -> iter tracked it; w b
-  | SLocalFn (_, lam) -> lambda tracked lam
+  | SLocalFn (_, lam) -> lambda tracked s.sl lam
 
 let eligible (f : tfn) : bool array =
   let yields = List.mem "yield" f.fsig.smods in
   Array.of_list
     (List.map2
-       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ -> true | _ -> false))
+       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ | TAny _ -> true | _ -> false))
        f.fsig.sparams f.fparams)
 
 let compute (prog : tprog) : unit =
   Hashtbl.reset summaries;
+  traits := prog.traits;
+  Hashtbl.reset impls_of;
+  List.iter
+    (fun (im : impl_info) ->
+      Hashtbl.replace impls_of im.itrait_ (im.imethods_ :: (match Hashtbl.find_opt impls_of im.itrait_ with Some l -> l | None -> [])))
+    prog.impls;
   Hashtbl.iter
     (fun name (f : tfn) ->
       if List.length f.fsig.sparams = List.length f.fparams then Hashtbl.replace summaries name (eligible f))
     prog.fns;
+  (* A parameter declared local is a promise: callers rely on it whatever the body does, so it is
+     never taken down, and a body that breaks it is an error (E0332). The first break found in each
+     function is kept; it is a real one, since the summaries it was found under only ever say
+     "stays" where the final ones may not. *)
+  let broken : (int, string * string * loc) Hashtbl.t = Hashtbl.create 8 in
   let changed = ref true in
   while !changed do
     changed := false;
@@ -110,16 +156,52 @@ let compute (prog : tprog) : unit =
               let tracked (v : var) =
                 let rec at i = function
                   | [] -> false
-                  | (p : var) :: rest -> if p.vid = v.vid then a.(i) else at (i + 1) rest in
+                  | (p : var) :: rest -> if p.vid = v.vid then a.(i) && not (Hashtbl.mem broken v.vid) else at (i + 1) rest in
                 at 0 f.fparams in
               (try walk tracked f.fbody
-               with Escapes vid ->
-                 List.iteri (fun i (p : var) -> if p.vid = vid then a.(i) <- false) f.fparams;
-                 again := true;
-                 changed := true)
+               with Escapes (vid, l) ->
+                 List.iteri
+                   (fun i (p : var) ->
+                     if p.vid = vid then begin
+                       if declared_local f.fsig i then
+                         Hashtbl.replace broken vid ((if f.fsig.sdisplay = "" then f.fsig.sname else f.fsig.sdisplay), p.vname, l)
+                       else begin a.(i) <- false; changed := true end
+                     end)
+                   f.fparams;
+                 again := true)
             done)
       prog.fns
-  done
+  done;
+  (* the first of them in the order of the source, so that the report does not depend on a table's *)
+  let first = Hashtbl.fold (fun _ (fn, pn, l) acc ->
+      match acc with
+      | Some (_, _, (l0 : loc)) when (l0.file, l0.line, l0.col) <= (l.file, l.line, l.col) -> acc
+      | _ -> Some (fn, pn, l)) broken None in
+  (match first with
+   | Some (fn, pn, l) ->
+       raise (Syntax.Error ("E0332", l, Printf.sprintf
+         "'%s' is declared local in '%s', and this may keep it past the call: a local parameter can be called, have its methods called, or be passed to a parameter that is local or that the compiler can see stays; it cannot be returned, stored, bound to another name, captured, or handed over" pn fn))
+   | None -> ());
+  (* what a trait's method promises, each impl of it must promise too: a call through the trait
+     relies on it without knowing which impl runs *)
+  List.iter
+    (fun (im : impl_info) ->
+      match Hashtbl.find_opt prog.traits im.itrait_ with
+      | None -> ()
+      | Some info ->
+          List.iter
+            (fun (m, g) ->
+              match List.assoc_opt m info.trmethods_, Hashtbl.find_opt prog.fns g with
+              | Some tsg, Some (f : tfn) ->
+                  List.iteri
+                    (fun i is_local ->
+                      if is_local && not (declared_local f.fsig i) then
+                        raise (Syntax.Error ("E0332", f.fsig.sloc, Printf.sprintf
+                          "the trait '%s' declares parameter %d of '%s' local, and this impl does not: write 'local' before its type here too" im.itrait_ (i + 1) m)))
+                    tsg.slocal
+              | _ -> ())
+            im.imethods_)
+    prog.impls
 
 (* ---------- closures with a name, and the cells they share ---------- *)
 
@@ -191,7 +273,7 @@ let compute_named (body : texpr) : unit =
   while !again do
     again := false;
     (try walk (fun v -> Hashtbl.mem live v.vid) body
-     with Escapes vid -> Hashtbl.remove live vid; again := true)
+     with Escapes (vid, _) -> Hashtbl.remove live vid; again := true)
   done;
   List.iter
     (fun ((v : var), (lam : lambda)) ->
@@ -211,6 +293,13 @@ let compute_cells (body : texpr) : unit =
             (fun i (ta : targ) ->
               match ta.amode, ta.a.e with
               | MBorrow, XLambda lam when stays g i -> Hashtbl.replace short_lived lam.lname ()
+              | _ -> ())
+            targs
+      | XCall (CTrait (tr, _, m, _, _), targs, _) ->
+          List.iteri
+            (fun i (ta : targ) ->
+              match ta.amode, ta.a.e with
+              | MBorrow, XLambda lam when trait_stays tr m i -> Hashtbl.replace short_lived lam.lname ()
               | _ -> ())
             targs
       | _ -> ())

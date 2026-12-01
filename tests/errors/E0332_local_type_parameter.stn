@@ -1,0 +1,13 @@
+# expect: E0332 3:22
+trait Keeper[T]:
+    fn hold(k: Self, f: local T) -> T
+
+type Wrap[T] = struct(n: Int, item: T)
+impl[T] Keeper[T] for Wrap[T]:
+    fn hold(k: Wrap[T], f: T) -> T:
+        f
+
+fn main() ! io:
+    let w: any Keeper[fn(Int) -> Int] = Wrap(1, fn(x: Int): x)
+    let g = w.hold(fn(x): x + 1)
+    print(f"{g(1)}")

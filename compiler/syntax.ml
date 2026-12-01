@@ -77,6 +77,7 @@ and param = {
   pty : ty option;
   pdefault : expr option;
   ploc : loc;
+  plocal : bool;                 (* declared local: it does not outlive the call (section 10.5) *)
 }
 
 and pattern = { p : pattern_d; ploc_ : loc }

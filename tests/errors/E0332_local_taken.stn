@@ -1,0 +1,6 @@
+# expect: E0332 2:8
+fn run(take f: local fn(Int) -> Int) -> Int:
+    f(1)
+
+fn main() ! io:
+    print(f"{run(fn(x): x + 1)}")

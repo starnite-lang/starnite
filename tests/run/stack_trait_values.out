@@ -1,0 +1,17 @@
+square: 9
+rectangle 2 by 5, a name long enough to be counted: 10 and rectangle 2 by 5, a name long enough to be counted: 10
+a label that is long enough to be a counted string: 6
+7 11
+shape number 0, with a long name: 0
+shape number 1, with a long name: 2
+shape number 2, with a long name: 4
+shape number 3, with a long name: 6
+shape number 4, with a long name: 8
+50
+ok 3
+ok 4
+bad 4
+bad 5
+rectangle 3 by 4, a name long enough to be counted: 12
+a label that is long enough to be a counted string 7 2 rectangle 1 by 2, a name long enough to be counted 16 25
+exit 0

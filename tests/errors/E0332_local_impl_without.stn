@@ -1,0 +1,12 @@
+# expect: E0332 8:5
+# what a trait's method promises, each impl promises too
+trait Each:
+    fn each(e: Self, f: local fn(Int) -> Int) -> Int
+
+type One = struct(x: Int)
+impl Each for One:
+    fn each(e: One, f: fn(Int) -> Int) -> Int:
+        f(e.x)
+
+fn main() ! io:
+    print(f"{One(2).each(fn(x): x + 1)}")

@@ -4,6 +4,24 @@
 #   direct   the sum written out, no closure            arg      a closure written at each call
 #   named    one closure with a name, lent each time    cell     a local function that writes a variable
 #   each     a closure run over an array of a thousand  kept     a closure that was kept: on the heap
+#   boxed    a value passed as `any Trait` at each call
+trait Shape:
+    fn area(s: Self) -> Int
+
+type Rect = struct(w: Int, h: Int)
+impl Shape for Rect:
+    fn area(s: Rect) -> Int:
+        s.w * s.h + 1
+
+fn area_of(s: any Shape) -> Int:
+    s.area()
+
+fn boxed(n: Int) -> Int:
+    var sum = 0
+    for i in 0..n:
+        sum += area_of(Rect(i % 7, 3))
+    sum
+
 fn apply(f: fn(Int) -> Int, x: Int) -> Int:
     f(x)
 
@@ -78,6 +96,8 @@ fn main() ! io:
         sum = cell(n)
     if which == "each":
         sum = over(n)
+    if which == "boxed":
+        sum = boxed(n)
     if which == "kept":
         sum = kept(n, len(which))
     print(f"{sum}")

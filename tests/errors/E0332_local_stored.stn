@@ -1,0 +1,12 @@
+# expect: E0332 9:6
+trait Shape:
+    fn area(s: Self) -> Int
+type Sq = struct(side: Int)
+impl Shape for Sq:
+    fn area(s: Sq) -> Int:
+        s.side * s.side
+fn listed(s: local any Shape) -> Array[any Shape]:
+    [s]
+
+fn main() ! io:
+    print(f"{len(listed(Sq(2)))}")
