@@ -1,0 +1,39 @@
+# Whether a type can be shown is asked of the form of it that is held, not of its name (section
+# 3.4). An impl written for one form, or under a bound of another trait, covers that much: a type
+# that holds another form is left without Show, and is no error unless something prints it.
+trait Named:
+    fn name(x: Self) -> Str
+
+type Wrap[T] = struct(item: T)
+type Tag[T] = struct(of: T)
+type Box[T] = struct(inside: T)
+type Id = struct(n: Int)
+
+impl Show for Wrap[Int]:
+    fn show(w: Wrap[Int]) -> Str:
+        f"int {w.item}"
+
+impl[T: Named] Show for Tag[T]:
+    fn show(t: Tag[T]) -> Str:
+        f"tag {t.of.name()}"
+
+impl[T: Show] Show for Box[T]:
+    fn show(b: Box[T]) -> Str:
+        f"[{b.inside}]"
+
+Id: Named = fn(i): f"id{i.n}"
+
+# holds the form the impl was written for: shown
+type Inner = struct(w: Wrap[Int])
+# holds a form with no Show: left without, and nothing prints it
+type Outer = struct(w: Wrap[Str])
+# holds a form whose impl has a bound of another trait: left without
+type Tagged = struct(t: Tag[Id])
+# holds a form of an impl for every form: shown where the argument is
+type Boxed = struct(b: Box[Inner], c: Box[Int])
+
+fn main():
+    let o = Outer(Wrap("s"))
+    let t = Tagged(Tag(Id(7)))
+    print(f"{Inner(Wrap(3))} {Boxed(Box(Inner(Wrap(4))), Box(5))}")
+    print(f"{len(o.w.item)} {t.t} {Wrap(9)}")

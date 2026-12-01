@@ -1,0 +1,9 @@
+# The Show a type has without an impl (section 3.4) is the prelude's, whatever a module has by
+# that name. lib/own_show.stn has a trait of its own named Show with another method: its structs
+# are printed all the same, and its own trait is still its own.
+import lib.own_show
+
+fn main():
+    let p = own_show.Point(1, 2)
+    print(own_show.describe(p))
+    print(f"{p} {own_show.route()} {[p, p]}")

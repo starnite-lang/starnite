@@ -95,7 +95,16 @@ let find_item tb (tbl : (string, 'a) Hashtbl.t) ~(owner : 'a -> string) ~(export
           match Hashtbl.find_opt tbl n with Some v when owner v = "core" -> Found (n, v) | _ -> Absent))
 
 let find_decl tb n = find_item tb tb.decls ~owner:(fun (d : tdecl) -> d.dmodule) ~exported:(fun d -> d.dexport) n
-let find_trait tb n = find_item tb tb.traits ~owner:(fun (t : trait_info) -> t.trmodule) ~exported:(fun t -> t.trexport) n
+let find_trait tb n =
+  (* `core!Name` is the prelude's trait of that name, whatever the module has by it: no program can
+     write it, and what the compiler writes for a program (derive_shows) names its traits so *)
+  if String.length n > 5 && String.sub n 0 5 = "core!" then begin
+    let x = String.sub n 5 (String.length n - 5) in
+    match Hashtbl.find_opt tb.traits x with
+    | Some v when v.trmodule = "core" -> Found (x, v)
+    | _ -> Absent
+  end
+  else find_item tb tb.traits ~owner:(fun (t : trait_info) -> t.trmodule) ~exported:(fun t -> t.trexport) n
 let find_const tb n = find_item tb tb.consts ~owner:(fun (k : const_info) -> k.cmod) ~exported:(fun k -> k.cex) n
 
 (* a variant belongs to the module, and has the export mark, of its type *)
@@ -3798,6 +3807,7 @@ let expand_impls tb (mods : (string * Syntax.file) list) : (string * Syntax.file
    function or an iterator, say. *)
 let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
   let written : (string, loc) Hashtbl.t = Hashtbl.create 16 in
+  let covers : (string, [ `Every | `Exact of ty | `Unknown ] list) Hashtbl.t = Hashtbl.create 16 in
   let declined : (string, loc) Hashtbl.t = Hashtbl.create 4 in
   let asked : (string, loc) Hashtbl.t = Hashtbl.create 4 in
   Hashtbl.reset no_show_because;
@@ -3826,8 +3836,27 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
               | IImpl im -> (
                   match find_trait tb (String.concat "." im.itrait) with
                   | Found ("Show", _) -> (
-                      match repr (conv_ty tb (List.map (fun g -> g.gname) im.igenerics) None im.ifor) with
-                      | TNamed (n, _) -> Hashtbl.replace written n im.iloc
+                      let gens = List.map (fun (g : gparam) -> g.gname) im.igenerics in
+                      match repr (conv_ty tb gens None im.ifor) with
+                      | TNamed (n, args) as whole ->
+                          Hashtbl.replace written n im.iloc;
+                          (* What the impl covers. One for every form of the type, `impl[T: Show] Show
+                             for Wrap[T]`, covers a form whose arguments can be shown. One for a single
+                             form, `impl Show for Wrap[Int]`, covers that form. Any other, with a bound
+                             of another trait or an argument that is neither, covers what cannot be told
+                             here, and is taken to cover nothing: a type that holds such a form is left
+                             without Show and not given an impl that may not check. *)
+                          let only_show (g : gparam) =
+                            List.for_all (function
+                                | TyPath (path, [], _) -> (match find_trait tb (String.concat "." path) with Found ("Show", _) -> true | _ -> false)
+                                | _ -> false) g.gbounds in
+                          let params = List.filter_map (fun a -> match repr a with TParam p when List.mem p gens -> Some p | _ -> None) args in
+                          let distinct = List.length (List.sort_uniq compare params) = List.length args in
+                          let form =
+                            if gens = [] then `Exact whole
+                            else if distinct && List.for_all only_show im.igenerics then `Every
+                            else `Unknown in
+                          Hashtbl.replace covers n (form :: (match Hashtbl.find_opt covers n with Some l -> l | None -> []))
                       | _ -> ()
                       | exception Error _ -> ())
                   | _ -> ())
@@ -3872,7 +3901,14 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
     | TTuple ts -> List.for_all showable ts
     | TAny ("Show", _) -> true
     | TNamed ("Iter", _) -> false
-    | TNamed (n, args) -> (Hashtbl.mem written n || Hashtbl.mem live n) && List.for_all showable args
+    | TNamed (n, args) as whole ->
+        (Hashtbl.mem live n && List.for_all showable args)
+        || List.exists
+             (function
+               | `Every -> List.for_all showable args
+               | `Exact w -> ty_equal w whole
+               | `Unknown -> false)
+             (match Hashtbl.find_opt covers n with Some l -> l | None -> [])
     | _ -> false in
   let fields k =
     match (Hashtbl.find tb.decls k).dbody with
@@ -3923,10 +3959,11 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
       | [ IFn fd ] -> fd
       | _ -> assert false in
     let l = td.tloc in
-    let bound = TyPath ([ "Show" ], [], l) in
+    (* the prelude's Show, whatever the module has by that name *)
+    let bound = TyPath ([ "core!Show" ], [], l) in
     IImpl
       { igenerics = List.map (fun (g : gparam) -> { g with gbounds = g.gbounds @ [ bound ] }) td.tgenerics;
-        itrait = [ "Show" ]; itargs = [];
+        itrait = [ "core!Show" ]; itargs = [];
         ifor = TyPath ([ td.tname ], List.map (fun (g : gparam) -> TyPath ([ g.gname ], [], l)) td.tgenerics, l);
         imethods = [ show ]; iloc = l; isugar = SNone } in
   List.map

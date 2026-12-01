@@ -1,0 +1,9 @@
+# expect: E0204 9:14
+type Wrap[T] = struct(item: T)
+impl Show for Wrap[Int]:
+    fn show(w: Wrap[Int]) -> Str:
+        "int"
+type Outer = struct(w: Wrap[Str])
+fn main() ! io:
+    let o = Outer(Wrap("s"))
+    print(f"{o}")
