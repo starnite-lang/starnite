@@ -3186,7 +3186,7 @@ let tparams_of ?(outer = []) tb (gs : gparam list) self =
           g.gbounds ))
     gs
 
-let make_sig ?(like : (ty list * ty) option) tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (string * ty list) list) list) self : fsig =
+let make_sig ?(like : (ty list * ty) option) ?(like_local : bool list = []) tb ~modname ~uname (fd : Syntax.fn_def) (extra_tps : (string * (string * ty list) list) list) self : fsig =
   in_module tb modname @@ fun () ->
   List.iter
     (fun (p : Syntax.param) ->
@@ -3255,6 +3255,11 @@ let make_sig ?(like : (ty list * ty) option) tb ~modname ~uname (fd : Syntax.fn_
         end;
         p.plocal)
       fd.fparams params in
+  (* A parameter of a method of an impl that leaves its type to the trait takes `local` from the
+     trait with it: there is no type here to write it before, and it is part of what the trait says
+     of the parameter. The body is checked against it as against one that is written. *)
+  let slocal =
+    List.mapi (fun i l -> l || ((List.nth fd.fparams i).pty = None && (match List.nth_opt like_local i with Some b -> b | None -> false))) slocal in
   { sname = uname; sdisplay = fd.fname; stparams = tps; sparams = params; sret = ret; seff = eff;
     sdeclared = declared; sexport = fd.fexport; smods = fd.fmods; sloc = fd.floc; smodule = modname;
     slend = (match fd.fret_lend with Some "lend mut" -> Some true | Some _ -> Some false | None -> None);
@@ -3452,7 +3457,7 @@ let declare_items tb modname (items : item list) =
                   let tsig = List.assoc fd.fname info.trmethods_ in
                   let ts0 = ("Self", fty) :: List.combine info.trparams targs in
                   (List.map (fun (_, _, t, _) -> subst ts0 t) tsig.sparams, subst ts0 tsig.sret) in
-                let sg = make_sig ~like tb ~modname ~uname fd tps (Some fty) in
+                let sg = make_sig ~like ~like_local:(List.assoc fd.fname info.trmethods_).slocal tb ~modname ~uname fd tps (Some fty) in
                 if sg.sruniq || List.mem true sg.suniq then
                   err "E0611" fd.floc "'unique' is not allowed in the method of a trait yet: a call through 'any' could not check it";
                 (* the impl's effects may be fewer than the trait's, never more *)

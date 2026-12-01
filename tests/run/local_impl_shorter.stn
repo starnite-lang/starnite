@@ -1,0 +1,27 @@
+# The shorter forms of an impl (section 3.4) with a parameter the trait declares local (section
+# 10.5). A method that leaves a type to the trait takes local from it too, and its body is checked
+# against it; a closure passed through the trait is then built in the stack frame all the same.
+trait Visitor:
+    fn visit(v: Self, xs: Array[Int], f: local fn(Int) -> Int) -> Int
+
+type Sum = struct(scale: Int)
+type Wrapped = struct(inner: Sum)
+type Twice = struct(n: Int)
+
+Sum: Visitor:
+    fn visit(v, xs, f):
+        var total = 0
+        for x in xs:
+            total += f(x) * v.scale
+        total
+
+Wrapped: Visitor via .inner
+Twice: Visitor = fn(v, xs, f): f(v.n) + f(len(xs))
+
+fn main():
+    let xs = [1, 2, 3]
+    let k = len(xs)
+    print(f"{Sum(2)} {Wrapped(Sum(3))}")
+    let vs: Array[any Visitor] = [Sum(2), Wrapped(Sum(3)), Twice(5)]
+    for v in vs:
+        print(f"{v.visit(xs, fn(x): x * k)}")

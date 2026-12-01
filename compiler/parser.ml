@@ -1026,7 +1026,7 @@ let parse_item st : item =
                  if accept_op st "." then begin
                    (* `.field` is the function that reads that field of its argument *)
                    let rec path e = let f = ident st in let e = mk (Field (e, f)) el in if accept_op st "." then path e else e in
-                   mk (Lambda ([ { pmode = MBorrow; pname = "it"; pty = None; pdefault = None; ploc = el } ], LExpr (path (mk (Name "it") el)))) el
+                   mk (Lambda ([ { pmode = MBorrow; pname = "it"; pty = None; pdefault = None; ploc = el; plocal = false } ], LExpr (path (mk (Name "it") el)))) el
                  end else parse_expr st in
                (name, value, el)) in
            expect_op st "}";
