@@ -795,6 +795,26 @@ static int stn_contains_i64_avx2(const int64_t* elements, int64_t length, int64_
 }
 #endif
 
+/* binary_search of the prelude for an array of Int, halved the same way, so that of several equal
+   elements the same one is found: the range is halved a fixed number of times with no branch, and
+   the element the next turn will read is asked of memory now, on both sides, so that the wait for
+   it overlaps this turn's. -1 when `x` is not there. */
+int64_t stn_array_bsearch_i64(const StnArray* a, int64_t x) {
+    size_t size = (size_t)a->len;
+    if (size == 0) return -1;
+    const int64_t* d = (const int64_t*)a->data;
+    const int64_t* base = d;
+    while (size > 1) {
+        size_t half = size / 2;
+        size_t next = (size - half) / 2;
+        __builtin_prefetch(base + next);
+        __builtin_prefetch(base + half + next);
+        base = x < base[half] ? base : base + half;
+        size -= half;
+    }
+    return *base == x ? (int64_t)(base - d) : -1;
+}
+
 int stn_array_contains_i64(const StnArray* a, int64_t value) {
     const int64_t* elements = (const int64_t*)a->data;
 #if defined(__x86_64__) && defined(__SSE2__)
@@ -866,11 +886,17 @@ int64_t stn_array_sum_popped_i64(StnArray* a, int64_t count, int64_t sum,
     return sum;
 }
 
+static void stn_sort_i64s(int64_t* elements, size_t n);
+
 void stn_array_sort_i64(StnArray** pa) {
     size_t n = (size_t)(*pa)->len;
     if (n < 2) return;
     stn_array_make_unique(pa);
-    int64_t* elements = (int64_t*)(*pa)->data;
+    stn_sort_i64s((int64_t*)(*pa)->data, n);
+}
+
+static void stn_sort_i64s(int64_t* elements, size_t n) {
+    if (n < 2) return;
     if (n <= 32) {
         for (size_t i = 1; i < n; i++) {
             int64_t value = elements[i];
@@ -921,6 +947,106 @@ void stn_array_sort_i64(StnArray** pa) {
     }
     if (src != elements) memcpy(elements, src, n * sizeof *elements);
     free(scratch);
+}
+
+/* Half of one array of a Deque handed to the other, which is empty: the `cut` elements at the
+   start of `from` go to the end of `into` in the other order, since the two arrays run in opposite
+   directions, and the rest of `from` moves down to its start. Each element leaves one array and
+   enters the other, so no count changes. */
+void stn_array_hand_over(StnArray** from, StnArray** into, int64_t cut) {
+    int64_t n = (*from)->len;
+    if (cut <= 0 || cut > n) stn_trap("invalid argument", "<runtime>", 0, 0, "a hand-over of more than there is");
+    stn_array_make_unique(from);
+    stn_array_reserve(into, cut);
+    StnArray* f = *from;
+    StnArray* t = *into;
+    size_t size = f->ops->size;
+    char* dst = t->data + (size_t)t->len * size;
+    for (int64_t i = cut - 1; i >= 0; i--) {
+        memcpy(dst, f->data + (size_t)i * size, size);
+        dst += size;
+    }
+    t->len += cut;
+    memmove(f->data, f->data + (size_t)cut * size, (size_t)(n - cut) * size);
+    f->len = n - cut;
+}
+
+/* The positions of `keys` in the order that sorts them, those of equal keys in the order they had:
+   what the prelude's order_of gives, for Int keys. When the span of the keys and the number of
+   positions fit in 63 bits together, each key less the least is put above its position in one
+   Int, and those are sorted by the radix sort above, which leaves equal keys in the order of their
+   positions; otherwise the positions are merge sorted by their keys. */
+StnArray* stn_array_order_i64(const StnArray* keys, const StnElemOps* ops) {
+    size_t n = (size_t)keys->len;
+    StnArray* out = stn_array_new(ops, n > 0 ? (int64_t)n : 1);
+    out->len = (int64_t)n;
+    if (n == 0) return out;
+    int64_t* o = (int64_t*)out->data;
+    const int64_t* k = (const int64_t*)keys->data;
+    int64_t lo = k[0], hi = k[0];
+    for (size_t i = 1; i < n; i++) { if (k[i] < lo) lo = k[i]; if (k[i] > hi) hi = k[i]; }
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    unsigned kbits = span ? 64 - (unsigned)__builtin_clzll(span) : 0;
+    unsigned ibits = n > 1 ? 64 - (unsigned)__builtin_clzll((uint64_t)(n - 1)) : 0;
+    if (kbits + ibits <= 63) {
+        for (size_t i = 0; i < n; i++) o[i] = (int64_t)((((uint64_t)k[i] - (uint64_t)lo) << ibits) | (uint64_t)i);
+        stn_sort_i64s(o, n);
+        uint64_t mask = ibits ? ((uint64_t)1 << ibits) - 1 : 0;
+        for (size_t i = 0; i < n; i++) o[i] = (int64_t)((uint64_t)o[i] & mask);
+        return out;
+    }
+    int64_t* t = malloc(n * sizeof *t);
+    if (!t) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate sort buffer");
+    for (size_t i = 0; i < n; i++) o[i] = (int64_t)i;
+    /* bottom up, from runs of one; a position of the right run goes first only when its key is less */
+    int64_t* src = o; int64_t* dst = t;
+    for (size_t width = 1; width < n; width *= 2) {
+        for (size_t lo2 = 0; lo2 < n; lo2 += 2 * width) {
+            size_t mid = lo2 + width < n ? lo2 + width : n, end = lo2 + 2 * width < n ? lo2 + 2 * width : n;
+            size_t i = lo2, j = mid, d = lo2;
+            while (i < mid && j < end) dst[d++] = k[src[j]] < k[src[i]] ? src[j++] : src[i++];
+            while (i < mid) dst[d++] = src[i++];
+            while (j < end) dst[d++] = src[j++];
+        }
+        int64_t* sw = src; src = dst; dst = sw;
+    }
+    if (src != o) memcpy(o, src, n * sizeof *o);
+    free(t);
+    return out;
+}
+
+/* The elements of an array put in the order given: `order[i]` is the position the element that
+   goes to i is at now. Each is moved once, as it is, along the cycles of the order; the array keeps
+   every element once, so no count changes. The order is the caller's to give up, and is used up
+   in following the cycles. One that is not an order of the positions is a fault of the caller. */
+void stn_array_apply_order(StnArray** pa, StnArray* order, size_t size) {
+    size_t n = (size_t)(*pa)->len;
+    if ((size_t)order->len != n) stn_trap("invalid argument", "<runtime>", 0, 0, "an order of another length");
+    stn_array_make_unique(&order);
+    int64_t* at = (int64_t*)order->data;
+    if (n > 1) {
+        stn_array_make_unique(pa);
+        char* d = (*pa)->data;
+        unsigned char small[64];
+        unsigned char* hold = size <= sizeof small ? small : malloc(size);
+        if (!hold) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate a place to hold an element");
+        for (size_t i = 0; i < n; i++) {
+            if (at[i] == (int64_t)i) continue;
+            memcpy(hold, d + i * size, size);
+            size_t k = i;
+            for (;;) {
+                int64_t from = at[k];
+                if (from < 0 || (size_t)from >= n) stn_trap("invalid argument", "<runtime>", 0, 0, "an order with a position out of range");
+                at[k] = (int64_t)k;
+                if ((size_t)from == i) { memcpy(d + k * size, hold, size); break; }
+                if (at[from] == from) stn_trap("invalid argument", "<runtime>", 0, 0, "an order that names a position twice");
+                memcpy(d + k * size, d + (size_t)from * size, size);
+                k = (size_t)from;
+            }
+        }
+        if (hold != small) free(hold);
+    }
+    stn_drop(order, stn_array_release);
 }
 
 StnArray* stn_array_filled(const StnElemOps* ops, int64_t n, const void* elem, const char* file, int line, int col) {

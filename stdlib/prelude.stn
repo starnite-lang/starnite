@@ -703,19 +703,67 @@ fn insertion_sort_by[T](mut xs: Array[T], lo: Int, hi: Int, before: fn(T, T) -> 
         xs[j] = x
         i += 1
 
-# the array sorted by what `key` gives of each element, which is worked out once for each
+# The array sorted by what `key` gives of each element, which is worked out once for each: the
+# order of the keys is found, then each element is moved once, to where it goes.
 fn sort_by_key*[T, K: Ord](mut xs: Array[T], key: fn(T) -> K):
-    var keyed: Array[(K, Int)] = []
-    var i = 0
+    if len(xs) < 2:
+        return
+    var keys: Array[K] = []
     for x in xs:
-        keyed.push((key(x), i))
+        keys.push(key(x))
+    apply_order(mut xs, order_of(keys))
+
+# The positions of `keys` in the order that sorts them, those of equal keys in the order they had:
+# a merge sort of the positions. For Int keys the runtime's radix sort is used instead.
+fn order_of[K: Ord](keys: Array[K]) -> Array[Int]:
+    let n = len(keys)
+    var at: Array[Int] = []
+    var i = 0
+    while i < n:
+        at.push(i)
         i += 1
-    sort_by(mut keyed, fn(a, b): a.0 < b.0)
-    let was = copy(xs)
-    i = 0
-    for (_, at) in keyed:
-        xs[i] = was[at]
-        i += 1
+    var other = copy(at)
+    var width = 1
+    var into_other = true
+    while width < n:
+        if into_other:
+            merge_positions(keys, at, mut other, width)
+        else:
+            merge_positions(keys, other, mut at, width)
+        into_other = not into_other
+        width = width * 2
+    if into_other: at else: other
+
+fn merge_positions[K: Ord](keys: Array[K], from: Array[Int], mut into: Array[Int], width: Int):
+    let n = len(from)
+    var lo = 0
+    while lo < n:
+        let mid = min(lo + width, n)
+        let end = min(lo + 2 * width, n)
+        var i = lo
+        var j = mid
+        var k = lo
+        while i < mid and j < end:
+            if keys[from[j]] < keys[from[i]]:
+                into[k] = from[j]
+                j += 1
+            else:
+                into[k] = from[i]
+                i += 1
+            k += 1
+        while i < mid:
+            into[k] = from[i]
+            i += 1
+            k += 1
+        while j < end:
+            into[k] = from[j]
+            j += 1
+            k += 1
+        lo = end
+
+# The elements put in the order given: `order[i]` is the position of the one that goes to i. Built
+# in: each element is moved once, along the cycles of the order.
+fn apply_order[T](mut xs: Array[T], take order: Array[Int])
 
 # a sorted copy, and a copy in the other order, leaving the array as it was
 fn sorted*[T: Ord](xs: Array[T]) -> Array[T]:
@@ -954,20 +1002,13 @@ fn items*[T](q: Deque[T]) -> Array[T]:
     out
 
 # Half of `from`, rounded up, the half nearest the end `into` stands for, moved to `into` (which is
-# empty): the two arrays are in opposite orders, so what is moved is turned round.
+# empty): the two arrays are in opposite orders, so what is moved is turned round. At least one is
+# moved, so that a single element can be taken from either end.
 fn balance[T](mut from: Array[T], mut into: Array[T]):
     let n = len(from)
     if n == 0:
         return
-    # the elements below `cut` are the ones nearest the other end: they become into's, turned
-    # round. At least one is moved, so that a single element can be taken from either end.
-    let cut = (n + 1) / 2
-    var i = cut - 1
-    var moved: Array[T] = []
-    while i >= 0:
-        moved.push(from[i])
-        i -= 1
-    let rest = from[cut..n]
-    clear(mut from)
-    extend(mut from, rest)
-    extend(mut into, moved)
+    hand_over(mut from, mut into, (n + 1) / 2)
+
+# built in: each element moved leaves one array and enters the other, so no count changes
+fn hand_over[T](mut from: Array[T], mut into: Array[T], cut: Int)

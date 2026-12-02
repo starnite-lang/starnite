@@ -1960,6 +1960,23 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
            let lv = place_lvalue_of_expr fc arg.a in
            line fc "stn_array_%s_i64(&%s);" name lv;
            { c = "0"; owned = false }
+       | "core", "order_of", [ TInt (IInt | I64) ], [ keys ] ->
+           let kv = borrow fc (expr fc keys.a) keys.a.ty in
+           { c = Printf.sprintf "stn_array_order_i64(%s, %s)" kv (elem_ops st (TInt IInt)); owned = true }
+       | "core", "binary_search", [ TInt (IInt | I64) ], [ arr; item ] ->
+           let av = borrow fc (expr fc arr.a) arr.a.ty in
+           let iv = tmp fc (ts fc item.a.ty) (expr fc item.a).c in
+           let at = tmp fc (TInt IInt) (Printf.sprintf "stn_array_bsearch_i64(%s, %s)" av iv) in
+           let res = fresh st "_bs" in
+           line fc "%s %s;" (ct fc t) res;
+           line fc "if (%s >= 0) {" at;
+           let some = construct fc t 1 [ at ] in
+           line fc "  %s = %s;" res some.c;
+           line fc "} else {";
+           let none = construct fc t 0 [] in
+           line fc "  %s = %s;" res none.c;
+           line fc "}";
+           { c = res; owned = false }
        | "core", "contains", [ TInt (IInt | I64) ], [ arr; item ] ->
            let av = borrow fc (expr fc arr.a) arr.a.ty in
            let iv = tmp fc (ts fc item.a.ty) (expr fc item.a).c in
@@ -5372,6 +5389,20 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
            line fc "if (stn_unique(*%s)) (*%s)->len = 0; else stn_array_clear(%s);" slot slot slot
        | _ -> line fc "stn_array_clear(%s);" slot);
       unit_ ()
+  | "hand_over@Array" ->
+      let f0 = md 0 in
+      let f1 = md 1 in
+      let cut = tmp fc (TInt IInt) (b 2) in
+      let l0 = f0 () in
+      let l1 = f1 () in
+      line fc "stn_array_hand_over(&%s, &%s, %s);" l0 l1 cut;
+      unit_ ()
+  | "apply_order@Array" ->
+      let fin = md 0 in
+      let ord = o 1 in
+      let lv = fin () in
+      line fc "stn_array_apply_order(&%s, %s, sizeof(%s));" lv ord (cty st (elt ()));
+      unit_ ()
   | "extend@Array" ->
       no_iter_copies st (elt ()) "extend, which copies the elements of its second array,";
       let fin = md 0 in
@@ -5742,6 +5773,47 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   | _ -> unsupported e.l "built-in %s is not implemented in the C backend" name
 
 (* ---------- function instances ---------- *)
+(* The merge sort of the prelude's sort_by for one element type, once per type. `before(a, b)` is
+   called through its code pointer with the two elements as they are, lent. Elements are moved as
+   bytes: the left half of a merge is put aside in `buf`, which holds n/2, and merged back with the
+   right. When the call fails, what is put aside goes back into the gap, which is exactly its size,
+   so the array holds each of its elements once again, in some order, and the failure goes on. *)
+let sortby_helper st elt =
+  let m = mangle elt in
+  let name = "sortby_" ^ m in
+  if not (Hashtbl.mem st.defined name) then begin
+    Hashtbl.replace st.defined name ();
+    let c = cty st elt in
+    pr st.protos "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* code, StnError* err);\n" name c c;
+    pr st.helpers
+      "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* code, StnError* err) {\n\
+\x20 typedef uint8_t (*cmp_t)(StnClosure*, uint8_t*, StnError*, %s, %s);\n\
+\x20 cmp_t f = (cmp_t)code;\n\
+\x20 if (n <= 16) {\n\
+\x20   for (size_t i = 1; i < n; i++) {\n\
+\x20     %s x = a[i]; size_t j = i;\n\
+\x20     while (j > 0) { uint8_t r; if (f(clo, &r, err, x, a[j - 1])) { a[j] = x; return 1; } if (!r) break; a[j] = a[j - 1]; j--; }\n\
+\x20     a[j] = x;\n\
+\x20   }\n\
+\x20   return 0;\n\
+\x20 }\n\
+\x20 size_t mid = n / 2;\n\
+\x20 if (%s(a, mid, buf, clo, code, err) || %s(a + mid, n - mid, buf, clo, code, err)) return 1;\n\
+\x20 /* already in order: the last of the left is not after the first of the right */\n\
+\x20 { uint8_t r; if (f(clo, &r, err, a[mid], a[mid - 1])) return 1; if (!r) return 0; }\n\
+\x20 memcpy(buf, a, mid * sizeof(%s));\n\
+\x20 size_t i = 0, j = mid, k = 0;\n\
+\x20 while (i < mid && j < n) {\n\
+\x20   uint8_t r;\n\
+\x20   if (f(clo, &r, err, a[j], buf[i])) { memcpy(a + k, buf + i, (mid - i) * sizeof(%s)); return 1; }\n\
+\x20   if (r) a[k++] = a[j++]; else a[k++] = buf[i++];\n\
+\x20 }\n\
+\x20 memcpy(a + k, buf + i, (mid - i) * sizeof(%s));\n\
+\x20 return 0;\n\
+}\n" name c c c c c name name c c c
+  end;
+  name
+
 
 let compile_instance st cname uname tys =
   st.compiling := cname;
@@ -5956,6 +6028,33 @@ let compile_instance st cname uname tys =
     pop fc;
     line fc "stn_trap(\"unreachable\", __FILE__, __LINE__, 0, \"a lend function ended without lend\");";
     pr b "}\n\n";
+    record ();
+    Buffer.add_buffer st.funcs b
+  end else if sg.smodule = "core" && sg.sdisplay = "sort_by" && List.length params = 2 && List.length tys = 1
+              && Hashtbl.mem code_locals (var_name (let (v, _, _) = List.nth params 1 in v)) then begin
+    (* The prelude's sort_by, as a merge sort in C for the element type: the elements are moved as
+       they are, bytes and all, since every one stays in the array and nothing is held twice when it
+       ends; the counts are left alone. See sortby_helper. *)
+    let elt = List.hd tys in
+    let helper = sortby_helper st elt in
+    let xs = let (v, _, _) = List.nth params 0 in var_name v in
+    let before = let (v, _, _) = List.nth params 1 in var_name v in
+    let c = cty st elt in
+    line fc "size_t _n = (size_t)(*%s)->len;" xs;
+    line fc "if (_n > 1) {";
+    line fc "  stn_array_make_unique(%s);" xs;
+    line fc "  %s* _buf = (%s*)malloc((_n / 2) * sizeof(%s));" c c c;
+    line fc "  if (!_buf) stn_trap(\"out of memory\", \"<runtime>\", 0, 0, \"could not allocate sort buffer\");";
+    line fc "  StnError _e;";
+    line fc "  uint8_t _failed = %s((%s*)(*%s)->data, _n, _buf, %s, %s_code, &_e);" helper c xs before before;
+    line fc "  free(_buf);";
+    if can_fail then line fc "  if (_failed) { *_err = _e; return 1; }"
+    else line fc "  if (_failed) stn_trap(\"unhandled failure\", __FILE__, __LINE__, 0, \"a failure reached a function that cannot fail\");";
+    line fc "}";
+    if can_fail then line fc "*_out = 0;\n  return 0;" else line fc "return 0;";
+    fc.frames <- [];
+    pr b "}\n\n";
+    st.in_main := false;
     record ();
     Buffer.add_buffer st.funcs b
   end else if (not can_fail) && List.for_all (fun ((v : var), m, _) -> m <> MMut && not v.vcell) params

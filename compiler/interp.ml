@@ -963,6 +963,20 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       let i = Int64.to_int i in
       (a.(i), [ VArr (Array.append (Array.sub a 0 i) (Array.sub a (i + 1) (n - i - 1))); VInt (Int64.of_int i) ])
   | "clear@Array", [ VArr _ ] -> (VUnit, [ VArr [||] ])
+  | "hand_over@Array", [ VArr from; VArr into; VInt cut ] ->
+      let n = Array.length from and cut = Int64.to_int cut in
+      if cut <= 0 || cut > n then trap "invalid argument" loc "a hand-over of more than there is";
+      let moved = Array.init cut (fun i -> from.(cut - 1 - i)) in
+      (VUnit, [ VArr (Array.sub from cut (n - cut)); VArr (Array.append into moved); VInt (Int64.of_int cut) ])
+  | "apply_order@Array", [ VArr a; VArr order ] ->
+      let n = Array.length a in
+      if Array.length order <> n then trap "invalid argument" loc "an order of another length";
+      let seen = Array.make n false in
+      let out = Array.map (fun v -> match v with
+          | VInt i when Int64.compare i 0L >= 0 && Int64.compare i (Int64.of_int n) < 0 && not seen.(Int64.to_int i) ->
+              seen.(Int64.to_int i) <- true; a.(Int64.to_int i)
+          | _ -> trap "invalid argument" loc "an order that is not one of the positions") order in
+      (VUnit, [ VArr out; VArr order ])
   | "extend@Array", [ VArr a; VArr b ] -> (VUnit, [ VArr (Array.append a b); VArr b ])
   | "filled@Int", [ VInt n; x ] ->
       if Int64.compare n 0L < 0 then trap "index out of range" loc "negative length";
