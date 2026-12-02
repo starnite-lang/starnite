@@ -1,0 +1,17 @@
+# Choosing between functions of one name by the shapes of the argument types is a guess (section
+# 20.1): Array[Int] and Array[Str] have one shape, and so have two function types. The program's
+# count is chosen by shape, does not check with these arguments, and the prelude's count, which
+# does, is taken. The callback is a named function, typed, so that both guesses are made.
+fn count(xs: Array[Str], f: fn(Str) -> Bool) -> Int:
+    99
+
+fn positive(x: Int) -> Bool:
+    x > 0
+
+fn long(s: Str) -> Bool:
+    len(s) > 2
+
+fn main() ! io:
+    let xs: Array[Int] = [1, -1, 2]
+    let ws: Array[Str] = ["a", "abc", "abcd"]
+    print(f"{count(xs, positive)} {count(ws, long)}")

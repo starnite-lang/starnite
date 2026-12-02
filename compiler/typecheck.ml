@@ -1861,7 +1861,21 @@ and tentatively : 'a. fctx -> (unit -> 'a) -> ('a, exn) result =
   restore c snap;
   r
 
-and choose_overload ?(explicit : ty list = []) ?exp c l n (cands : string list) (args : Syntax.arg list) : string =
+(* A call by name of one of several functions. The one the shapes of the arguments choose is
+   checked as the call for real, in a speculation that is kept when it succeeds: that check is the
+   call's own, not done a second time, and when it fails it is undone and the others are tried. *)
+and call_overloaded c l n cands (args : Syntax.arg list) exp (explicit : ty list) : texpr =
+  let checked = ref None in
+  let accept u =
+    match speculate c (fun () -> call_sig c l u ~receiver:None ~explicit args exp) with
+    | Ok te -> checked := Some (u, te); true
+    | Error _ -> false in
+  let u = choose_overload ~explicit ?exp ~accept c l n cands args in
+  match !checked with
+  | Some (u', te) when u' = u -> te
+  | _ -> call_sig c l u ~receiver:None ~explicit args exp
+
+and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) -> true) c l n (cands : string list) (args : Syntax.arg list) : string =
   let k = List.length args in
   let quiet f = try Some (f ()) with Error _ -> None in
   let bound u =
@@ -1954,9 +1968,11 @@ and choose_overload ?(explicit : ty list = []) ?exp c l n (cands : string list) 
           | [ (u, _) ], _ -> Some u
           | [], [ (u, _) ] -> Some u
           | _ -> None in
+      (* the shapes are a guess, not a proof: the one they choose is taken only if the call checks
+         with it (accept), and otherwise every candidate is tried *)
       match cheap_choice with
-      | Some u -> u
-      | None ->
+      | Some u when accept u -> u
+      | _ ->
       let judged = List.map (fun v -> (v, fits v)) viable in
       let fit = match List.filter (fun (_, j) -> j = `Exact) judged with
         | [] -> List.filter_map (fun (v, j) -> if j = `Lifted then Some v else None) judged
@@ -2078,8 +2094,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let _, (tn, idx) = Option.get (found_opt (find_variant c.tb n)) in
       construct_variant c l tn idx n args exp
   | Name n when lookup c n = None && lookup_fns c n <> [] ->
-      let u = choose_overload ?exp c l n (lookup_fns c n) args in
-      call_sig c l u ~receiver:None args exp
+      call_overloaded c l n (lookup_fns c n) args exp []
   | Bracket (b, bargs) when (match (norm_qual c b).d with Name n -> lookup c n = None && lookup_fns c n <> [] | _ -> false) ->
       (* a generic function with its type arguments written: first[Int](xs) *)
       let n = match (norm_qual c b).d with Name n -> n | _ -> assert false in
@@ -2088,8 +2103,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let cands =
         match List.filter (fun u -> List.length (Hashtbl.find c.tb.fns u).stparams >= List.length tys) cands with [] -> cands | fit -> fit
       in
-      let u = choose_overload ~explicit:tys ?exp c l n cands args in
-      call_sig c l u ~receiver:None ~explicit:tys args exp
+      call_overloaded c l n cands args exp tys
   | Bracket (b, bargs)
     when (match (norm_qual c b).d with
           | Name n -> lookup c n = None && found_opt (find_decl c.tb n) <> None
