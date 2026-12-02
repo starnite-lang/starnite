@@ -1044,6 +1044,16 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       pure (VArr (Array.of_list (List.rev_map (fun p -> VStr p) !parts)))
   | "join@Array", [ VArr xs; VStr sep ] -> pure (VStr (String.concat sep (List.map as_str (Array.to_list xs))))
   | "trim@Str", [ VStr s ] -> pure (VStr (String.trim s))
+  | "count_in@Str", [ VStr s; VStr sub ] ->
+      let n = String.length s and m = String.length sub in
+      let rec go i c = if m = 0 || i + m > n then c else if String.sub s i m = sub then go (i + m) (c + 1) else go (i + 1) c in
+      pure (VInt (Int64.of_int (go 0 0)))
+  | "replace_in@Str", [ VStr s; VStr from; VStr to_ ] ->
+      let n = String.length s and m = String.length from in
+      let b = Buffer.create n in
+      let rec go i = if i >= n then () else if m > 0 && i + m <= n && String.sub s i m = from then (Buffer.add_string b to_; go (i + m)) else (Buffer.add_char b s.[i]; go (i + 1)) in
+      go 0;
+      pure (VStr (Buffer.contents b))
   | "to_upper@Str", [ VStr s ] -> pure (VStr (String.uppercase_ascii s))
   | "to_lower@Str", [ VStr s ] -> pure (VStr (String.lowercase_ascii s))
   | "find_or_end@Str", [ VStr s; VStr sub; VInt from ] ->

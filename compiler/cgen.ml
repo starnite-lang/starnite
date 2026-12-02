@@ -5582,6 +5582,12 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
           let sep = b 1 in
           owned (Printf.sprintf "stn_str_join(%s, %s)" xs sep))
   | "trim@Str" -> owned (Printf.sprintf "stn_str_trim(%s)" (sref fc (b 0)))
+  | "count_in@Str" -> let s, x = b2 () in let s = sref fc s and x = sref fc x in value (Printf.sprintf "stn_str_count(%s, %s)" s x)
+  | "replace_in@Str" ->
+      let s = hold_str fc (b 0) { (arg 1).a with e = XTuple [ (arg 1).a; (arg 2).a ] } in
+      let x = hold_str fc (b 1) (arg 2).a in
+      let y = b 2 in
+      owned (Printf.sprintf "stn_str_replace(%s, %s, %s)" (sref fc s) (sref fc x) (sref fc y))
   | "to_upper@Str" -> owned (Printf.sprintf "stn_str_case(%s, 1)" (sref fc (b 0)))
   | "to_lower@Str" -> owned (Printf.sprintf "stn_str_case(%s, 0)" (sref fc (b 0)))
   | "find_or_end@Str" ->

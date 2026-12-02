@@ -508,31 +508,17 @@ fn to_lower*(s: Str) -> Str
 fn replace*(s: Str, from: Str, to: Str) -> Str:
     if len(from) == 0:
         return unreachable("replace of an empty string")
-    var out = ""
-    var start = 0
-    while true:
-        let at = find_or_end(s, from, start)
-        if at < 0:
-            break
-        out += s[start..at]
-        out += to
-        start = at + len(from)
-    out += s[start..len(s)]
-    out
+    replace_in(s, from, to)
 
 # how many times `sub` stands in `s`, not overlapping; an empty `sub` traps
 fn count*(s: Str, sub: Str) -> Int:
     if len(sub) == 0:
         return unreachable("count of an empty string")
-    var n = 0
-    var start = 0
-    while true:
-        let at = find_or_end(s, sub, start)
-        if at < 0:
-            break
-        n += 1
-        start = at + len(sub)
-    n
+    count_in(s, sub)
+
+# built into the runtime, where the search runs over many bytes at once
+fn replace_in(s: Str, from: Str, to: Str) -> Str
+fn count_in(s: Str, sub: Str) -> Int
 
 # the byte offset of the last `sub` in `s`
 fn rfind*(s: Str, sub: Str) -> Int?:

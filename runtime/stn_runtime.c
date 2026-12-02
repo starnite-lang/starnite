@@ -1965,6 +1965,19 @@ StnStr stn_str_case(const StnStr* s, int upper) {
     StnStr r;
     char* o = stn_str_start(&r, n);
     memcpy(o, d, (size_t)i);
+#if defined(__SSE2__)
+    /* sixteen at a time: shifted by 128 - lo, a letter is a byte below -128 + 26 as a signed one, and
+       a byte of a character outside ASCII never is */
+    {
+        const __m128i shift = _mm_set1_epi8((char)(128 - lo)), bound = _mm_set1_epi8((char)(-128 + 26));
+        const __m128i flip = _mm_set1_epi8(0x20);
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i_u*)(d + i));
+            __m128i is = _mm_cmplt_epi8(_mm_add_epi8(v, shift), bound);
+            _mm_storeu_si128((__m128i_u*)(o + i), _mm_xor_si128(v, _mm_and_si128(is, flip)));
+        }
+    }
+#endif
     for (; i + 8 <= n; i += 8) {
         uint64_t x;
         memcpy(&x, d + i, 8);
@@ -1975,6 +1988,147 @@ StnStr stn_str_case(const StnStr* s, int upper) {
         unsigned char c = (unsigned char)d[i];
         o[i] = (char)((unsigned char)(c - lo) < 26 ? c ^ 32 : c);
     }
+    return r;
+}
+
+/* Every place `x` (of `m` bytes, 2 or more) stands in `d` (of `n`), left to right and not
+   overlapping, each given to EMIT as `pos`. Sixteen places are tried at once where the processor
+   can, by their first and last bytes, and every one found in those sixteen is taken before the next
+   sixteen are read, rather than the search starting again after each. */
+/* whether the bytes between the first and the last of `m` agree: those two are known to; short
+   ones are compared here, which is cheaper than a call */
+static inline int stn_same_inner(const char* a, const char* b, size_t m) {
+    if (m > 10) return memcmp(a + 1, b + 1, m - 2) == 0;
+    for (size_t k = 1; k + 1 < m; k++)
+        if (a[k] != b[k]) return 0;
+    return 1;
+}
+
+#if defined(__SSE2__)
+#define STN_SCAN(d, n, x, m, EMIT)                                                                   \
+    do {                                                                                             \
+        size_t cand_ = (size_t)(n) - (size_t)(m) + 1, i_ = 0, next_ = 0;                             \
+        if ((m) <= 16) {                                                                             \
+            const __m128i f_ = _mm_set1_epi8((x)[0]), l_ = _mm_set1_epi8((x)[(m) - 1]);              \
+            for (; i_ + 16 <= cand_; i_ += 16) {                                                     \
+                __m128i a_ = _mm_loadu_si128((const __m128i_u*)((d) + i_));                          \
+                __m128i b_ = _mm_loadu_si128((const __m128i_u*)((d) + i_ + (m) - 1));                \
+                unsigned h_ = (unsigned)_mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(a_, f_),      \
+                                                                        _mm_cmpeq_epi8(b_, l_)));    \
+                while (h_) {                                                                         \
+                    size_t pos = i_ + (size_t)__builtin_ctz(h_);                                     \
+                    h_ &= h_ - 1;                                                                    \
+                    if (pos >= next_ && stn_same_inner((d) + pos, (x), (size_t)(m))) {              \
+                        EMIT;                                                                        \
+                        next_ = pos + (size_t)(m);                                                   \
+                    }                                                                                \
+                }                                                                                    \
+            }                                                                                        \
+        }                                                                                            \
+        if (i_ < next_) i_ = next_;                                                                  \
+        while (i_ < cand_) {                                                                         \
+            const char* hit_ = stn_find_bytes((d) + i_, (size_t)(n) - i_, (x), (size_t)(m));         \
+            if (!hit_) break;                                                                        \
+            size_t pos = (size_t)(hit_ - (d));                                                       \
+            EMIT;                                                                                    \
+            i_ = pos + (size_t)(m);                                                                  \
+        }                                                                                            \
+    } while (0)
+#else
+#define STN_SCAN(d, n, x, m, EMIT)                                                                   \
+    do {                                                                                             \
+        size_t i_ = 0;                                                                               \
+        while (i_ + (size_t)(m) <= (size_t)(n)) {                                                    \
+            const char* hit_ = stn_find_bytes((d) + i_, (size_t)(n) - i_, (x), (size_t)(m));         \
+            if (!hit_) break;                                                                        \
+            size_t pos = (size_t)(hit_ - (d));                                                       \
+            EMIT;                                                                                    \
+            i_ = pos + (size_t)(m);                                                                  \
+        }                                                                                            \
+    } while (0)
+#endif
+
+/* How many times `sub` stands in `s`, not overlapping; `sub` is not empty (the prelude traps
+   before). One byte is counted sixteen at a time where the processor can. */
+int64_t stn_str_count(const StnStr* s, const StnStr* sub) {
+    int64_t n, m;
+    const char* d = stn_str_span(s, &n);
+    const char* x = stn_str_span(sub, &m);
+    if (m <= 0 || m > n) return 0;
+    int64_t c = 0;
+    if (m == 1) {
+        int64_t i = 0;
+#if defined(__SSE2__)
+        const __m128i want = _mm_set1_epi8(x[0]);
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i_u*)(d + i));
+            c += __builtin_popcount((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, want)));
+        }
+#endif
+        for (; i < n; i++) c += d[i] == x[0];
+        return c;
+    }
+    STN_SCAN(d, n, x, m, c++);
+    return c;
+}
+
+/* Every `from` in `s`, left to right and not overlapping, given as `to`; `from` is not empty. The
+   places are counted first, so that the result is made once, at the length it will have. */
+StnStr stn_str_replace(const StnStr* s, const StnStr* from, const StnStr* to) {
+    int64_t n, fm, tm;
+    const char* d = stn_str_span(s, &n);
+    const char* f = stn_str_span(from, &fm);
+    const char* t = stn_str_span(to, &tm);
+    int64_t c = stn_str_count(s, from);
+    if (c == 0) return stn_str_dup(*s);
+    if (tm > fm && (tm - fm) > (int64_t)STN_STR_LIMIT / c) stn_too_large("<runtime>", 0, 0);
+    int64_t len = n + c * (tm - fm);
+    StnStr r;
+    char* o = stn_str_start(&r, len);
+    char* const o_end = o + len;
+    const char* const d_end = d + n;
+    size_t last = 0;
+#if defined(__SSE2__)
+    /* `to`, when short, in a register: pieces of up to sixteen bytes are then copied with one load and
+       one store, kept inside both strings, where a call of memcpy for each would cost more */
+    char tbuf[16] = {0};
+    if (tm <= 16) memcpy(tbuf, t, (size_t)tm);
+    const __m128i tv = _mm_loadu_si128((const __m128i_u*)tbuf);
+#define STN_PUT(dst, src, k, src_end)                                                                \
+    do {                                                                                             \
+        size_t k_ = (k);                                                                             \
+        if (k_ <= 16 && (src) + 16 <= (src_end) && (dst) + 16 <= o_end)                              \
+            _mm_storeu_si128((__m128i_u*)(dst), _mm_loadu_si128((const __m128i_u*)(src)));           \
+        else memcpy((dst), (src), k_);                                                               \
+        (dst) += k_;                                                                                 \
+    } while (0)
+#define STN_PUT_TO(dst)                                                                              \
+    do {                                                                                             \
+        if (tm <= 16 && (dst) + 16 <= o_end) _mm_storeu_si128((__m128i_u*)(dst), tv);                \
+        else memcpy((dst), t, (size_t)tm);                                                           \
+        (dst) += tm;                                                                                 \
+    } while (0)
+#else
+#define STN_PUT(dst, src, k, src_end) do { memcpy((dst), (src), (k)); (dst) += (k); } while (0)
+#define STN_PUT_TO(dst) do { memcpy((dst), t, (size_t)tm); (dst) += tm; } while (0)
+#endif
+    if (fm == 1) {
+        for (int64_t i = 0; i < n; i++)
+            if (d[i] == f[0]) {
+                STN_PUT(o, d + last, (size_t)i - last, d_end);
+                STN_PUT_TO(o);
+                last = (size_t)i + 1;
+            }
+    } else {
+        STN_SCAN(d, n, f, fm, {
+            STN_PUT(o, d + last, pos - last, d_end);
+            STN_PUT_TO(o);
+            last = pos + (size_t)fm;
+        });
+    }
+#undef STN_PUT
+#undef STN_PUT_TO
+    memcpy(o, d + last, (size_t)n - last);
     return r;
 }
 

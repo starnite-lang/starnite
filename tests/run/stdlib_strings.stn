@@ -1,4 +1,29 @@
 # The string and character functions of the prelude (section 20.1).
+# the plain way, against which the runtime's is checked
+fn replace_slowly(s: Str, from: Str, to: Str) -> Str:
+    var out = ""
+    var start = 0
+    while true:
+        let at = find_or_end(s, from, start)
+        if at < 0:
+            break
+        out += s[start..at]
+        out += to
+        start = at + len(from)
+    out += s[start..len(s)]
+    out
+
+fn count_slowly(s: Str, sub: Str) -> Int:
+    var n = 0
+    var start = 0
+    while true:
+        let at = find_or_end(s, sub, start)
+        if at < 0:
+            break
+        n += 1
+        start = at + len(sub)
+    n
+
 fn main() ! io:
     # characters
     print(f"{is_digit('7')} {is_digit('x')} {is_alpha('q')} {is_alpha('é')} {is_alnum('Z')} {is_alnum('_')}")
@@ -49,3 +74,28 @@ fn main() ! io:
             agree = false
         off += 1
     print(f"{agree} {to_upper("abc@[`{xyzé")} {to_lower("ABC@[`{XYZÉ")}")
+    # count and replace against the plain way: strings of many lengths made of a few pieces, needles
+    # of one byte, a few, and more than sixteen, matches that touch and overlap, longer and shorter
+    # and empty replacements, and characters of more than one byte
+    let pieces = ["a", "b", "ab", "é", "aa", "xyzxyzxyzxyzxyzxyzab", " "]
+    let needles = ["a", "aa", "ab", "é", "ba", "xyzxyzxyzxyzxyzxyzab", "zab", "q"]
+    let tos = ["", "-", "LONGER THAN SIXTEEN BYTES", "é"]
+    var same = true
+    var seed = 3
+    var trial = 0
+    while trial < 400:
+        var t = ""
+        let parts = trial % 37
+        var p = 0
+        while p < parts:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            t += pieces[(seed / 65536) % len(pieces)]
+            p += 1
+        for nd in needles:
+            if count(t, nd) != count_slowly(t, nd):
+                same = false
+            for to in tos:
+                if replace(t, nd, to) != replace_slowly(t, nd, to):
+                    same = false
+        trial += 1
+    print(f"{same} {replace("aaaaa", "aa", "b")} {count("aaaaa", "aa")}")
