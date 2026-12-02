@@ -1861,7 +1861,7 @@ and tentatively : 'a. fctx -> (unit -> 'a) -> ('a, exn) result =
   restore c snap;
   r
 
-and choose_overload c l n (cands : string list) (args : Syntax.arg list) : string =
+and choose_overload ?(explicit : ty list = []) c l n (cands : string list) (args : Syntax.arg list) : string =
   let k = List.length args in
   let quiet f = try Some (f ()) with Error _ -> None in
   let bound u =
@@ -1888,29 +1888,18 @@ and choose_overload c l n (cands : string list) (args : Syntax.arg list) : strin
   | [] -> by_first cands
   | [ (u, _) ] -> u
   | _ ->
-      (* the type of each argument, tried once, alone *)
-      let tried : (Syntax.loc * (texpr option * exn option)) list ref = ref [] in
-      let probe (a : Syntax.arg) =
-        match List.assoc_opt a.aloc !tried with
-        | Some r -> r
-        | None ->
-            let r = match alone a with Ok te -> (Some te, None) | Error e -> (None, Some e) in
-            tried := (a.aloc, r) :: !tried;
-            r in
-      (* An argument fits a parameter of a type with no type parameter when it checks against that
-         type, as the call would check it, then undone: a literal 4 fits an I32, and a closure a
-         function type. Against a type with type parameters, the argument's own type is asked. *)
-      let fits (_, (pt, a)) =
+      (* An argument fits a candidate when it checks against the type the candidate gives its
+         parameter, as the call would check it (a literal 4 fits an I32, a closure a function type,
+         a value an option of its type): the candidate's type parameters are the type arguments
+         written, in order, and fresh variables for the rest. All of it is undone after. *)
+      let fits (u, (pt, a)) =
         match a with
         | None -> true
-        | Some a when not (has_tparam pt) ->
-            (match tentatively c (fun () -> ignore (check c a.aexpr pt)) with Ok () -> true | Error _ -> false)
-        | Some a -> (
-            match fst (probe a) with
-            | None -> true
-            | Some te -> (match repr pt, repr te.ty with
-                | (TParam _ | TAny _), _ | _, TVar _ -> true
-                | _ -> head pt = head te.ty)) in
+        | Some a ->
+            let sg = Hashtbl.find c.tb.fns u in
+            let inst () =
+              subst (List.mapi (fun i (p, _) -> (p, match List.nth_opt explicit i with Some t -> t | None -> fresh ())) sg.stparams) pt in
+            (match tentatively c (fun () -> ignore (check c a.aexpr (inst ()))) with Ok () -> true | Error _ -> false) in
       let fit = List.filter fits viable in
       let core u = (Hashtbl.find c.tb.fns u).smodule = "core" in
       let chosen = match List.partition (fun (u, _) -> not (core u)) fit with
@@ -2039,7 +2028,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let cands =
         match List.filter (fun u -> List.length (Hashtbl.find c.tb.fns u).stparams >= List.length tys) cands with [] -> cands | fit -> fit
       in
-      let u = choose_overload c l n cands args in
+      let u = choose_overload ~explicit:tys c l n cands args in
       call_sig c l u ~receiver:None ~explicit:tys args exp
   | Bracket (b, bargs)
     when (match (norm_qual c b).d with

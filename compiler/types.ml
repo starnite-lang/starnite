@@ -241,15 +241,6 @@ let rec has_tvar t =
   | TFn f -> List.exists (fun (_, t) -> has_tvar t) f.fps || has_tvar f.fret
   | _ -> false
 
-(* whether a type mentions a type parameter, which a candidate of a call would instantiate *)
-let rec has_tparam t =
-  match repr t with
-  | TParam _ -> true
-  | TArray t -> has_tparam t
-  | TTuple ts | TNamed (_, ts) | TErr ts | TAny (_, ts) -> List.exists has_tparam ts
-  | TFn f -> List.exists (fun (_, t) -> has_tparam t) f.fps || has_tparam f.fret
-  | _ -> false
-
 let is_numeric t = match repr t with TInt _ | TFloat | TF32 -> true | _ -> false
 let is_int t = match repr t with TInt _ -> true | _ -> false
 let opt t = TNamed ("Option", [ t ])
