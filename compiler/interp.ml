@@ -1044,6 +1044,8 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       pure (VArr (Array.of_list (List.rev_map (fun p -> VStr p) !parts)))
   | "join@Array", [ VArr xs; VStr sep ] -> pure (VStr (String.concat sep (List.map as_str (Array.to_list xs))))
   | "trim@Str", [ VStr s ] -> pure (VStr (String.trim s))
+  | "to_upper@Str", [ VStr s ] -> pure (VStr (String.uppercase_ascii s))
+  | "to_lower@Str", [ VStr s ] -> pure (VStr (String.lowercase_ascii s))
   | "find_or_end@Str", [ VStr s; VStr sub; VInt from ] ->
       let n = String.length s and m = String.length sub in
       if from < 0L || from > Int64.of_int n then pure (VInt (-1L))

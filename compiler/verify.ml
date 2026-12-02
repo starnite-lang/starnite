@@ -64,7 +64,7 @@ let reason name =
       "it builds a map or set"
   | "stn_str_dup" | "STN_STR_DUP" -> "it keeps a string, which is copied if it is a view of another"
   | "stn_str_new" | "stn_str_concat" | "stn_str_concat_n" | "stn_str_append" | "stn_str_join" | "stn_str_join_parts"
-  | "stn_str_repeat" | "stn_str_slice" | "stn_str_slice_self" | "stn_str_trim" -> "it can build a string longer than fits inline"
+  | "stn_str_repeat" | "stn_str_slice" | "stn_str_slice_self" | "stn_str_trim" | "stn_str_case" -> "it can build a string longer than fits inline"
   | "stn_str_split" | "stn_str_chars" -> "it builds an array of strings"
   | "stn_read_line" | "stn_read_all" -> "it reads into a new string"
   | "stn_parse_float" -> "it copies a long number before reading it"

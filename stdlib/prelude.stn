@@ -498,17 +498,10 @@ fn trim_end*(s: Str) -> Str:
 fn is_space_byte(b: Int) -> Bool:
     b == 32 or (b >= 9 and b <= 13)
 
-fn to_upper*(s: Str) -> Str:
-    var out = ""
-    for c in chars(s):
-        out += to_upper(c)
-    out
-
-fn to_lower*(s: Str) -> Str:
-    var out = ""
-    for c in chars(s):
-        out += to_lower(c)
-    out
+# the string with its ASCII letters in upper case, or in lower case; built into the runtime, where
+# it is a loop over the bytes, since every other character is left as it is
+fn to_upper*(s: Str) -> Str
+fn to_lower*(s: Str) -> Str
 
 # every `from` in `s`, left to right and not overlapping, given as `to`. An empty `from` traps, as
 # a separator does in split: it stands everywhere.
@@ -592,20 +585,19 @@ fn pad_right*(s: Str, width: Int, fill: Char) -> Str:
 fn to_radix*(n: Int, radix: Int) -> Str:
     if radix < 2 or radix > 36:
         return unreachable("a radix is from 2 to 36")
-    if n == 0:
-        return "0"
     let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    var out: Array[Str] = []
-    # worked on the negative side, which holds the smallest Int too
-    var m = if n < 0: n else: -n
-    while m != 0:
-        let d = -(m % radix)
-        out.push(digits[d..d + 1])
-        m = m / radix
-    if n < 0:
-        out.push("-")
-    reverse(mut out)
-    join(out, "")
+    # worked on the negative side, which holds the smallest Int too: the place of the first digit
+    # is found, and the digits are then written from it down
+    let m = if n < 0: n else: -n
+    var place = 1
+    while m / place <= -radix:
+        place = place * radix
+    var out = if n < 0: "-" else: ""
+    while place > 0:
+        let d = -((m / place) % radix)
+        out += digits[d..d + 1]
+        place = place / radix
+    out
 
 # The number `s` writes in the given radix, 2 to 36, with an optional sign; letters of either case.
 # A digit outside the radix, nothing to read, or a number too large for an Int is an error.
@@ -679,19 +671,19 @@ fn index_of*[T: Eq](xs: Array[T], x: T) -> Int?:
 
 # The position of `x` in an array sorted in rising order, found by halving; when it is not there,
 # None. Of several equal to it, any one may be found.
+# The range is halved a fixed number of times, with no branch on what the comparison says, so that
+# the processor never guesses wrong; whether the one left is `x` is asked at the end.
 fn binary_search*[T: Ord](xs: Array[T], x: T) -> Int?:
-    var lo = 0
-    var hi = len(xs)
-    while lo < hi:
-        let mid = lo + (hi - lo) / 2
-        if xs[mid] < x:
-            lo = mid + 1
-        else:
-            if x < xs[mid]:
-                hi = mid
-            else:
-                return Some(mid)
-    None
+    var size = len(xs)
+    if size == 0:
+        return None
+    var base = 0
+    while size > 1:
+        let half = size / 2
+        let mid = base + half
+        base = if x < xs[mid]: base else: mid
+        size -= half
+    if xs[base] < x or x < xs[base]: None else: Some(base)
 
 # where `x` would go in a sorted array to keep it sorted: after every element less than it
 fn lower_bound*[T: Ord](xs: Array[T], x: T) -> Int:
@@ -712,40 +704,52 @@ fn sort_by*[T](mut xs: Array[T], before: fn(T, T) -> Bool):
     if n < 2:
         return
     if n <= 16:
-        var i = 1
-        while i < n:
-            let x = xs[i]
-            var j = i
-            while j > 0 and before(x, xs[j - 1]):
-                xs[j] = xs[j - 1]
-                j -= 1
-            xs[j] = x
-            i += 1
+        insertion_sort_by(mut xs, 0, n, before)
         return
-    let mid = n / 2
-    var left = xs[0..mid]
-    var right = xs[mid..n]
-    sort_by(mut left, before)
-    sort_by(mut right, before)
-    var i = 0
-    var j = 0
-    var k = 0
-    while i < len(left) and j < len(right):
-        if before(right[j], left[i]):
-            xs[k] = right[j]
+    # one copy to merge out of, made once: each level merges from one array into the other
+    var other = copy(xs)
+    sort_into(mut other, mut xs, 0, n, before)
+
+# The elements of [lo, hi) of `into` sorted, with `from` holding the same ones on entry and used to
+# merge out of: its two halves are sorted into it first, with the roles of the two turned round.
+fn sort_into[T](mut from: Array[T], mut into: Array[T], lo: Int, hi: Int, before: fn(T, T) -> Bool):
+    if hi - lo <= 16:
+        insertion_sort_by(mut into, lo, hi, before)
+        return
+    let mid = lo + (hi - lo) / 2
+    sort_into(mut into, mut from, lo, mid, before)
+    sort_into(mut into, mut from, mid, hi, before)
+    var i = lo
+    var j = mid
+    var k = lo
+    # an element of the right half goes first only when it is before the left one: stable
+    while i < mid and j < hi:
+        if before(from[j], from[i]):
+            into[k] = from[j]
             j += 1
         else:
-            xs[k] = left[i]
+            into[k] = from[i]
             i += 1
         k += 1
-    while i < len(left):
-        xs[k] = left[i]
+    while i < mid:
+        into[k] = from[i]
         i += 1
         k += 1
-    while j < len(right):
-        xs[k] = right[j]
+    while j < hi:
+        into[k] = from[j]
         j += 1
         k += 1
+
+fn insertion_sort_by[T](mut xs: Array[T], lo: Int, hi: Int, before: fn(T, T) -> Bool):
+    var i = lo + 1
+    while i < hi:
+        let x = xs[i]
+        var j = i
+        while j > lo and before(x, xs[j - 1]):
+            xs[j] = xs[j - 1]
+            j -= 1
+        xs[j] = x
+        i += 1
 
 # the array sorted by what `key` gives of each element, which is worked out once for each
 fn sort_by_key*[T, K: Ord](mut xs: Array[T], key: fn(T) -> K):

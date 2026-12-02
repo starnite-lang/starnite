@@ -22,4 +22,6 @@ Some(0) Some(1) Some(3) [2]
 [9, 0, 8, 1, 7, 2, 6, 3, 5, 4]
 [a, b] Some(b)
 true 33 true
+true (0, 0) (12, 487)
+true
 exit 0

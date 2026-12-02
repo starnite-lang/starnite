@@ -1837,7 +1837,33 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
   mk (XCall (callee, targs, convs)) ret l
 
 (* Pick an overload by the head of the first argument's type. *)
-and pick_overload c l name (cands : string list) (first : texpr option) : string =
+and pick_overload ?nargs c l name (cands : string list) (first : texpr option) : string =
+  (* A function of the program hides the prelude's of its name wherever it can take the call: the
+     number of arguments is one it takes, and its first parameter is of the type of the first
+     argument, or a type parameter or a trait value, which take many. Only where none of the
+     program's can do the prelude's take part, so that a program may define count or first for
+     itself and still extend len to a type of its own. *)
+  let fits u =
+    let sg = Hashtbl.find c.tb.fns u in
+    let arity_ok =
+      match nargs with
+      | None -> true
+      | Some k -> k <= List.length sg.sparams && k >= List.length (List.filter (fun (_, _, _, d) -> d = None) sg.sparams) in
+    arity_ok
+    && (match first, sg.sparams with
+        | None, _ -> true
+        | Some _, [] -> false
+        | Some te, (_, _, t, _) :: _ ->
+            (match repr t, repr te.ty with
+             | (TParam _ | TAny _), _ | _, TVar _ -> true
+             | _ -> head t = head te.ty)) in
+  let own, core = List.partition (fun u -> (Hashtbl.find c.tb.fns u).smodule <> "core") cands in
+  let cands =
+    if own = [] || core = [] then cands
+    else
+      match List.filter fits own with
+      | [] -> (match List.filter fits core with [] -> cands | fit -> fit)
+      | fit -> fit in
   match cands with
   | [ u ] -> u
   | _ -> (
@@ -1921,11 +1947,11 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let first =
         if List.length cands > 1 then
           match args with
-          | a :: _ -> let snap = snapshot c in let te = infer c a.aexpr in restore c snap; Some te
+          | a :: _ -> let snap = snapshot c in (match infer c a.aexpr with te -> restore c snap; Some te | exception (Error _ as e) -> restore c snap; raise e)
           | [] -> None
         else None
       in
-      let u = pick_overload c l n cands first in
+      let u = pick_overload ~nargs:(List.length args) c l n cands first in
       call_sig c l u ~receiver:None args exp
   | Bracket (b, bargs) when (match (norm_qual c b).d with Name n -> lookup c n = None && lookup_fns c n <> [] | _ -> false) ->
       (* a generic function with its type arguments written: first[Int](xs) *)
@@ -1940,7 +1966,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
           (match args with a :: _ -> let snap = snapshot c in let te = infer c a.aexpr in restore c snap; Some te | [] -> None)
         else None
       in
-      let u = pick_overload c l n cands first in
+      let u = pick_overload ~nargs:(List.length args) c l n cands first in
       call_sig c l u ~receiver:None ~explicit:tys args exp
   | Bracket (b, bargs)
     when (match (norm_qual c b).d with

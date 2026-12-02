@@ -111,3 +111,46 @@ fn main() ! io:
                             agree = false
         i += 1
     print(f"{agree} {len(dq)} {items(dq) == model}")
+    # stable beyond the insertion-sort cut-off: equal keys keep the order they had
+    var pairs: Array[(Int, Int)] = []
+    i = 0
+    while i < 500:
+        pairs.push(((i * 7919) % 13, i))
+        i += 1
+    sort_by(mut pairs, fn(a, b): a.0 < b.0)
+    var stable = true
+    i = 1
+    while i < len(pairs):
+        let (ka, ia) = pairs[i - 1]
+        let (kb, ib) = pairs[i]
+        if ka > kb or (ka == kb and ia > ib):
+            stable = false
+        i += 1
+    print(f"{stable} {pairs[0]} {pairs[499]}")
+    # binary_search and lower_bound against a search from the start, with repeats, at every length
+    var right = true
+    var size = 0
+    while size <= 40:
+        var arr: Array[Int] = []
+        var j = 0
+        while j < size:
+            arr.push(j / 3 * 2)
+            j += 1
+        var probe = -1
+        while probe <= size:
+            let at = binary_search(arr, probe)
+            match at:
+                Some(k) ->
+                    if arr[k] != probe:
+                        right = false
+                None ->
+                    if index_of(arr, probe) != None:
+                        right = false
+            var lb = 0
+            while lb < len(arr) and arr[lb] < probe:
+                lb += 1
+            if lower_bound(arr, probe) != lb:
+                right = false
+            probe += 1
+        size += 1
+    print(f"{right}")

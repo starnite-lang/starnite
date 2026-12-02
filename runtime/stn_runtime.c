@@ -1939,6 +1939,25 @@ StnStr stn_str_trim(const StnStr* s) {
     return stn_str_new(d + lo, hi - lo);
 }
 
+/* the string with its ASCII letters in one case; other bytes, those of every other character among
+   them, are copied as they are. A string with nothing to change is kept, not copied. */
+StnStr stn_str_case(const StnStr* s, int upper) {
+    int64_t n;
+    const char* d = stn_str_span(s, &n);
+    const char lo = upper ? 'a' : 'A';
+    int64_t i = 0;
+    while (i < n && (unsigned char)(d[i] - lo) >= 26) i++;
+    if (i == n) return stn_str_dup(*s);
+    StnStr r;
+    char* o = stn_str_start(&r, n);
+    memcpy(o, d, (size_t)i);
+    for (; i < n; i++) {
+        char c = d[i];
+        o[i] = (unsigned char)(c - lo) < 26 ? (char)(c ^ 32) : c;
+    }
+    return r;
+}
+
 uint8_t stn_str_contains_slow(const StnStr* s, const StnStr* sub) {
     int64_t m, n;
     const char* sub_data = stn_str_span(sub, &m);

@@ -597,6 +597,7 @@ StnArray* stn_str_split(const StnStr* s, const StnStr* sep, const StnElemOps* st
 StnStr  stn_str_join_parts(const StnStr* parts, int64_t n, StnStr sep);
 StnStr  stn_str_join(StnArray* xs, StnStr sep);
 StnStr  stn_str_trim(const StnStr* s);
+StnStr  stn_str_case(const StnStr* s, int upper);
 uint8_t stn_str_contains_slow(const StnStr* s, const StnStr* sub);
 /* the offset of the first sub in s at or after from; -1 for none, or for a from outside s */
 int64_t stn_str_find(const StnStr* s, const StnStr* sub, int64_t from);

@@ -5582,6 +5582,8 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
           let sep = b 1 in
           owned (Printf.sprintf "stn_str_join(%s, %s)" xs sep))
   | "trim@Str" -> owned (Printf.sprintf "stn_str_trim(%s)" (sref fc (b 0)))
+  | "to_upper@Str" -> owned (Printf.sprintf "stn_str_case(%s, 1)" (sref fc (b 0)))
+  | "to_lower@Str" -> owned (Printf.sprintf "stn_str_case(%s, 0)" (sref fc (b 0)))
   | "find_or_end@Str" ->
       (* both strings are held against the code of what follows them *)
       let s = hold_str fc (b 0) { (arg 1).a with e = XTuple [ (arg 1).a; (arg 2).a ] } in
