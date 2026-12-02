@@ -68,6 +68,15 @@ fn main() ! io:
         p.key < q.key
     let r = try sort_by(mut xs, stops)
     print(f"{r} {sorted(map(xs, fn(p): p.name)) == before} {len(xs)}")
+    # a comparison that is no order at all: nothing is lost or held twice, and both backends agree
+    var ys = items(500, 9, 1000)
+    let had = sorted(map(ys, fn(p): p.name))
+    var turn = 0
+    fn whim(p: Item, q: Item) -> Bool:
+        turn += 1
+        (turn * 7 + p.key - q.key) % 3 == 0
+    sort_by(mut ys, whim)
+    print(f"{sorted(map(ys, fn(p): p.name)) == had} {turn} {names(ys[0..3])}")
     # the queue with counted elements, against an array that does the same slowly
     var model: Array[Str] = []
     var q: Deque[Str] = deque()

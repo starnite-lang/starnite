@@ -524,6 +524,83 @@ let elem_ops st t =
   end;
   "&" ^ name
 
+(* The prelude's sort_by in C for one element type, once per type, and once per comparison where the
+   call names it (`code`): then the comparison is called by name and the C compiler writes it in.
+   A stable quicksort: the elements are partitioned around the median of three, out of place into a
+   scratch block of the same length and back, keeping their order on each side; a pivot that is not
+   after the pivot of the partition it came from is equal to it, and the elements equal to it are
+   then put aside at once, done. Runs of sixteen or fewer are sorted by insertion, and a recursion
+   deeper than twice the bits of the length goes over to a merge sort. Elements are moved as they
+   are, bytes and all: every one stays in the array, so no count changes. The comparisons only read
+   the array: what is written while a partition compares goes to the scratch block, and the array
+   is written after. When a comparison fails, the array therefore holds each of its elements once
+   (an element held out by an insertion goes back to its gap, and a merge puts back what it put
+   aside), and the failure goes on. The interpreter takes the same steps (Interp.sort_by_as_built). *)
+let sortby_helper ?code st elt =
+  let m = mangle elt in
+  let name = "sortby_" ^ m ^ (match code with Some c -> "__" ^ c | None -> "") in
+  if not (Hashtbl.mem st.defined name) then begin
+    Hashtbl.replace st.defined name ();
+    let c = cty st elt in
+    let call x y = match code with
+      (* the comparison named: the C compiler can write it into the sort *)
+      | Some cf -> Printf.sprintf "%s(clo, &r, err, %s, %s)" cf x y
+      (* as every call of a closure is written, a cast of its code, which the checks of section 9.6
+         read as a call through a pointer *)
+      | None -> Printf.sprintf "((uint8_t (*)(StnClosure*, uint8_t*, StnError*, %s, %s))before_code)(clo, &r, err, %s, %s)" c c x y in
+    (* `CMP(x, y, out)`: out = before(x, y), or the failure returned *)
+    let cmp x y out fail = Printf.sprintf "{ uint8_t r; if (%s) { %s return 1; } %s = r; }" (call x y) fail out in
+    let args = "StnClosure* clo, void* before_code, StnError* err" and pass = "clo, before_code, err" in
+    let p fmt = pr st.helpers fmt in
+    pr st.protos "static uint8_t %s(%s* a, size_t n, %s* sc, %s);\n" name c c args;
+    (* insertion *)
+    p "static uint8_t %s_ins(%s* a, size_t n, %s) {\n" name c args;
+    p "  for (size_t i = 1; i < n; i++) {\n    %s x = a[i]; size_t j = i;\n" c;
+    p "    while (j > 0) { uint8_t b; %s if (!b) break; a[j] = a[j - 1]; j--; }\n" (cmp "x" "a[j - 1]" "b" "a[j] = x;");
+    p "    a[j] = x;\n  }\n  return 0;\n}\n";
+    (* merge sort with half the length aside *)
+    p "static uint8_t %s_merge(%s* a, size_t n, %s* buf, %s) {\n" name c c args;
+    p "  if (n <= 16) return %s_ins(a, n, %s);\n" name pass;
+    p "  size_t mid = n / 2;\n";
+    p "  if (%s_merge(a, mid, buf, %s) || %s_merge(a + mid, n - mid, buf, %s)) return 1;\n" name pass name pass;
+    p "  uint8_t b; %s if (!b) return 0;\n" (cmp "a[mid]" "a[mid - 1]" "b" "");
+    p "  memcpy(buf, a, mid * sizeof(%s));\n  size_t i = 0, j = mid, k = 0;\n" c;
+    p "  while (i < mid && j < n) {\n    %s\n" (cmp "a[j]" "buf[i]" "b" (Printf.sprintf "memcpy(a + k, buf + i, (mid - i) * sizeof(%s));" c));
+    p "    if (b) a[k++] = a[j++]; else a[k++] = buf[i++];\n  }\n";
+    p "  memcpy(a + k, buf + i, (mid - i) * sizeof(%s));\n  return 0;\n}\n" c;
+    (* stable partition, out of place: each element written to both places it could go, one kept *)
+    p "static uint8_t %s_part(%s* a, size_t n, %s* sc, const %s* pv, int le, size_t* left, %s) {\n" name c c c args;
+    p "  size_t lt = 0; %s* rt = sc + n;\n" c;
+    (* which test is decided once, outside the loop *)
+    p "  if (le) for (size_t i = 0; i < n; i++) {\n    %s x = a[i]; uint8_t b;\n" c;
+    p "    %s b = !b;\n    rt--; sc[lt] = x; *rt = x; lt += b; rt += b;\n  }\n" (cmp "*pv" "x" "b" "");
+    p "  else for (size_t i = 0; i < n; i++) {\n    %s x = a[i]; uint8_t b;\n" c;
+    p "    %s\n    rt--; sc[lt] = x; *rt = x; lt += b; rt += b;\n  }\n" (cmp "x" "*pv" "b" "");
+    p "  memcpy(a, sc, lt * sizeof(%s));\n" c;
+    p "  for (size_t i = 0; i < n - lt; i++) a[lt + i] = sc[n - 1 - i];\n";
+    p "  *left = lt;\n  return 0;\n}\n";
+    (* the quicksort *)
+    p "static uint8_t %s_qs(%s* a, size_t n, %s* sc, const %s* anc, int depth, %s) {\n" name c c c args;
+    p "  while (n > 16) {\n";
+    p "    if (depth == 0) return %s_merge(a, n, sc, %s);\n    depth--;\n" name pass;
+    p "    const %s* x = &a[n / 4]; const %s* y = &a[n / 2]; const %s* z = &a[3 * n / 4]; const %s* m; uint8_t b;\n" c c c c;
+    p "    %s\n" (cmp "*y" "*x" "b" "");
+    p "    if (b) { %s if (b) m = y; else { %s m = b ? z : x; } }\n" (cmp "*z" "*y" "b" "") (cmp "*z" "*x" "b" "");
+    p "    else { %s if (b) m = x; else { %s m = b ? z : y; } }\n" (cmp "*z" "*x" "b" "") (cmp "*z" "*y" "b" "");
+    p "    %s pv = *m; size_t l;\n" c;
+    p "    if (anc) { %s if (!b) {\n" (cmp "*anc" "pv" "b" "");
+    p "      /* not after the ancestor: equal to it; those equal go left, in order, and are done */\n";
+    p "      if (%s_part(a, n, sc, &pv, 1, &l, %s)) return 1;\n      a += l; n -= l; anc = NULL; continue;\n    } }\n" name pass;
+    p "    if (%s_part(a, n, sc, &pv, 0, &l, %s)) return 1;\n" name pass;
+    p "    if (%s_qs(a, l, sc, anc, depth, %s)) return 1;\n" name pass;
+    p "    return %s_qs(a + l, n - l, sc, &pv, depth, %s);\n  }\n" name pass;
+    p "  return %s_ins(a, n, %s);\n}\n" name pass;
+    p "static uint8_t %s(%s* a, size_t n, %s* sc, %s) {\n" name c c args;
+    p "  int depth = 2 * (64 - __builtin_clzll((unsigned long long)n | 1));\n";
+    p "  return %s_qs(a, n, sc, NULL, depth, %s);\n}\n" name pass
+  end;
+  name
+
 (* tag of a data value *)
 (* ---------- uniqueness (section 6.2) ---------- *)
 
@@ -2158,6 +2235,42 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
     { c = "(*" ^ p ^ ")"; owned = false }
   end else
   let avs = args_c ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
+  (* sort_by with a comparison whose code is known here, a closure written at the call or a local
+     function: the sort is written here, with a helper for that comparison, which it calls by name
+     (see sortby_helper); any other comparison goes through the instance, by its pointer *)
+  let sort_code =
+    match sg.smodule, sg.sdisplay, tys, targs, avs with
+    | "core", "sort_by", [ _ ], [ _; f ], [ _; _ ] -> (
+        match f.a.e with
+        | XLambda _ when !last_closure <> "" -> Some !last_closure
+        | XVar v when Hashtbl.mem known_code v.vid -> Some (Hashtbl.find known_code v.vid)
+        | _ -> None)
+    | _ -> None in
+  match sort_code with
+  | Some cf ->
+      let elt = List.hd tys in
+      let c = cty st elt in
+      let helper = sortby_helper ~code:cf st elt in
+      let xs = List.nth avs 0 and clo = List.nth avs 1 in
+      let n = fresh st "_sn" and buf = fresh st "_sb" and ev = fresh st "_e" and failed = fresh st "_sf" in
+      line fc "size_t %s = (size_t)(*%s)->len;" n xs;
+      line fc "if (%s > 1) {" n;
+      fc.ind <- fc.ind + 1;
+      line fc "stn_array_make_unique(%s);" xs;
+      line fc "%s* %s = (%s*)stn_sort_buffer(%s, sizeof(%s));" c buf c n c;
+      line fc "StnError %s;" ev;
+      line fc "uint8_t %s = %s((%s*)(*%s)->data, %s, %s, %s, NULL, &%s);" failed helper c xs n buf clo ev;
+      line fc "stn_sort_buffer_free(%s);" buf;
+      line fc "if (__builtin_expect(%s, 0)) {" failed;
+      fc.ind <- fc.ind + 1;
+      if sig_can_fail sg then begin apply_convs fc convs ev; propagate fc ev end
+      else line fc "stn_trap(\"unhandled failure\", __FILE__, __LINE__, 0, \"a failure reached a function that cannot fail\");";
+      fc.ind <- fc.ind - 1;
+      line fc "}";
+      fc.ind <- fc.ind - 1;
+      line fc "}";
+      { c = "0"; owned = false }
+  | None ->
   if sig_can_fail sg then begin
     let res = fresh st "_r" and ev = fresh st "_e" in
     line fc "%s %s; StnError %s;" (ct fc t) res ev;
@@ -5773,42 +5886,6 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   | _ -> unsupported e.l "built-in %s is not implemented in the C backend" name
 
 (* ---------- function instances ---------- *)
-(* The merge sort of the prelude's sort_by for one element type, once per type. `before(a, b)` is
-   called through its code pointer with the two elements as they are, lent. Elements are moved as
-   bytes: the left half of a merge is put aside in `buf`, which holds n/2, and merged back with the
-   right. When the call fails, what is put aside goes back into the gap, which is exactly its size,
-   so the array holds each of its elements once again, in some order, and the failure goes on. *)
-let sortby_helper st elt =
-  let m = mangle elt in
-  let name = "sortby_" ^ m in
-  if not (Hashtbl.mem st.defined name) then begin
-    Hashtbl.replace st.defined name ();
-    let c = cty st elt in
-    pr st.protos "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* before_code, StnError* err);\n" name c c;
-    (* the call is written as every call of a closure is, a cast of its code, which the checks of
-       section 9.6 read as a call through a pointer *)
-    let call x y = Printf.sprintf "((uint8_t (*)(StnClosure*, uint8_t*, StnError*, %s, %s))before_code)(clo, &r, err, %s, %s)" c c x y in
-    pr st.helpers "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* before_code, StnError* err) {\n" name c c;
-    pr st.helpers "  if (n <= 16) {\n";
-    pr st.helpers "    for (size_t i = 1; i < n; i++) {\n";
-    pr st.helpers "      %s x = a[i]; size_t j = i;\n" c;
-    pr st.helpers "      while (j > 0) { uint8_t r; if (%s) { a[j] = x; return 1; } if (!r) break; a[j] = a[j - 1]; j--; }\n" (call "x" "a[j - 1]");
-    pr st.helpers "      a[j] = x;\n    }\n    return 0;\n  }\n";
-    pr st.helpers "  size_t mid = n / 2;\n";
-    pr st.helpers "  if (%s(a, mid, buf, clo, before_code, err) || %s(a + mid, n - mid, buf, clo, before_code, err)) return 1;\n" name name;
-    pr st.helpers "  /* already in order: the first of the right is not before the last of the left */\n";
-    pr st.helpers "  { uint8_t r; if (%s) return 1; if (!r) return 0; }\n" (call "a[mid]" "a[mid - 1]");
-    pr st.helpers "  memcpy(buf, a, mid * sizeof(%s));\n" c;
-    pr st.helpers "  size_t i = 0, j = mid, k = 0;\n";
-    pr st.helpers "  while (i < mid && j < n) {\n";
-    pr st.helpers "    uint8_t r;\n";
-    pr st.helpers "    if (%s) { memcpy(a + k, buf + i, (mid - i) * sizeof(%s)); return 1; }\n" (call "a[j]" "buf[i]") c;
-    pr st.helpers "    if (r) a[k++] = a[j++]; else a[k++] = buf[i++];\n  }\n";
-    pr st.helpers "  memcpy(a + k, buf + i, (mid - i) * sizeof(%s));\n  return 0;\n}\n" c
-  end;
-  name
-
-
 let compile_instance st cname uname tys =
   st.compiling := cname;
   let tf = Hashtbl.find st.prog.fns uname in
@@ -6037,7 +6114,7 @@ let compile_instance st cname uname tys =
     line fc "size_t _n = (size_t)(*%s)->len;" xs;
     line fc "if (_n > 1) {";
     line fc "  stn_array_make_unique(%s);" xs;
-    line fc "  %s* _buf = (%s*)stn_sort_buffer(_n / 2, sizeof(%s));" c c c;
+    line fc "  %s* _buf = (%s*)stn_sort_buffer(_n, sizeof(%s));" c c c;
     line fc "  StnError _e;";
     line fc "  uint8_t _failed = %s((%s*)(*%s)->data, _n, _buf, %s, %s_code, &_e);" helper c xs before before;
     line fc "  stn_sort_buffer_free(_buf);";

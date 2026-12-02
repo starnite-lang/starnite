@@ -22,6 +22,9 @@ typedef struct stn_header {
     uint8_t  flags;       /* STN_NOCOUNT | STN_ATOMIC */
     uint8_t  size_class;  /* allocator class, for reuse and free */
 } stn_header;
+/* stn_unique reads the count and the flags as one word, and its mask says where they are */
+_Static_assert(sizeof(stn_header) == 8 && offsetof(stn_header, rc) == 0 && offsetof(stn_header, flags) == 6,
+               "stn_unique's mask assumes this layout of the header");
 
 #define STN_NOCOUNT 1
 #define STN_ATOMIC  2
@@ -143,8 +146,19 @@ static inline void stn_drop(void* p, void (*release)(void*)) {
         release(p);
 }
 
+/* A count of one and no flags, read as one word: the tag and the size class are masked out. The
+   mask depends on where the fields fall in the word, so on the byte order; with none known the
+   fields are read one by one. */
 static inline int stn_unique(void* p) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t w; memcpy(&w, p, sizeof w);
+    return (w & UINT64_C(0x00FF0000FFFFFFFF)) == 1;
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint64_t w; memcpy(&w, p, sizeof w);
+    return (w & UINT64_C(0xFFFFFFFF0000FF00)) == (UINT64_C(1) << 32);
+#else
     return ((stn_header*)p)->flags == 0 && ((stn_header*)p)->rc == 1;
+#endif
 }
 
 /* ---- traps (section 11.5) ---- */
@@ -424,13 +438,20 @@ static inline void stn_array_make_unique(StnArray** a) {
     if (__builtin_expect(!stn_unique(*a), 0)) stn_array_copy_for_write(a);
 }
 void      stn_array_push_slow(StnArray** a, const void* elem);
+void      stn_array_push_slow8(StnArray** a, uint64_t word);
 /* A push with the element type known, so the store is a typed assignment rather
    than a memcpy of a size read at run time. Evaluates v once. */
+/* An element of eight bytes goes to the slow path in a register: a local whose address is taken
+   would have the function that pushes instrumented against stack overflows (the default of some
+   compilers), at a cost on every push, and too large to be written into its callers. */
 #define STN_PUSH(pa, T, v) do {                                                       \
         StnArray* stn_pa_ = *(pa);                                                    \
         if (__builtin_expect(stn_unique(stn_pa_) && stn_pa_->len < stn_pa_->cap, 1)) \
             ((T*)stn_pa_->data)[stn_pa_->len++] = (v);                                \
-        else { T stn_pv_ = (v); stn_array_push_slow((pa), &stn_pv_); }               \
+        else { T stn_pv_ = (v);                                                       \
+            if (sizeof(T) == 8) { uint64_t stn_w_; memcpy(&stn_w_, &stn_pv_, 8);      \
+                                  stn_array_push_slow8((pa), stn_w_); }               \
+            else stn_array_push_slow((pa), &stn_pv_); }                               \
     } while (0)
 
 /* Used only while the compiler's loop guard proves exclusive ownership. */

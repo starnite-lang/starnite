@@ -334,6 +334,7 @@ let compute_locals (prog : tprog) : unit =
 let inlined : (string, unit) Hashtbl.t = Hashtbl.create 64
 
 let small_enough = 48   (* nodes of the typed tree *)
+let tiny_enough = 12
 
 let inline_hint (f : string) = Hashtbl.mem inlined f
 
@@ -374,5 +375,12 @@ let compute_inlined (prog : tprog) : unit =
            | Some (out, unknown, _) -> if unknown then ok := false else List.iter (fun h -> if h = name then ok := false else go h) out
            | None -> ok := false);
           if !ok then Hashtbl.replace inlined name ()
-      | _ -> ())
+      | _ -> (
+          (* A one-line wrapper of the prelude, which calls no function of the program, only what
+             is built in: always cheaper written in than called, and a C compiler that sees it
+             called from main, which runs once, would leave it a call. *)
+          match Hashtbl.find_opt calls name with
+          | Some ([], false, size) when f.fsig.smodule = "core" && size <= tiny_enough && f.fsig.smods = [] ->
+              Hashtbl.replace inlined name ()
+          | _ -> ()))
     prog.fns

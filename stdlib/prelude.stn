@@ -650,33 +650,90 @@ fn lower_bound*[T: Ord](xs: Array[T], x: T) -> Int:
     lo
 
 # The array sorted by an order the caller gives: `before(a, b)` says that `a` goes before `b`.
-# Stable, as sort is: elements neither goes before keep their order. A merge sort: halves are sorted,
-# then merged unless already in order, the left half put aside in a buffer of half the length.
-# Both backends build it as it is written here, moving the elements as they are; when `before`
-# fails, what is put aside goes back, so that the array holds each of its elements once, in some
+# Stable, as sort is: elements neither goes before keep their order. A stable quicksort, as written
+# here: the elements are split around the median of three into those before it and the rest, each
+# side in the order it had; a pivot not after the pivot of the split it came from is equal to it,
+# and the elements equal to it are put aside at once, done. Sixteen or fewer are sorted by
+# insertion, and past a depth of twice the bits of the length a merge sort takes over. Both
+# backends build it so (cgen's sortby_helper, the interpreter's sort_by_as_built), moving the
+# elements as they are; when `before` fails, the array holds each of its elements once, in some
 # order, and the failure goes on.
 fn sort_by*[T](mut xs: Array[T], before: fn(T, T) -> Bool):
     let n = len(xs)
     if n < 2:
         return
-    var aside: Array[T] = []
-    sort_part(mut xs, mut aside, 0, n, before)
+    var bits = 0
+    var v = n
+    while v > 0:
+        bits += 1
+        v = v / 2
+    quick_part(mut xs, 0, n, None, 2 * bits, before)
 
-fn sort_part[T](mut xs: Array[T], mut aside: Array[T], lo: Int, n: Int, before: fn(T, T) -> Bool):
+fn quick_part[T](mut xs: Array[T], lo: Int, n: Int, anc: T?, depth: Int, before: fn(T, T) -> Bool):
     if n <= 16:
-        var i = 1
-        while i < n:
-            let x = xs[lo + i]
-            var j = i
-            while j > 0 and before(x, xs[lo + j - 1]):
-                xs[lo + j] = xs[lo + j - 1]
-                j -= 1
-            xs[lo + j] = x
-            i += 1
+        insert_part(mut xs, lo, n, before)
+        return
+    if depth == 0:
+        var aside: Array[T] = []
+        merge_part(mut xs, mut aside, lo, n, before)
+        return
+    let x = xs[lo + n / 4]
+    let y = xs[lo + n / 2]
+    let z = xs[lo + 3 * n / 4]
+    let pv = if before(y, x): (if before(z, y): y else: if before(z, x): z else: x) else: (if before(z, x): x else: if before(z, y): z else: y)
+    var equal = false
+    match anc:
+        Some(an) -> equal = not before(an, pv)
+        None -> ()
+    if equal:
+        let l = split_part(mut xs, lo, n, pv, true, before)
+        quick_part(mut xs, lo + l, n - l, None, depth - 1, before)
+    else:
+        let l = split_part(mut xs, lo, n, pv, false, before)
+        quick_part(mut xs, lo, l, anc, depth - 1, before)
+        quick_part(mut xs, lo + l, n - l, Some(pv), depth - 1, before)
+
+# the elements of [lo, lo + n) that go left first, then the rest, each in the order it had: those
+# not after `pv` when `le`, else those before it; how many went left
+fn split_part[T](mut xs: Array[T], lo: Int, n: Int, pv: T, le: Bool, before: fn(T, T) -> Bool) -> Int:
+    var left: Array[T] = []
+    var right: Array[T] = []
+    var i = 0
+    while i < n:
+        let x = xs[lo + i]
+        let goes = if le: not before(pv, x) else: before(x, pv)
+        if goes:
+            left.push(x)
+        else:
+            right.push(x)
+        i += 1
+    i = 0
+    for x in left:
+        xs[lo + i] = x
+        i += 1
+    for x in right:
+        xs[lo + i] = x
+        i += 1
+    len(left)
+
+fn insert_part[T](mut xs: Array[T], lo: Int, n: Int, before: fn(T, T) -> Bool):
+    var i = 1
+    while i < n:
+        let x = xs[lo + i]
+        var j = i
+        while j > 0 and before(x, xs[lo + j - 1]):
+            xs[lo + j] = xs[lo + j - 1]
+            j -= 1
+        xs[lo + j] = x
+        i += 1
+
+fn merge_part[T](mut xs: Array[T], mut aside: Array[T], lo: Int, n: Int, before: fn(T, T) -> Bool):
+    if n <= 16:
+        insert_part(mut xs, lo, n, before)
         return
     let mid = n / 2
-    sort_part(mut xs, mut aside, lo, mid, before)
-    sort_part(mut xs, mut aside, lo + mid, n - mid, before)
+    merge_part(mut xs, mut aside, lo, mid, before)
+    merge_part(mut xs, mut aside, lo + mid, n - mid, before)
     if not before(xs[lo + mid], xs[lo + mid - 1]):
         return
     clear(mut aside)

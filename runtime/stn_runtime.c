@@ -650,6 +650,8 @@ void stn_array_reserve(StnArray** pa, int64_t extra) {
     }
 }
 
+void stn_array_push_slow8(StnArray** pa, uint64_t word) { stn_array_push_slow(pa, &word); }
+
 void stn_array_push_slow(StnArray** pa, const void* elem) {
     StnArray* a = *pa;
     if (!stn_unique(a) || a->len == a->cap) { stn_array_reserve(pa, 1); a = *pa; }
@@ -970,10 +972,22 @@ void stn_array_hand_over(StnArray** from, StnArray** into, int64_t cut) {
     StnArray* t = *into;
     size_t size = f->ops->size;
     char* dst = t->data + (size_t)t->len * size;
-    for (int64_t i = cut - 1; i >= 0; i--) {
-        memcpy(dst, f->data + (size_t)i * size, size);
-        dst += size;
+    /* an element of a size the compiler knows is copied with loads and stores, not a call */
+#define STN_HAND(N)                                                                     \
+    case N: {                                                                           \
+        const char* src = f->data + (size_t)(cut - 1) * N;                              \
+        for (int64_t i = 0; i < cut; i++, src -= N, dst += N) memcpy(dst, src, N);      \
+        break;                                                                          \
     }
+    switch (size) {
+        STN_HAND(1) STN_HAND(2) STN_HAND(4) STN_HAND(8) STN_HAND(16) STN_HAND(24) STN_HAND(32)
+        default:
+            for (int64_t i = cut - 1; i >= 0; i--) {
+                memcpy(dst, f->data + (size_t)i * size, size);
+                dst += size;
+            }
+    }
+#undef STN_HAND
     t->len += cut;
     memmove(f->data, f->data + (size_t)cut * size, (size_t)(n - cut) * size);
     f->len = n - cut;
