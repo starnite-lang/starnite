@@ -1,0 +1,9 @@
+# expect: E0204 7:1
+# said of a form that has none: the impl is for another form
+type Wrap[T] = struct(item: T)
+impl Show for Wrap[Int]:
+    fn show(w: Wrap[Int]) -> Str:
+        "int"
+Wrap[Str]: Show
+fn main() ! io:
+    print("ok")

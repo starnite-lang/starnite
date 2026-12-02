@@ -148,6 +148,30 @@ Not done yet:
 - **Fixed: a function with some twenty closures could not be checked.** Checking a closure or a local function appended its obligations to those of the function around it, which it had started from, so two lists doubled at every closure. `tests/run/many_closures.stn` has forty of each.
 - **What the C backend refuses is refused whether or not `main` reaches the function.** A copy of an iterator, for one, was accepted in a function that nothing calls. The fuzzer's own tests found it.
 
+- **`Show` without an impl (section 3.4).** A struct or a data type prints as it is constructed, `Book(Dune, 899)`, and a variant with no fields as its name, when everything it holds can be shown, as `Eq` and `Hash` are had without writing them. Whether a field can be is asked of the impls written for it and of those the compiler would write, with the bounds of each looked into as a call would: a field `Tag[Pet]` is shown by `impl[T: Named] Show for Tag[T]` when `Pet` is `Named`, and `Tag[Int]` is not when it is not. An impl that is written takes its place. The compiler writes the impl before the program is checked, so the checker and both backends see one like any other, and a type that nothing prints costs nothing. Left without: a resource, an open data type, the prelude's own types, and a type that holds something with no `Show`, a function or an iterator, say; the error then names the field (`its field 'f' is fn(Int) -> Int, which cannot`). `ApiKey: !Show` declares a type of the module without it, so that what it holds is not printed: showing it, or a type that holds it and has no impl of its own, is an error (E0204). Only `Show` can be declined.
+- **Shorter ways to write an impl (section 3.4).** Each stands for an impl written in full and is expanded to it before the program is checked: the trait is still named next to the type by whoever wrote the line, and every method is still checked against the trait. `impl Trait for Type:` is as it was.
+
+  ```
+  Book: Priced { price = .cents, label = .title }      # a table of methods; .cents reads that field
+
+  Bundle: Priced:                                      # a block: the types are left to the trait
+      price(x) = total(x.items) - x.discount           # a method of one expression
+      fn label(x):
+          f"bundle of {len(x.items)}"
+
+  Signed: Priced, Show via .book                       # every method is handed on to a field
+  Book: Scaled = fn(x, by): x.cents * by               # a trait with one method, as a function
+  [T: Priced] Array[T]: Priced:                        # for every type that has the trait
+      price(xs) = total_of(xs)
+      label(xs) = f"{len(xs)} items"
+  ```
+
+  - `Type: Trait` is the head, with the symbol a bound is written with; type parameters come first. Several traits may be listed before `via`, and where nothing follows.
+  - In a method of an impl, in either form, a parameter may leave out its type and the method its result: the trait says them. A parameter that leaves its type to the trait takes `local` from it as well (section 10.5), and the body is checked against it. `name(params) = expression` is a method of one expression.
+  - In a table, a value is `.field` (or `.a.b`), a closure, or the name of a function. A method the table leaves out is missing, as in a block.
+  - `Ticket: Priced, Scaled` with nothing after it: each method is the function of its name, `price(t: Ticket) -> Int` for `price`. The method calls that function with what it was given, and a call by a bare name is never a call of a trait's method, so it is that function or an error: a function that is missing is named (E0204), and one of another type is a type error at the line.
+  - `type Ticket: Priced, Scaled, !Show = struct(...)` says the same on the line that defines the type: it is the type, then `Ticket: Priced`, `Ticket: Scaled` and `Ticket: !Show`. `Show`, `Eq` and `Hash` named with nothing written are the ones a type has without an impl; naming `Show` asks that it can be had, and is an error where it cannot (E0204).
+
 ## Milestone 2 so far
 
 - **Output piece by piece.**

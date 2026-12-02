@@ -1,0 +1,7 @@
+# expect: E0332 5:25
+trait Keeper:
+    fn hold(k: Self, f: local fn(Int) -> Int) -> fn(Int) -> Int
+type One = struct(n: Int)
+One: Keeper = fn(k, f): f
+fn main() ! io:
+    print("x")

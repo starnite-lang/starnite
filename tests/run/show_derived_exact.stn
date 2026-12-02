@@ -1,0 +1,25 @@
+# Show without an impl (section 3.4), asked exactly: a type that holds a form covered by an impl
+# under a bound of another trait is shown when that bound holds of what it holds, as a call of
+# the impl would be allowed.
+trait Named:
+    fn name(x: Self) -> Str
+
+type Pet = struct(n: Str)
+type Rock = struct(w: Int)
+
+Pet: Named = fn(x): x.n
+Rock: Named = fn(x): f"rock{x.w}"
+
+type Tag[T] = struct(inner: T)
+
+impl[T: Named] Show for Tag[T]:
+    fn show(self: Self) -> Str:
+        f"<{self.inner.name()}>"
+
+type Post = struct(title: Str, tag: Tag[Pet])
+type Shelf = struct(tags: Array[Tag[Rock]], first: Tag[Pet]?)
+
+fn main():
+    let p = Post("hello", Tag(Pet("cat")))
+    print(f"{p}")
+    print(f"{Shelf([Tag(Rock(1)), Tag(Rock(2))], Some(Tag(Pet("dog"))))}")

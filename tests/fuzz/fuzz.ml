@@ -1574,11 +1574,13 @@ let mutations : mutation list =
       expect = Code "E0203";
       in_context = (fun _ _ -> None);
       own = [ Items [ "fn neg_one[T](x: T) -> T:"; "    x"; ""; "fn neg_one_call() -> Int:"; "    neg_one[Int, Str](1)"; "" ] ] };
+    (* the type holds a function, which has no Show: a struct of things that can be shown has one
+       without an impl (section 3.4) *)
     { kind = "explicit type argument that breaks a bound";
       expect = Code "E0204";
       in_context = (fun _ _ -> None);
-      own = [ Items [ "type NegPlain = struct(k: Int)"; ""; "fn neg_label[T: Show](x: T) -> Str:"; "    f\"[{x}]\""; "";
-                      "fn neg_label_call() -> Str:"; "    neg_label[NegPlain](NegPlain(1))"; "" ] ] };
+      own = [ Items [ "type NegPlain = struct(k: fn(Int) -> Int)"; ""; "fn neg_label[T: Show](x: T) -> Str:"; "    f\"[{x}]\""; "";
+                      "fn neg_label_call() -> Str:"; "    neg_label[NegPlain](NegPlain(fn(x): x))"; "" ] ] };
     { kind = "impl that adds a bound to a method";
       expect = Code "E0204";
       in_context = (fun _ _ -> None);

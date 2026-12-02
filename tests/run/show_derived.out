@@ -1,0 +1,10 @@
+Book(Dune, 899) Red Green(2) Mix(Red, Green(3))
+Pair(1, one) Pair(Book(Dune, 899), [Red, Green(1)]) Empty()
+Node(Node(Leaf, 1, Leaf), 2, Leaf)
+Shelf([Book(Dune, 899), Book(Emma, 599)], {new}, {read: 2}, Some(Book(Dune, 899)))
+12.50 Pair(0.5, 1.5)
+[Book(Dune, 899)] Some(Book(Dune, 899)) {Dune: Book(Dune, 899)} (Book(Dune, 899), 1)
+<Book(Dune, 899)>
+Bad(too many)
+Session(ada, ...) 12 true
+exit 0

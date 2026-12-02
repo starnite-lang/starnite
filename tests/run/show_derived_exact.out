@@ -1,0 +1,3 @@
+Post(hello, <cat>)
+Shelf([<rock1>, <rock2>], Some(<dog>))
+exit 0

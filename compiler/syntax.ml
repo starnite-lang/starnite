@@ -165,6 +165,15 @@ type trait_def = {
   trloc : loc;
 }
 
+(* Shorter ways to write an impl (section 3.4). Each stands for the methods it is expanded to
+   before the program is checked, so an impl written with one is an impl like any other.
+     SVia [f; g]      every method calls the same method on the field x.f.g of its first parameter
+     STable entries   `{ name = value, ... }`: each method named is the function its value gives
+     SSingle e        `= e`, for a trait with one method: that method is the function e
+     SScope           nothing written: each method is the function of that name in scope
+     SNot             `Type: !Show`: the type is declared without the trait, and no impl is made *)
+type sugar = SNone | SVia of string list | STable of (string * expr * loc) list | SSingle of expr | SScope | SNot
+
 type impl_def = {
   igenerics : gparam list;
   itrait : string list;
@@ -172,6 +181,7 @@ type impl_def = {
   ifor : ty;
   imethods : fn_def list;
   iloc : loc;
+  isugar : sugar;
 }
 
 type test_def = {

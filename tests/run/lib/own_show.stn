@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A module with a trait of its own named Show, whose method is not `show`, for
+# tests/run/show_derived_own_trait.stn. A struct here is still printed by the prelude's Show.
+trait Show*:
+    fn display(x: Self) -> Str
+
+type Point* = struct(x: Int, y: Int)
+type Path* = Empty | Step(to: Point, rest: Path)
+
+impl Show for Point:
+    fn display(p: Point) -> Str:
+        f"<{p.x}|{p.y}>"
+
+fn describe*(p: Point) -> Str:
+    f"point {p}, displayed {p.display()}"
+
+fn route*() -> Path:
+    Step(Point(1, 2), Step(Point(3, 4), Empty))

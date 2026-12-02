@@ -1,0 +1,97 @@
+# Shorter ways to write an impl (section 3.4). Each stands for an impl written in full: the trait
+# is still named next to the type, and every method is still checked against the trait.
+trait Priced:
+    fn price(x: Self) -> Int
+    fn label(x: Self) -> Str
+
+trait Scaled:
+    fn scaled(x: Self, by: Int) -> Int
+
+type Book = struct(title: Str, cents: Int)
+type Bundle = struct(items: Array[Book], discount: Int)
+type Signed = struct(book: Book, by: Str)
+type Boxed = struct(inner: Signed)
+type Coin = struct(cents: Int)
+
+# a table of methods; .cents is the function that reads that field
+Book: Priced { price = .cents, label = .title }
+
+# a block: the types are left to the trait, and a method of one expression is written with =
+Bundle: Priced:
+    price(x) = total(x.items) - x.discount
+    fn label(x):
+        let n = len(x.items)
+        f"bundle of {n}"
+
+# every method is handed on to a field
+Signed: Priced via .book
+Boxed: Priced via .inner.book
+
+# a trait with one method, given as a function
+Book: Scaled = fn(x, by): x.cents * by
+Coin: Scaled = scale_coin
+
+fn scale_coin(c: Coin, by: Int) -> Int:
+    c.cents * by + 1
+
+# a table may name a function, and mix it with a field
+Coin: Priced { price = .cents, label = coin_label }
+
+fn coin_label(c: Coin) -> Str:
+    f"coin of {c.cents}"
+
+# for every type that already has the trait
+[T: Priced] Array[T]: Priced:
+    price(xs) = total_of(xs)
+    label(xs) = f"{len(xs)} items"
+
+# the form with impl takes the lighter methods too
+impl Scaled for Bundle:
+    scaled(x, by) = x.price() * by
+
+# nothing written: each method is the function of its name
+type Ticket = struct(seat: Str, cents: Int)
+type Stub = struct(ticket: Ticket)
+
+fn price(t: Ticket) -> Int:
+    t.cents + 50
+
+fn label(t: Ticket) -> Str:
+    f"seat {t.seat}"
+
+fn scaled(t: Ticket, by: Int) -> Int:
+    t.cents * by
+
+Ticket: Priced, Scaled
+
+Stub: Priced via .ticket
+
+fn total(books: Array[Book]) -> Int:
+    var sum = 0
+    for b in books:
+        sum += b.cents
+    sum
+
+fn total_of[T: Priced](xs: Array[T]) -> Int:
+    var sum = 0
+    for x in xs:
+        sum += x.price()
+    sum
+
+fn receipt(x: any Priced) -> Str:
+    f"{x.label()}: {x.price()}"
+
+fn main():
+    let dune = Book("Dune", 899)
+    let pair = Bundle([dune, Book("Emma", 599)], 200)
+    let gift = Signed(dune, "the author")
+    print(receipt(dune))
+    print(receipt(pair))
+    print(receipt(gift))
+    print(receipt(Boxed(gift)))
+    print(receipt([dune, dune]))
+    print(receipt(Coin(5)))
+    print(f"{dune.scaled(2)} {Coin(5).scaled(3)} {pair.scaled(2)}")
+    let seat = Ticket("12A", 400)
+    print(receipt(seat))
+    print(f"{seat.scaled(3)} {price(seat)} {receipt(Stub(seat))}")

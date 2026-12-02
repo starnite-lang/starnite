@@ -1,0 +1,46 @@
+# Two modules each have a trait named Priced, with different methods. A shorter form of an impl
+# (section 3.4) is expanded for the trait that its line names, found as the checker finds it, and
+# not for another of the same name: each form below is written for one and then for the other.
+import lib.priced_one
+import lib.priced_two
+
+type Book = struct(title: Str, cents: Int)
+type Coin = struct(cents: Int)
+type Signed = struct(book: Book, by: Str)
+type Ticket = struct(seat: Str, cents: Int)
+
+# a table
+Book: priced_one.Priced { price = .cents, label = .title }
+Book: priced_two.Priced { cost = .cents }
+
+# a block, and a method as a function
+Coin: priced_one.Priced:
+    price(c) = c.cents
+    label(c) = f"coin of {c.cents}"
+Coin: priced_two.Priced = fn(c): c.cents + 1
+
+# handed on to a field
+Signed: priced_one.Priced via .book
+Signed: priced_two.Priced via .book
+
+# nothing written: the functions of those names
+fn price(t: Ticket) -> Int:
+    t.cents
+
+fn label(t: Ticket) -> Str:
+    f"seat {t.seat}"
+
+fn cost(t: Ticket) -> Int:
+    t.cents + 50
+
+Ticket: priced_one.Priced
+Ticket: priced_two.Priced
+
+fn main():
+    let dune = Book("Dune", 899)
+    let gift = Signed(dune, "the author")
+    let seat = Ticket("12A", 400)
+    print(f"{priced_one.receipt(dune)} / {priced_two.bill(dune)}")
+    print(f"{priced_one.receipt(Coin(5))} / {priced_two.bill(Coin(5))}")
+    print(f"{priced_one.receipt(gift)} / {priced_two.bill(gift)}")
+    print(f"{priced_one.receipt(seat)} / {priced_two.bill(seat)}")

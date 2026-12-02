@@ -1,0 +1,6 @@
+# expect: E0204 4:12
+trait Priced:
+    fn price(x: Self) -> Int
+type Book: Priced = struct(cents: Int)
+fn main() ! io:
+    print("x")

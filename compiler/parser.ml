@@ -214,6 +214,8 @@ let mk d loc = { d; loc }
 
 (* The prelude declares built-in functions as signatures without bodies. *)
 let allow_bodiless = ref false
+(* in the head of a method of an impl, a parameter may leave its type to the trait *)
+let light_params = ref false
 
 let fragment_parser : (loc -> string -> expr) ref = ref (fun _ _ -> assert false)
 
@@ -762,7 +764,7 @@ and parse_fn_sig st mods =
   let export = accept_op st "*" in
   let gens = parse_generics st in
   expect_op st "(";
-  let ps = comma_list st ")" (parse_param ~lambda:false) in
+  let ps = comma_list st ")" (parse_param ~lambda:!light_params) in
   expect_op st ")";
   let yields = ref false in
   let ret, lend =
@@ -794,6 +796,36 @@ and parse_fn_def st mods =
   { sg with fbody = Some (parse_block st) } end
 
 let fn_mods = [ "inplace"; "total"; "noalloc"; "strict"; "trusted" ]
+
+(* items that the one just read stands for besides itself, as `A: T, U` is two impls *)
+let pending_items : item list ref = ref []
+
+(* A method in an impl (section 3.4). The trait already says what the method takes and gives, so
+   the types may be left out: `fn price(x): x.cents`. And a method that is one expression may be
+   written `price(x) = x.cents`. The checker fills in what was left out from the trait. *)
+let parse_method st ms : fn_def =
+  match (peek st, peek_at st 1) with
+  | IDENT _, OP "(" when ms = [] ->
+      let l = loc st in
+      let name = member_name st in
+      expect_op st "(";
+      let ps = comma_list st ")" (parse_param ~lambda:true) in
+      expect_op st ")";
+      let ret = if accept_op st "->" then Some (parse_type st) else None in
+      let body =
+        if accept_op st "=" then begin
+          let e = parse_expr st in
+          expect_newline st;
+          [ { s = Expr e; sloc = l } ]
+        end else (expect_op st ":"; parse_block st) in
+      { fname = name; fexport = false; fmods = []; fgenerics = []; fparams = ps; fret = ret; fret_lend = None;
+        feffects = None; fwhere = None; fensures = None; fbody = Some body; floc = l }
+  | _ ->
+      light_params := true;
+      let sg = (try parse_fn_sig st ms with e -> light_params := false; raise e) in
+      light_params := false;
+      expect_op st ":";
+      { sg with fbody = Some (parse_block st) }
 
 (* the struct just read was written as a block, which ends its own line *)
 let block_struct = ref false
@@ -933,14 +965,86 @@ let parse_item st : item =
             | DEDENT -> advance st; List.rev acc
             | NEWLINE -> advance st; go acc
             | _ ->
-                let rec mods acc = match peek st with IDENT m when List.mem m fn_mods -> advance st; mods (m :: acc) | _ -> List.rev acc in
+                let rec mods acc = match peek st with IDENT m when List.mem m fn_mods && (match peek_at st 1 with KW "fn" -> true | _ -> false) -> advance st; mods (m :: acc) | _ -> List.rev acc in
                 let ms = mods [] in
-                go (parse_fn_def st ms :: acc)
+                go (parse_method st ms :: acc)
           in
           go []
         end else (expect_newline st; [])
       in
-      IImpl { igenerics = gens; itrait = tr; itargs = targs; ifor = fty; imethods = methods; iloc = l }
+      IImpl { igenerics = gens; itrait = tr; itargs = targs; ifor = fty; imethods = methods; iloc = l; isugar = SNone }
+  | (IDENT _ | OP "[") when (match peek st with IDENT s -> is_upper s | _ -> true) ->
+      (* `Type: Trait`, the head of an impl written with the symbol that a bound is written with
+         (section 3.4): `Book: Priced:` and its methods, `Book: Priced { price = .cents }`,
+         `Signed: Priced, Show via .book`, `Book: Show = fn(x): ...`, and `Book: Marker` alone.
+         Type parameters come first, as in `[T: Priced] Array[T]: Priced:`. *)
+      let gens = parse_generics st in
+      let fty = parse_type st in
+      expect_op st ":";
+      (* `Type: !Show` declares the type without a trait it would have had without an impl *)
+      if is_op st "!" then begin
+        advance st;
+        let tr = parse_path st in
+        expect_newline st;
+        IImpl { igenerics = gens; itrait = tr; itargs = []; ifor = fty; imethods = []; iloc = l; isugar = SNot }
+      end else
+      let rec traits acc =
+        let tr = parse_path st in
+        let ta = parse_targs_opt st in
+        if accept_op st "," then traits ((tr, ta) :: acc) else List.rev ((tr, ta) :: acc) in
+      let trs = traits [] in
+      let impl (tr, ta) methods sugar = IImpl { igenerics = gens; itrait = tr; itargs = ta; ifor = fty; imethods = methods; iloc = l; isugar = sugar } in
+      let one what = match trs with
+        | [ t ] -> t
+        | _ -> raise (Error ("E0100", l, Printf.sprintf "%s is for one trait; write a line for each, or 'via' to hand several on to a field" what)) in
+      let several sugar = match List.map (fun t -> impl t [] sugar) trs with
+        | first :: rest -> pending_items := rest; first
+        | [] -> assert false in
+      (match peek st with
+       | OP ":" ->
+           advance st;
+           expect_newline st;
+           if not (is_indent st) then unexpected st "indented methods";
+           advance st;
+           let rec go acc =
+             match peek st with
+             | DEDENT -> advance st; List.rev acc
+             | NEWLINE -> advance st; go acc
+             | _ ->
+                 let rec mods acc = match peek st with IDENT m when List.mem m fn_mods && (match peek_at st 1 with KW "fn" -> true | _ -> false) -> advance st; mods (m :: acc) | _ -> List.rev acc in
+                 let ms = mods [] in
+                 go (parse_method st ms :: acc)
+           in
+           impl (one "a block of methods") (go []) SNone
+       | OP "{" ->
+           advance st;
+           let entries = comma_list st "}" (fun st ->
+               let el = loc st in
+               let name = member_name st in
+               expect_op st "=";
+               let value =
+                 if accept_op st "." then begin
+                   (* `.field` is the function that reads that field of its argument *)
+                   let rec path e = let f = ident st in let e = mk (Field (e, f)) el in if accept_op st "." then path e else e in
+                   mk (Lambda ([ { pmode = MBorrow; pname = "it"; pty = None; pdefault = None; ploc = el; plocal = false } ], LExpr (path (mk (Name "it") el)))) el
+                 end else parse_expr st in
+               (name, value, el)) in
+           expect_op st "}";
+           expect_newline st;
+           impl (one "a table of methods") [] (STable entries)
+       | IDENT "via" ->
+           advance st;
+           expect_op st ".";
+           let rec path acc = let f = ident st in if accept_op st "." then path (f :: acc) else List.rev (f :: acc) in
+           let fields = path [] in
+           expect_newline st;
+           several (SVia fields)
+       | OP "=" ->
+           advance st;
+           let e = parse_expr st in
+           expect_newline st;
+           impl (one "a method given as a function") [] (SSingle e)
+       | _ -> expect_newline st; several SScope)
   | _ ->
       (* fn or type definitions, with modifiers *)
       let rec mods acc =
@@ -965,6 +1069,20 @@ let parse_item st : item =
         let n = ident st in
         let ex = accept_op st "*" in
         let gens = parse_generics st in
+        (* `type Book: Priced, !Show = ...`: the traits the type has, said where it is defined. Each
+           is the line `Book: Priced` or `Book: !Show` written after the type (section 3.4). *)
+        if accept_op st ":" then begin
+          let self = TyPath ([ n ], List.map (fun (g : gparam) -> TyPath ([ g.gname ], [], l)) gens, l) in
+          let rec traits acc =
+            let tl = loc st in
+            let declined = accept_op st "!" in
+            let tr = parse_path st in
+            let ta = if declined then [] else parse_targs_opt st in
+            let it = IImpl { igenerics = gens; itrait = tr; itargs = ta; ifor = self; imethods = []; iloc = tl;
+                             isugar = (if declined then SNot else SScope) } in
+            if accept_op st "," then traits (it :: acc) else List.rev (it :: acc) in
+          pending_items := traits []
+        end;
         let ended = ref false in
         let body =
           if accept_op st "=" then begin
@@ -1012,13 +1130,16 @@ let parse_tokens file toks =
                      let fd = { fname = "from"; fexport = false; fmods = []; fgenerics = [];
                                 fparams = [ { pmode = MBorrow; pname = "x"; pty = Some f.fdty; pdefault = None; ploc = l; plocal = false } ];
                                 fret = Some self; fret_lend = None; feffects = None; fwhere = None; fensures = None; fbody = Some body; floc = l } in
-                     impls := IImpl { igenerics = []; itrait = [ "From" ]; itargs = [ f.fdty ]; ifor = self; imethods = [ fd ]; iloc = l } :: !impls;
+                     impls := IImpl { igenerics = []; itrait = [ "From" ]; itargs = [ f.fdty ]; ifor = self; imethods = [ fd ]; iloc = l; isugar = SNone } :: !impls;
                      { v with vfields = Some [ { f with fdname = None } ] }
                  | Some fs when List.exists (fun f -> f.fdname = Some from_marker) fs ->
                      raise (Error ("E0100", v.vloc, "a variant written with 'from' holds that one value and nothing else"))
                  | _ -> v) vs in
              go (!impls @ (IType { td with tbody = BData vs } :: acc))
-         | _ -> go (item :: acc))
+         | _ ->
+             let more = !pending_items in
+             pending_items := [];
+             go (List.rev_append more (item :: acc)))
   in
   { items = go []; path = file }
 

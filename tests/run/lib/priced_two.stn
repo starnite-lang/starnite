@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Another trait named Priced, with one method of another name.
+trait Priced*:
+    fn cost(x: Self) -> Int
+
+fn bill*(x: any Priced) -> Str:
+    f"costs {x.cost()}"

@@ -1,0 +1,5 @@
+Sum(2) Wrapped(Sum(3))
+36
+54
+24
+exit 0

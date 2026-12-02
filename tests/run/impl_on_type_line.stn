@@ -1,0 +1,36 @@
+# The traits a type has, said on the line that defines it (section 3.4): `type T: A, !B = ...` is the
+# type and then the lines `T: A` and `T: !B`. A trait with nothing written takes each method from the
+# function of its name; Show, Eq and Hash are the ones a type has without an impl, and saying Show
+# asks that it can be had.
+trait Priced:
+    fn price(x: Self) -> Int
+    fn label(x: Self) -> Str
+
+trait Scaled:
+    fn scaled(x: Self, by: Int) -> Int
+
+# the traits a type has, said where it is defined: each method is the function of its name
+type Ticket: Priced, Scaled, Show = struct(seat: Str, cents: Int)
+type Pair[A, B]: Show, Eq = struct(first: A, second: B)
+type Key: !Show, Eq = struct(secret: Str)
+type Color: Show = Red | Shade(n: Int)
+type Vault: Show = struct:
+    name: Str
+    slots: Int
+
+fn price(t: Ticket) -> Int:
+    t.cents + 50
+
+fn label(t: Ticket) -> Str:
+    f"seat {t.seat}"
+
+fn scaled(t: Ticket, by: Int) -> Int:
+    t.cents * by
+
+fn receipt(x: any Priced) -> Str:
+    f"{x.label()}: {x.price()}"
+
+fn main():
+    let t = Ticket("12A", 400)
+    print(f"{receipt(t)} {t.scaled(2)} {t}")
+    print(f"{Pair(1, "one")} {Pair(1, 2) == Pair(1, 2)} {Key("a") == Key("a")} {Shade(3)} {Vault("v", 2)}")
