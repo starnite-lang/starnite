@@ -1,0 +1,4 @@
+# expect: E0101 4:11
+# a function of the prelude that is not exported is its own helper (section 20.1), not the program's
+fn main() ! io:
+    print(fixed_text(1, 100, false))

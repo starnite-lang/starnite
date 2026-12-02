@@ -975,8 +975,8 @@ void stn_array_hand_over(StnArray** from, StnArray** into, int64_t cut) {
     /* an element of a size the compiler knows is copied with loads and stores, not a call */
 #define STN_HAND(N)                                                                     \
     case N: {                                                                           \
-        const char* src = f->data + (size_t)(cut - 1) * N;                              \
-        for (int64_t i = 0; i < cut; i++, src -= N, dst += N) memcpy(dst, src, N);      \
+        for (int64_t i = cut - 1; i >= 0; i--, dst += N)                                \
+            memcpy(dst, f->data + (size_t)i * N, N);                                    \
         break;                                                                          \
     }
     switch (size) {
@@ -2260,14 +2260,14 @@ StnStr stn_str_replace(const StnStr* s, const StnStr* from, const StnStr* to) {
 #define STN_PUT(dst, src, k, src_end)                                                                \
     do {                                                                                             \
         size_t k_ = (k);                                                                             \
-        if (k_ <= 16 && (src) + 16 <= (src_end) && (dst) + 16 <= o_end)                              \
+        if (k_ <= 16 && (size_t)((src_end) - (src)) >= 16 && (size_t)(o_end - (dst)) >= 16)          \
             _mm_storeu_si128((__m128i_u*)(dst), _mm_loadu_si128((const __m128i_u*)(src)));           \
         else memcpy((dst), (src), k_);                                                               \
         (dst) += k_;                                                                                 \
     } while (0)
 #define STN_PUT_TO(dst)                                                                              \
     do {                                                                                             \
-        if (tm <= 16 && (dst) + 16 <= o_end) _mm_storeu_si128((__m128i_u*)(dst), tv);                \
+        if (tm <= 16 && (size_t)(o_end - (dst)) >= 16) _mm_storeu_si128((__m128i_u*)(dst), tv);      \
         else memcpy((dst), t, (size_t)tm);                                                           \
         (dst) += tm;                                                                                 \
     } while (0)
@@ -2327,6 +2327,7 @@ StnStr stn_str_repeat(const StnStr* s, int64_t n, const char* file, int line, in
    other radix with 32-bit divisions once the number fits in 32 bits. */
 StnStr stn_int_to_radix(int64_t n, int64_t radix) {
     static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    if (radix < 2 || radix > 36) stn_trap("invalid argument", "<runtime>", 0, 0, "a radix is from 2 to 36");
     char buf[72];
     char* p = buf + sizeof buf;
     uint64_t u = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
@@ -2351,6 +2352,7 @@ StnStr stn_int_to_radix(int64_t n, int64_t radix) {
    first from the left. Gathered on the negative side, as the prelude's description says. */
 int stn_parse_radix(const StnStr* s, int64_t radix, int64_t* out) {
     int64_t n, i = 0;
+    if (radix < 2 || radix > 36) stn_trap("invalid argument", "<runtime>", 0, 0, "a radix is from 2 to 36");
     const char* t = stn_str_span(s, &n);
     int neg = 0;
     if (n > 0 && t[0] == '-') { neg = 1; i = 1; }
@@ -2377,6 +2379,8 @@ int stn_parse_radix(const StnStr* s, int64_t radix, int64_t* out) {
    minus sign before it when `negative` */
 StnStr stn_fixed_text(int64_t r, int64_t digits, uint8_t negative) {
     char buf[48];
+    /* at most 18 places and a count that is not negative: the text then fits the buffer */
+    if (digits < 0 || digits > 18 || r < 0) stn_trap("invalid argument", "<runtime>", 0, 0, "fixed takes from 0 to 18 digits of a count that is not negative");
     char* p = buf + sizeof buf;
     uint64_t v = (uint64_t)r;
     int64_t k = 0;

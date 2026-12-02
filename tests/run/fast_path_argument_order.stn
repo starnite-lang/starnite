@@ -1,0 +1,14 @@
+# The arguments of a call the C backend writes in place of the prelude's function (binary_search and
+# contains of an Array[Int]) are evaluated left to right, as any call's are (section 4.4): the array
+# is taken before the item, so an item that changes the array does not change what is searched.
+fn change(mut xs: Array[Int]) -> Int:
+    xs = [9]
+    2
+
+fn main() ! io:
+    var xs = [1, 2, 3]
+    let at = binary_search(xs, change(mut xs))
+    print(f"{at} {xs}")
+    var ys = [1, 2, 3]
+    let has = contains(ys, change(mut ys))
+    print(f"{has} {ys}")

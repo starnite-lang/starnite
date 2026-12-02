@@ -2041,8 +2041,9 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
            let kv = borrow fc (expr fc keys.a) keys.a.ty in
            { c = Printf.sprintf "stn_array_order_i64(%s, %s)" kv (elem_ops st (TInt IInt)); owned = true }
        | "core", "binary_search", [ TInt (IInt | I64) ], [ arr; item ] ->
-           let av = borrow fc (expr fc arr.a) arr.a.ty in
-           let iv = tmp fc (ts fc item.a.ty) (expr fc item.a).c in
+           (* the arguments as any call has them: the array is taken before the item runs *)
+           let av, iv = match args_c fc [ (MBorrow, ts fc arr.a.ty); (MBorrow, ts fc item.a.ty) ] targs with
+             | [ a; i ] -> (a, tmp fc (ts fc item.a.ty) i) | _ -> assert false in
            let at = tmp fc (TInt IInt) (Printf.sprintf "stn_array_bsearch_i64(%s, %s)" av iv) in
            let res = fresh st "_bs" in
            line fc "%s %s;" (ct fc t) res;
@@ -2055,8 +2056,8 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
            line fc "}";
            { c = res; owned = false }
        | "core", "contains", [ TInt (IInt | I64) ], [ arr; item ] ->
-           let av = borrow fc (expr fc arr.a) arr.a.ty in
-           let iv = tmp fc (ts fc item.a.ty) (expr fc item.a).c in
+           let av, iv = match args_c fc [ (MBorrow, ts fc arr.a.ty); (MBorrow, ts fc item.a.ty) ] targs with
+             | [ a; i ] -> (a, tmp fc (ts fc item.a.ty) i) | _ -> assert false in
            { c = Printf.sprintf "stn_array_contains_i64(%s, %s)" av iv; owned = false }
        | "core", "or", _, [ sum; fallback ]
          when not (rc fc sum.a.ty) ->

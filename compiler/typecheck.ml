@@ -136,7 +136,8 @@ let visible_fns tb n =
       match import_of tb alias with
       | Some m -> List.filter (fun u -> (sg u).smodule = m && (sg u).sexport) (all x)
       | None -> [])
-  | None -> List.filter (fun u -> (sg u).smodule = tb.cur || (sg u).smodule = "core") (all n)
+  (* a function of the prelude that is not exported is its own helper, seen only inside it *)
+  | None -> List.filter (fun u -> (sg u).smodule = tb.cur || ((sg u).smodule = "core" && (sg u).sexport)) (all n)
 
 (* The module that defines a type, for the lookup of a method (section 4.7); built-in types
    belong to the prelude. *)
@@ -163,7 +164,7 @@ let method_fns tb self m =
   let home = module_of_type tb self in
   let sg u = Hashtbl.find tb.fns u in
   List.filter
-    (fun u -> (sg u).smodule = tb.cur || (sg u).smodule = "core" || ((sg u).smodule = home && (sg u).sexport))
+    (fun u -> (sg u).smodule = tb.cur || ((sg u).smodule = "core" && (sg u).sexport) || ((sg u).smodule = home && (sg u).sexport))
     (try Hashtbl.find tb.by_name m with Not_found -> [])
 
 (* Of the functions a method call can mean, those of the module that defines the type of the
