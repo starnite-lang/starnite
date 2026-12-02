@@ -1075,6 +1075,46 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       let b = Buffer.create (String.length s * Int64.to_int n) in
       for _ = 1 to Int64.to_int n do Buffer.add_string b s done;
       pure (VStr (Buffer.contents b))
+  | "to_radix_in@Int", [ VInt n; VInt r ] ->
+      let digits = "0123456789abcdefghijklmnopqrstuvwxyz" in
+      let b = Buffer.create 24 in
+      let m = ref (if n < 0L then n else Int64.neg n) in
+      let ds = ref [] in
+      (match () with
+       | () ->
+           let continue = ref true in
+           while !continue do
+             ds := digits.[Int64.to_int (Int64.neg (Int64.rem !m r))] :: !ds;
+             m := Int64.div !m r;
+             if !m = 0L then continue := false
+           done);
+      if n < 0L then Buffer.add_char b '-';
+      List.iter (Buffer.add_char b) !ds;
+      pure (VStr (Buffer.contents b))
+  | "fixed_text@Int", [ VInt r; VInt d; VBool neg ] ->
+      let s = Printf.sprintf "%Lu" r in
+      let d = Int64.to_int d in
+      let s = if String.length s <= d then String.make (d + 1 - String.length s) '0' ^ s else s in
+      let k = String.length s in
+      let body = if d = 0 then s else String.sub s 0 (k - d) ^ "." ^ String.sub s (k - d) d in
+      pure (VStr ((if neg then "-" else "") ^ body))
+  | "parse_radix_in@Str", [ VStr s; VInt radix ] -> (
+      let n = String.length s in
+      let neg = n > 0 && s.[0] = '-' in
+      let i0 = if n > 0 && (s.[0] = '-' || s.[0] = '+') then 1 else 0 in
+      let fail k = raise (Failed (TNamed ("ParseError", []), VVariant (k, [| VStr s |]))) in
+      if i0 = n then fail 0;
+      let m = ref 0L in
+      for i = i0 to n - 1 do
+        let c = s.[i] in
+        let d = if c >= '0' && c <= '9' then Char.code c - 48 else if c >= 'a' && c <= 'z' then Char.code c - 87 else if c >= 'A' && c <= 'Z' then Char.code c - 55 else 99 in
+        let d = Int64.of_int d in
+        if d >= radix then fail 0;
+        if !m < Int64.div (Int64.add Int64.min_int d) radix then fail 1;
+        m := Int64.sub (Int64.mul !m radix) d
+      done;
+      if (not neg) && !m = Int64.min_int then fail 1;
+      pure (VInt (if neg then !m else Int64.neg !m)))
   | "parse_int@Str", [ VStr s ] -> (
       match (try Values.parse_int_text s with Exit -> raise (Failed (TNamed ("ParseError", []), VVariant (1, [| VStr s |])))) with
       | Some v -> pure (VInt v)

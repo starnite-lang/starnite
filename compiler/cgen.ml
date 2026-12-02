@@ -2833,6 +2833,69 @@ and dps_tail fc cname params dst (e : texpr) : unit =
       pop fc
 
 and match_ ?tail fc t (s : texpr) arms : r =
+  let simple p = match p with TPVar _ | TPWild -> true | _ -> false in
+  let arm_of i = List.find_opt (fun (a : tarm) -> match a.pat with TPVariant (_, _, j, [ p ]) -> j = i && simple p | _ -> false) arms in
+  match s.e, arm_of 0, arm_of 1 with
+  | XTry a, Some ok_arm, Some err_arm
+    when List.length arms = 2 && List.for_all (fun (a : tarm) -> a.guard = None) arms ->
+      match_try ?tail fc t s.ty a ok_arm err_arm
+  | _ -> match_general ?tail fc t s arms
+
+(* `match try e:` with an arm for Ok and one for Err, each binding a name or nothing: the arms are
+   reached from the call's own success and failure, with no Result made between them, which for a
+   Result that is boxed would be an allocation for every call. The value or the error is held by
+   its arm and released at the end of it, as the field of the Result would have been. *)
+and match_try ?tail fc t rty (a : texpr) (ok_arm : tarm) (err_arm : tarm) : r =
+  let st = fc.st in
+  let t = if tail <> None then TUnit else t in
+  let ok_t, err_t = match repr rty with TNamed ("Result", [ o; e ]) -> (o, e) | _ -> assert false in
+  let has_value = match repr t with TUnit | TNever -> false | _ -> true in
+  let res = fresh st "_r" and ev = fresh st "_te" and lbl = fresh st "try_fail" and endl = fresh st "match_end" in
+  if has_value then line fc "%s %s;" (ct fc t) res;
+  line fc "StnError %s;" ev;
+  let arm_body (arm : tarm) name ty =
+    push fc FScope;
+    if rc fc ty then own_in fc name ty;
+    (match arm.pat with
+     | TPVariant (_, _, _, [ TPVar var ]) -> bind_pattern fc [ (name, var, ts fc ty) ]
+     | _ -> ());
+    note fc (arm.body.l, "this arm");
+    u_scan fc ~deep:false (Some arm.body);
+    (match tail with
+     | Some emit -> emit arm.body
+     | None -> if has_value then assign_into fc res arm.body t else discard fc arm.body);
+    pop fc;
+    line fc "goto %s;" endl in
+  line fc "{";
+  fc.ind <- fc.ind + 1;
+  push fc (FTry (lbl, ev));
+  push fc FStmt;
+  let x = expr fc a in
+  let v = tmp fc ok_t (own fc x ok_t) in
+  pop fc;
+  fc.frames <- List.tl fc.frames;
+  arm_body ok_arm v ok_t;
+  fc.ind <- fc.ind - 1;
+  line fc "}";
+  line fc "%s:;" lbl;
+  line fc "{";
+  fc.ind <- fc.ind + 1;
+  let payload =
+    match repr err_t with
+    | TErr _ -> ev
+    | _ ->
+        ignore (err_id st err_t);
+        let p = tmp fc err_t (dup_expr st err_t (err_val st err_t ev)) in
+        line fc "stn_error_drop(%s);" ev;
+        p
+  in
+  arm_body err_arm payload err_t;
+  fc.ind <- fc.ind - 1;
+  line fc "}";
+  line fc "%s:;" endl;
+  { c = (if has_value then res else "0"); owned = has_value }
+
+and match_general ?tail fc t (s : texpr) arms : r =
   let st = fc.st in
   let t = if tail <> None then TUnit else t in
   (* The arms bind borrowed views into the scrutinee, so it must outlive the match even
@@ -5641,12 +5704,18 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let held = hold_str fc (b 0) (arg 1).a in
       let n = tmp fc (TInt IInt) (expr fc (arg 1).a).c in
       let s = sref fc held in owned (Printf.sprintf "stn_str_repeat(%s, %s, %s)" s n la)
-  | "parse_int@Str" | "parse_float@Str" ->
+  | "to_radix_in@Int" -> let x = b 0 in let r = b 1 in owned (Printf.sprintf "stn_int_to_radix(%s, %s)" x r)
+  | "fixed_text@Int" -> let x = b 0 in let d = b 1 in let ng = b 2 in owned (Printf.sprintf "stn_fixed_text(%s, %s, %s)" x d ng)
+  | "parse_int@Str" | "parse_float@Str" | "parse_radix_in@Str" ->
       let s = sref fc (b 0) in
-      let is_int = name = "parse_int@Str" in
+      let is_int = name <> "parse_float@Str" in
+      let call = match name with
+        | "parse_int@Str" -> Printf.sprintf "stn_parse_int(%s, &" s
+        | "parse_radix_in@Str" -> Printf.sprintf "stn_parse_radix(%s, %s, &" s (b 1)
+        | _ -> Printf.sprintf "stn_parse_float(%s, &" s in
       let out = fresh st "_v" in
       line fc "%s %s;" (if is_int then "int64_t" else "double") out;
-      let rcv = tmp fc (TInt IInt) (Printf.sprintf "%s(%s, &%s)" (if is_int then "stn_parse_int" else "stn_parse_float") s out) in
+      let rcv = tmp fc (TInt IInt) (Printf.sprintf "%s%s)" call out) in
       let pe = TNamed ("ParseError", []) in
       ignore (err_id st pe);
       line fc "if (%s) {" rcv;

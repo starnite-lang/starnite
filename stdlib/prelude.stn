@@ -571,46 +571,15 @@ fn pad_right*(s: Str, width: Int, fill: Char) -> Str:
 fn to_radix*(n: Int, radix: Int) -> Str:
     if radix < 2 or radix > 36:
         return unreachable("a radix is from 2 to 36")
-    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    # worked on the negative side, which holds the smallest Int too: the place of the first digit
-    # is found, and the digits are then written from it down
-    let m = if n < 0: n else: -n
-    var place = 1
-    while m / place <= -radix:
-        place = place * radix
-    var out = if n < 0: "-" else: ""
-    while place > 0:
-        let d = -((m / place) % radix)
-        out += digits[d..d + 1]
-        place = place / radix
-    out
+    to_radix_in(n, radix)
 
 # The number `s` writes in the given radix, 2 to 36, with an optional sign; letters of either case.
-# A digit outside the radix, nothing to read, or a number too large for an Int is an error.
+# A digit outside the radix, nothing to read, or a number too large for an Int is an error, the
+# first of them met from the left.
 fn parse_radix*(s: Str, radix: Int) -> Int ! ParseError:
     if radix < 2 or radix > 36:
         return unreachable("a radix is from 2 to 36")
-    var neg = false
-    var body = s
-    if starts_with(s, "-"):
-        neg = true
-        body = s[1..len(s)]
-    else:
-        if starts_with(s, "+"):
-            body = s[1..len(s)]
-    if len(body) == 0:
-        fail(InvalidNumber(s))
-    # gathered on the negative side, which holds the smallest Int too
-    var m = 0
-    let floor = -9223372036854775807 - 1
-    for c in chars(body):
-        let Some(d) = digit_value(c, radix) else fail(InvalidNumber(s))
-        if m < (floor + d) / radix:
-            fail(OutOfRange(s))
-        m = m * radix - d
-    if not neg and m == floor:
-        fail(OutOfRange(s))
-    if neg: m else: -m
+    parse_radix_in(s, radix)
 
 # `x` with `digits` places after the point, rounded half away from zero. A value too large to be
 # written so, or one that is not a number, is written as it shows.
@@ -626,15 +595,12 @@ fn fixed*(x: Float, digits: Int) -> Str:
     if not (a < 9.0e18):
         return f"{x}"
     let r = Int(floor(a))
-    var p = 1
-    i = 0
-    while i < digits:
-        p = p * 10
-        i += 1
-    let sign = if x < 0.0 and r != 0: "-" else: ""
-    if digits == 0:
-        return f"{sign}{r}"
-    f"{sign}{r / p}." + pad_left(f"{r % p}", digits, '0')
+    fixed_text(r, digits, x < 0.0 and r != 0)
+
+# built into the runtime: the digits written from the last, into one string
+fn to_radix_in(n: Int, radix: Int) -> Str
+fn parse_radix_in(s: Str, radix: Int) -> Int ! ParseError
+fn fixed_text(r: Int, digits: Int, negative: Bool) -> Str
 
 # ---- more on arrays ----
 fn is_empty*[T](xs: Array[T]) -> Bool:

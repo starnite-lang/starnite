@@ -688,7 +688,10 @@ static inline uint8_t stn_str_ends_with(const StnStr* s, const StnStr* p) {
     return n <= m && memcmp(stn_str_ptr(s) + (m - n), stn_str_ptr(p), (size_t)n) == 0;
 }
 StnStr  stn_str_repeat(const StnStr* s, int64_t n, const char* file, int line, int col);
-int     stn_parse_int(const StnStr* s, int64_t* out);   /* 0 ok, 1 invalid, 2 out of range */
+int     stn_parse_int(const StnStr* s, int64_t* out);
+int     stn_parse_radix(const StnStr* s, int64_t radix, int64_t* out);
+StnStr  stn_int_to_radix(int64_t n, int64_t radix);
+StnStr  stn_fixed_text(int64_t r, int64_t digits, uint8_t negative);   /* 0 ok, 1 invalid, 2 out of range */
 int     stn_parse_float(const StnStr* s, double* out);  /* 0 ok, 1 invalid */
 void    stn_check_char(int64_t c, const char* file, int line, int col);
 /* The character that starts at byte *i of the n bytes at p, with *i moved past it: what

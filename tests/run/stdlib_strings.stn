@@ -24,6 +24,64 @@ fn count_slowly(s: Str, sub: Str) -> Int:
         start = at + len(sub)
     n
 
+# the Starnite ways the runtime's replaced, to check them against
+fn to_radix_slowly(n: Int, radix: Int) -> Str:
+    if n == 0:
+        return "0"
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    var out: Array[Str] = []
+    var m = if n < 0: n else: -n
+    while m != 0:
+        let d = -(m % radix)
+        out.push(digits[d..d + 1])
+        m = m / radix
+    if n < 0:
+        out.push("-")
+    reverse(mut out)
+    join(out, "")
+
+fn parse_radix_slowly(s: Str, radix: Int) -> Int ! ParseError:
+    var neg = false
+    var body = s
+    if starts_with(s, "-"):
+        neg = true
+        body = s[1..len(s)]
+    else:
+        if starts_with(s, "+"):
+            body = s[1..len(s)]
+    if len(body) == 0:
+        fail(InvalidNumber(s))
+    var m = 0
+    let floor = -9223372036854775807 - 1
+    for c in chars(body):
+        let Some(d) = digit_value(c, radix) else fail(InvalidNumber(s))
+        if m < (floor + d) / radix:
+            fail(OutOfRange(s))
+        m = m * radix - d
+    if not neg and m == floor:
+        fail(OutOfRange(s))
+    if neg: m else: -m
+
+fn fixed_slowly(x: Float, digits: Int) -> Str:
+    var scale = 1.0
+    var i = 0
+    while i < digits:
+        scale = scale * 10.0
+        i += 1
+    let a = abs(x) * scale + 0.5
+    if not (a < 9.0e18):
+        return f"{x}"
+    let r = Int(floor(a))
+    var p = 1
+    i = 0
+    while i < digits:
+        p = p * 10
+        i += 1
+    let sign = if x < 0.0 and r != 0: "-" else: ""
+    if digits == 0:
+        return f"{sign}{r}"
+    f"{sign}{r / p}." + pad_left(f"{r % p}", digits, '0')
+
 fn main() ! io:
     # characters
     print(f"{is_digit('7')} {is_digit('x')} {is_alpha('q')} {is_alpha('é')} {is_alnum('Z')} {is_alnum('_')}")
@@ -99,3 +157,41 @@ fn main() ! io:
                     same = false
         trial += 1
     print(f"{same} {replace("aaaaa", "aa", "b")} {count("aaaaa", "aa")}")
+    # numbers as text against the ways they were written before, at every radix and many values
+    var numbers_agree = true
+    let edge = [0, 1, -1, 35, -36, 255, 9223372036854775807, -9223372036854775807 - 1, 1000000007, -4611686018427387904]
+    var radix = 2
+    while radix <= 36:
+        var v = 17
+        var k = 0
+        while k < 60:
+            v = v *% 6364136223846793005 +% 1442695040888963407
+            var xs = [v, v / 1000, v % 100000]
+            extend(mut xs, edge)
+            for x in xs:
+                let text = to_radix(x, radix)
+                if text != to_radix_slowly(x, radix):
+                    numbers_agree = false
+                if try parse_radix(text, radix) != try parse_radix_slowly(text, radix):
+                    numbers_agree = false
+            k += 1
+        for bad in ["", "-", "+", "+-1", "1z", "Z9", "é", "99999999999999999999999999999999999999999z", "-9223372036854775809", "9223372036854775808", "-0", "+7", "zz", "ZZ"]:
+            if try parse_radix(bad, radix) != try parse_radix_slowly(bad, radix):
+                numbers_agree = false
+        radix += 1
+    var j = -3000
+    while j < 3000:
+        let x = Float(j) * 0.0137 + Float(j % 7) * 1.0e-9
+        var dg = 0
+        while dg <= 6:
+            if fixed(x, dg) != fixed_slowly(x, dg):
+                numbers_agree = false
+            dg += 1
+        j += 1
+    for x in [0.0, -0.0, 0.5, -0.5, 1.5, 2.5, 9.995, 123456789.987654321, 1.0e17, -1.0e17, 8.9e18, 1.0e300]:
+        var dg = 0
+        while dg <= 18:
+            if fixed(x, dg) != fixed_slowly(x, dg):
+                numbers_agree = false
+            dg += 1
+    print(f"{numbers_agree}")

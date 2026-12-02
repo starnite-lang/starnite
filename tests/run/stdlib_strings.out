@@ -23,4 +23,5 @@ Err(invalid number '12') Err(invalid number '') Err(invalid number '-')
 1e+300 -7.1
 true ABC@[`{XYZé abc@[`{xyzÉ
 true bba 2
+true
 exit 0

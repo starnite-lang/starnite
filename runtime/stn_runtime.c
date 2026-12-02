@@ -2158,6 +2158,75 @@ StnStr stn_str_repeat(const StnStr* s, int64_t n, const char* file, int line, in
     return r;
 }
 
+/* `n` in the given radix, 2 to 36, with lower-case letters for 10 and up. A division by a number
+   known only when the program runs costs tens of cycles, so a power of two is taken apart with
+   shifts, ten is divided by as a constant, which the compiler turns into a multiplication, and any
+   other radix with 32-bit divisions once the number fits in 32 bits. */
+StnStr stn_int_to_radix(int64_t n, int64_t radix) {
+    static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    char buf[72];
+    char* p = buf + sizeof buf;
+    uint64_t u = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
+    if ((radix & (radix - 1)) == 0) {
+        unsigned shift = (unsigned)__builtin_ctzll((uint64_t)radix);
+        uint64_t mask = (uint64_t)radix - 1;
+        do { *--p = digits[u & mask]; u >>= shift; } while (u != 0);
+    } else if (radix == 10) {
+        do { *--p = (char)('0' + u % 10); u /= 10; } while (u != 0);
+    } else {
+        uint64_t r = (uint64_t)radix;
+        while (u > UINT32_MAX) { *--p = digits[u % r]; u /= r; }
+        uint32_t v = (uint32_t)u, r32 = (uint32_t)radix;
+        do { *--p = digits[v % r32]; v /= r32; } while (v != 0);
+    }
+    if (n < 0) *--p = '-';
+    return stn_str_new(p, (int64_t)(buf + sizeof buf - p));
+}
+
+/* The number `s` writes in the given radix, 2 to 36, with an optional sign: 0, or 1 when a byte is
+   not a digit of the radix or there is none, or 2 when the number is too large, whichever is met
+   first from the left. Gathered on the negative side, as the prelude's description says. */
+int stn_parse_radix(const StnStr* s, int64_t radix, int64_t* out) {
+    int64_t n, i = 0;
+    const char* t = stn_str_span(s, &n);
+    int neg = 0;
+    if (n > 0 && t[0] == '-') { neg = 1; i = 1; }
+    else if (n > 0 && t[0] == '+') i = 1;
+    if (i == n) return 1;
+    int64_t m = 0;
+    for (; i < n; i++) {
+        unsigned c = (unsigned char)t[i], d;
+        if (c - '0' < 10) d = c - '0';
+        else if (c - 'a' < 26) d = c - 'a' + 10;
+        else if (c - 'A' < 26) d = c - 'A' + 10;
+        else return 1;
+        if ((int64_t)d >= radix) return 1;
+        /* m * radix - d below the smallest Int, without a division */
+        int64_t t;
+        if (__builtin_mul_overflow(m, radix, &t) || __builtin_sub_overflow(t, (int64_t)d, &m)) return 2;
+    }
+    if (!neg && m == INT64_MIN) return 2;
+    *out = neg ? m : -m;
+    return 0;
+}
+
+/* `r`, a count of units of 10^-digits, written with the point `digits` places from the right, a
+   minus sign before it when `negative` */
+StnStr stn_fixed_text(int64_t r, int64_t digits, uint8_t negative) {
+    char buf[48];
+    char* p = buf + sizeof buf;
+    uint64_t v = (uint64_t)r;
+    int64_t k = 0;
+    do {
+        if (k == digits && digits > 0) *--p = '.';
+        *--p = (char)('0' + v % 10);
+        v /= 10;
+        k++;
+    } while (v != 0 || k <= digits);
+    if (negative) *--p = '-';
+    return stn_str_new(p, (int64_t)(buf + sizeof buf - p));
+}
+
 int stn_parse_int(const StnStr* s, int64_t* out) {
     int64_t i = 0, n;
     const char* text = stn_str_span(s, &n);
