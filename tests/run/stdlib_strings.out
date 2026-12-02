@@ -21,4 +21,5 @@ Err(invalid number '12') Err(invalid number '') Err(invalid number '-')
 -9223372036854775808 Err(number out of range '9223372036854775808') Err(number out of range '99999999999999999999')
 3.14 3 -3 0.00 0.125 1.0000
 1e+300 -7.1
+true ABC@[`{XYZé abc@[`{xyzÉ
 exit 0

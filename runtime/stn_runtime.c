@@ -1939,21 +1939,41 @@ StnStr stn_str_trim(const StnStr* s) {
     return stn_str_new(d + lo, hi - lo);
 }
 
+/* The ASCII letters of eight bytes from `lo` to `lo + 25` in the other case, the rest as they are.
+   Each byte is cut to seven bits before anything is added to it, so no sum carries into the next
+   byte: the eighth bit of a byte then says whether it is at least `lo`, or at least `lo + 26`, and
+   a byte of a character outside ASCII, whose own eighth bit is set, is left out. The same in any
+   byte order, since nothing crosses from one byte to another. */
+static inline uint64_t stn_case8(uint64_t x, unsigned lo) {
+    const uint64_t ones = 0x0101010101010101ULL, high = 0x8080808080808080ULL;
+    uint64_t seven = x & ~high;
+    uint64_t from_lo = seven + (0x80 - lo) * ones;
+    uint64_t past_hi = seven + (0x80 - (lo + 26)) * ones;
+    uint64_t letter = from_lo & ~past_hi & ~x & high;
+    return x ^ (letter >> 2);
+}
+
 /* the string with its ASCII letters in one case; other bytes, those of every other character among
    them, are copied as they are. A string with nothing to change is kept, not copied. */
 StnStr stn_str_case(const StnStr* s, int upper) {
     int64_t n;
     const char* d = stn_str_span(s, &n);
-    const char lo = upper ? 'a' : 'A';
+    const unsigned lo = upper ? 'a' : 'A';
     int64_t i = 0;
-    while (i < n && (unsigned char)(d[i] - lo) >= 26) i++;
+    while (i < n && (unsigned char)((unsigned char)d[i] - lo) >= 26) i++;
     if (i == n) return stn_str_dup(*s);
     StnStr r;
     char* o = stn_str_start(&r, n);
     memcpy(o, d, (size_t)i);
+    for (; i + 8 <= n; i += 8) {
+        uint64_t x;
+        memcpy(&x, d + i, 8);
+        x = stn_case8(x, lo);
+        memcpy(o + i, &x, 8);
+    }
     for (; i < n; i++) {
-        char c = d[i];
-        o[i] = (unsigned char)(c - lo) < 26 ? (char)(c ^ 32) : c;
+        unsigned char c = (unsigned char)d[i];
+        o[i] = (char)((unsigned char)(c - lo) < 26 ? c ^ 32 : c);
     }
     return r;
 }

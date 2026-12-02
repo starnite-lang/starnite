@@ -28,3 +28,24 @@ fn main() ! io:
     print(f"{parse_radix("-9223372036854775808", 10)} {try parse_radix("9223372036854775808", 10)} {try parse_radix("99999999999999999999", 10)}")
     print(f"{fixed(3.14159, 2)} {fixed(2.5, 0)} {fixed(-2.5, 0)} {fixed(-0.001, 2)} {fixed(0.125, 3)} {fixed(1.0, 4)}")
     print(f"{fixed(1.0e300, 2)} {fixed(-7.05, 1)}")
+    # every ASCII character, and characters of two, three and four bytes, at each place in a word of
+    # eight bytes: case mapping in the runtime, eight bytes at a time, against one character at a time
+    var all = ""
+    var code = 1
+    while code < 128:
+        all += Char(code)
+        code += 1
+    all += "éÀ✓𝄞ÿzZ@[`{"
+    var agree = true
+    var off = 0
+    while off < 9:
+        let s = repeat("q", off) + all + all
+        var up = ""
+        var down = ""
+        for c in chars(s):
+            up += to_upper(c)
+            down += to_lower(c)
+        if to_upper(s) != up or to_lower(s) != down:
+            agree = false
+        off += 1
+    print(f"{agree} {to_upper("abc@[`{xyzé")} {to_lower("ABC@[`{XYZÉ")}")
