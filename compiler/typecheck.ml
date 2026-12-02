@@ -1847,6 +1847,20 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
    type says, decides nothing either. Of those that fit, the program's are taken before the
    prelude's (pick_overload). When the choice still cannot be made, the error is the one the
    argument gave. *)
+(* What [f] gives, with everything it did to the context and to type variables undone, whether it
+   succeeds or fails (as probe_type does): the choice of an overload tries arguments against
+   candidates it may then reject, and a variable bound on the way would stay bound otherwise. A
+   type in what is kept is resolved before the undoing. *)
+and tentatively : 'a. fctx -> (unit -> 'a) -> ('a, exn) result =
+  fun c f ->
+  let snap = snapshot c in
+  let mark = open_speculation () in
+  let r = (try Ok (f ()) with Syntax.Error _ as e -> Error e) in
+  undo_speculation mark;
+  close_speculation ();
+  restore c snap;
+  r
+
 and choose_overload c l n (cands : string list) (args : Syntax.arg list) : string =
   let k = List.length args in
   let quiet f = try Some (f ()) with Error _ -> None in
@@ -1859,14 +1873,15 @@ and choose_overload c l n (cands : string list) (args : Syntax.arg list) : strin
       (* a function of no parameters is matched by a call of none *)
       if args = [] && (Hashtbl.find c.tb.fns u).sparams = [] then Some (u, (TUnit, None)) else None) cands in
   (* the choice as it was made before: by the type of the argument written first, alone *)
+  (* the type of an argument alone, resolved, and nothing it did kept *)
+  let alone (a : Syntax.arg) = tentatively c (fun () -> let te = infer c a.aexpr in { te with ty = zonk te.ty }) in
   let by_first pool =
     match args with
     | [] -> pick_overload ~nargs:k c l n pool None
     | a :: _ -> (
-        let snap = snapshot c in
-        match infer c a.aexpr with
-        | te -> restore c snap; pick_overload ~nargs:k c l n pool (Some te)
-        | exception (Error _ as e) -> restore c snap; (try pick_overload ~nargs:k c l n pool None with Error _ -> raise e)) in
+        match alone a with
+        | Ok te -> pick_overload ~nargs:k c l n pool (Some te)
+        | Error e -> (try pick_overload ~nargs:k c l n pool None with Error _ -> raise e)) in
   match viable with
   (* no function can take these arguments: the one meant is chosen as before, and the call then
      says what is wrong with them (a missing argument, one too many) *)
@@ -1879,10 +1894,7 @@ and choose_overload c l n (cands : string list) (args : Syntax.arg list) : strin
         match List.assoc_opt a.aloc !tried with
         | Some r -> r
         | None ->
-            let snap = snapshot c in
-            let r = match infer c a.aexpr with
-              | te -> restore c snap; (Some te, None)
-              | exception (Error _ as e) -> restore c snap; (None, Some e) in
+            let r = match alone a with Ok te -> (Some te, None) | Error e -> (None, Some e) in
             tried := (a.aloc, r) :: !tried;
             r in
       (* An argument fits a parameter of a type with no type parameter when it checks against that
@@ -1891,11 +1903,8 @@ and choose_overload c l n (cands : string list) (args : Syntax.arg list) : strin
       let fits (_, (pt, a)) =
         match a with
         | None -> true
-        | Some a when not (has_tparam pt) -> (
-            let snap = snapshot c in
-            match check c a.aexpr pt with
-            | _ -> restore c snap; true
-            | exception Error _ -> restore c snap; false)
+        | Some a when not (has_tparam pt) ->
+            (match tentatively c (fun () -> ignore (check c a.aexpr pt)) with Ok () -> true | Error _ -> false)
         | Some a -> (
             match fst (probe a) with
             | None -> true
