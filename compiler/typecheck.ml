@@ -3830,13 +3830,41 @@ let expand_impls tb (mods : (string * Syntax.file) list) : (string * Syntax.file
    function or an iterator, say. *)
 let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
   let written : (string, loc) Hashtbl.t = Hashtbl.create 16 in
-  let covers : (string, [ `Every | `Exact of ty | `Unknown ] list) Hashtbl.t = Hashtbl.create 16 in
+  let scratch : impl_info list ref = ref [] in
   let declined : (string, loc) Hashtbl.t = Hashtbl.create 4 in
   let asked : (ty * loc) list ref = ref [] in
   Hashtbl.reset no_show_because;
+  (* the header of every impl written, as the checker will register it, so that the trait solver
+     can be asked what a type holds: the bodies are not needed for that *)
+  let derived_trait m (im : Syntax.impl_def) =
+    im.isugar = SScope
+    && (match in_module tb m (fun () -> try find_trait tb (String.concat "." im.itrait) with Error _ -> Absent) with
+        | Found (("Show" | "Eq" | "Hash"), _) -> true
+        | _ -> false) in
+  let collect_header m (it : item) =
+    match it with
+    | IImpl im when im.isugar <> SNot && not (derived_trait m im) -> (
+        in_module tb m (fun () ->
+            try
+              match find_trait tb (String.concat "." im.itrait) with
+              | Found (trn, info) ->
+                  let tps0 = List.map (fun g -> g.gname) im.igenerics in
+                  let fty = conv_ty tb tps0 None im.ifor in
+                  let tps = tparams_of tb im.igenerics (Some fty) in
+                  let targs = List.map (conv_ty tb tps0 (Some fty)) im.itargs in
+                  let targs = if targs = [] then List.map (fun _ -> fty) info.trparams else targs in
+                  scratch := !scratch @ [ { itparams = tps; itrait_ = trn; itargs_ = targs; ifor_ = fty; imethods_ = []; iloc_ = im.iloc } ]
+              | _ -> ()
+            with Error _ -> ()))
+    | _ -> () in
   List.iter
     (fun (m, (f : Syntax.file)) ->
       in_module tb m (fun () ->
+          List.iter
+            (function
+              | IImpl _ as it -> collect_header m it
+              | _ -> ())
+            f.items;
           List.iter
             (function
               | IImpl ({ isugar = SNot; _ } as im) -> (
@@ -3862,25 +3890,8 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
                   | Found ("Show", _) -> (
                       let gens = List.map (fun (g : gparam) -> g.gname) im.igenerics in
                       match repr (conv_ty tb gens None im.ifor) with
-                      | TNamed (n, args) as whole ->
-                          Hashtbl.replace written n im.iloc;
-                          (* What the impl covers. One for every form of the type, `impl[T: Show] Show
-                             for Wrap[T]`, covers a form whose arguments can be shown. One for a single
-                             form, `impl Show for Wrap[Int]`, covers that form. Any other, with a bound
-                             of another trait or an argument that is neither, covers what cannot be told
-                             here, and is taken to cover nothing: a type that holds such a form is left
-                             without Show and not given an impl that may not check. *)
-                          let only_show (g : gparam) =
-                            List.for_all (function
-                                | TyPath (path, [], _) -> (match find_trait tb (String.concat "." path) with Found ("Show", _) -> true | _ -> false)
-                                | _ -> false) g.gbounds in
-                          let params = List.filter_map (fun a -> match repr a with TParam p when List.mem p gens -> Some p | _ -> None) args in
-                          let distinct = List.length (List.sort_uniq compare params) = List.length args in
-                          let form =
-                            if gens = [] then `Exact whole
-                            else if distinct && List.for_all only_show im.igenerics then `Every
-                            else `Unknown in
-                          Hashtbl.replace covers n (form :: (match Hashtbl.find_opt covers n with Some l -> l | None -> []))
+                      | TNamed (n, _) ->
+                          Hashtbl.replace written n im.iloc
                       | _ -> ()
                       | exception Error _ -> ())
                   | _ -> ())
@@ -3918,22 +3929,25 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
           f.items)
     mods;
   ignore patterns_can_name;
-  let rec showable (t : ty) =
-    match repr t with
-    | TInt _ | TFloat | TF32 | TBool | TChar | TStr | TUnit | TDur | TBytes | TParam _ -> true
-    | TArray e -> showable e
-    | TTuple ts -> List.for_all showable ts
-    | TAny ("Show", _) -> true
-    | TNamed ("Iter", _) -> false
-    | TNamed (n, args) as whole ->
-        (Hashtbl.mem live n && List.for_all showable args)
-        || List.exists
-             (function
-               | `Every -> List.for_all showable args
-               | `Exact w -> ty_equal w whole
-               | `Unknown -> false)
-             (match Hashtbl.find_opt covers n with Some l -> l | None -> [])
-    | _ -> false in
+  (* What each candidate would be given: the impl the program would have, as the checker sees it.
+     Whether a type can be shown is then what the checker answers when asked, of the impls written
+     and of these, with the bounds of each looked into as a call would. *)
+  let syn : (string, impl_info) Hashtbl.t = Hashtbl.create 16 in
+  Hashtbl.iter
+    (fun k (m, (td : Syntax.type_def)) ->
+      in_module tb m (fun () ->
+          try
+            let l = td.tloc in
+            let gens = List.map (fun (g : gparam) -> { g with gbounds = g.gbounds @ [ TyPath ([ "core!Show" ], [], l) ] }) td.tgenerics in
+            let names = List.map (fun (g : gparam) -> g.gname) gens in
+            let fty = conv_ty tb names None (TyPath ([ td.tname ], List.map (fun n -> TyPath ([ n ], [], l)) names, l)) in
+            Hashtbl.replace syn k { itparams = tparams_of tb gens (Some fty); itrait_ = "Show"; itargs_ = [ fty ]; ifor_ = fty; imethods_ = []; iloc_ = l }
+          with Error _ -> Hashtbl.remove live k))
+    (Hashtbl.copy live);
+  let rtab () =
+    { rimpls = !scratch @ Hashtbl.fold (fun k im acc -> if Hashtbl.mem live k then im :: acc else acc) syn [];
+      rdecls = tb.decls } in
+  let shown ?(bounds = []) t = find_impl (rtab ()) ~bounds "Show" [] t <> None in
   let fields k =
     match (Hashtbl.find tb.decls k).dbody with
     | DStruct fs -> List.map (fun fi -> (fi.fname_, fi.fty)) fs
@@ -3944,7 +3958,8 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
     changed := false;
     Hashtbl.iter
       (fun k _ ->
-        match List.find_opt (fun (_, ft) -> not (showable ft)) (fields k) with
+        let bounds = (Hashtbl.find syn k).itparams in
+        match List.find_opt (fun (_, ft) -> not (shown ~bounds ft)) (fields k) with
         | Some (fname, ft) ->
             Hashtbl.remove live k;
             Hashtbl.replace no_show_because k
@@ -3957,12 +3972,12 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
      field's is, so that `Wrap[Str]: Show` is not taken for true because Wrap[Int] has an impl. *)
   List.iter
     (fun ((whole : ty), l) ->
-      if not (showable whole) then begin
+      if not (shown whole) then begin
         let n = match repr whole with TNamed (n, _) -> n | _ -> "" in
         err "E0204" l "%s cannot be given Show without an impl%s" (show_ty whole)
           (match Hashtbl.find_opt no_show_because n with
            | Some why -> ": " ^ why
-           | None when Hashtbl.mem covers n -> ": the impls of Show written for it are for other forms of it, or under bounds that are not looked into here"
+           | None when Hashtbl.mem written n -> ": the impls of Show written for it do not cover that form of it"
            | None -> ": it is not a struct or a data type of the program that can be read by a pattern")
       end)
     (List.rev !asked);

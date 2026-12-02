@@ -1,0 +1,17 @@
+# expect: E0204 17:14
+trait Named:
+    fn name(x: Self) -> Str
+
+type Pet = struct(n: Str)
+Pet: Named = fn(x): x.n
+
+type Tag[T] = struct(inner: T)
+
+impl[T: Named] Show for Tag[T]:
+    fn show(self: Self) -> Str:
+        f"<{self.inner.name()}>"
+
+type Post = struct(tag: Tag[Int])
+
+fn main() ! io:
+    print(f"{Post(Tag(1))}")
