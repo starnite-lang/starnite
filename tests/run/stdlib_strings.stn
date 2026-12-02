@@ -1,0 +1,30 @@
+# The string and character functions of the prelude (section 20.1).
+fn main() ! io:
+    # characters
+    print(f"{is_digit('7')} {is_digit('x')} {is_alpha('q')} {is_alpha('é')} {is_alnum('Z')} {is_alnum('_')}")
+    print(f"{is_space(' ')} {is_space('\t')} {is_space('a')} {is_upper('A')} {is_lower('A')}")
+    print(f"{to_upper('a')}{to_lower('B')}{to_upper('é')}{to_upper('1')}")
+    print(f"{digit_value('7', 10)} {digit_value('f', 16)} {digit_value('F', 16)} {digit_value('g', 16)} {digit_value('9', 8)}")
+    # trimming, case
+    print(f"[{trim_start("  \t hi  ")}] [{trim_end("  hi \n ")}] [{trim_start("   ")}] [{trim_end("")}]")
+    print(f"{to_upper("Grüße, world 42")} {to_lower("ÀBC Déf")}")
+    print(f"{is_empty("")} {is_empty(" ")}")
+    # replacing, counting, searching
+    print(replace("a-b-c", "-", "+"))
+    print(replace("aaaa", "aa", "b"))
+    print(replace("no match", "xyz", "!"))
+    print(replace("ünïcödé", "ö", "o"))
+    print(f"{count("banana", "an")} {count("aaaa", "aa")} {count("", "x")}")
+    print(f"{rfind("banana", "an")} {rfind("banana", "x")} {rfind("abc", "")} {find("banana", "an")}")
+    print(f"{strip_prefix("v1.2", "v")} {strip_prefix("1.2", "v")} {strip_suffix("file.txt", ".txt")} {strip_suffix("file", ".txt")}")
+    # widths
+    print(f"{char_count("héllo ✓")} {len("héllo ✓")}")
+    print(f"[{pad_left("7", 3, '0')}] [{pad_right("ab", 5, '.')}] [{pad_left("long", 2, ' ')}] [{pad_left("é", 3, '·')}]")
+    # numbers as text
+    print(f"{to_radix(255, 16)} {to_radix(-10, 2)} {to_radix(0, 7)} {to_radix(35, 36)}")
+    print(to_radix(-9223372036854775807 - 1, 16))
+    print(f"{parse_radix("ff", 16)} {parse_radix("-101", 2)} {parse_radix("+Z", 36)}")
+    print(f"{try parse_radix("12", 2)} {try parse_radix("", 10)} {try parse_radix("-", 10)}")
+    print(f"{parse_radix("-9223372036854775808", 10)} {try parse_radix("9223372036854775808", 10)} {try parse_radix("99999999999999999999", 10)}")
+    print(f"{fixed(3.14159, 2)} {fixed(2.5, 0)} {fixed(-2.5, 0)} {fixed(-0.001, 2)} {fixed(0.125, 3)} {fixed(1.0, 4)}")
+    print(f"{fixed(1.0e300, 2)} {fixed(-7.05, 1)}")

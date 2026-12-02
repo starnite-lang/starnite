@@ -443,3 +443,575 @@ fn all*[T](take it: Iter[T], f: fn(T) -> Bool) -> Bool:
         if not f(x):
             return false
     true
+
+# ---- characters ----
+# The classes and cases are those of ASCII: a letter outside it is neither upper nor lower case,
+# and is left as it is by to_upper and to_lower.
+fn is_digit*(c: Char) -> Bool:
+    c >= '0' and c <= '9'
+
+fn is_upper*(c: Char) -> Bool:
+    c >= 'A' and c <= 'Z'
+
+fn is_lower*(c: Char) -> Bool:
+    c >= 'a' and c <= 'z'
+
+fn is_alpha*(c: Char) -> Bool:
+    is_upper(c) or is_lower(c)
+
+fn is_alnum*(c: Char) -> Bool:
+    is_alpha(c) or is_digit(c)
+
+# a space, a tab, a newline, a carriage return, a vertical tab or a form feed
+fn is_space*(c: Char) -> Bool:
+    c == ' ' or c == '\t' or c == '\n' or c == '\r' or Int(c) == 11 or Int(c) == 12
+
+fn to_upper*(c: Char) -> Char:
+    if is_lower(c): Char(Int(c) - 32) else: c
+
+fn to_lower*(c: Char) -> Char:
+    if is_upper(c): Char(Int(c) + 32) else: c
+
+# the value of a digit in the given radix, 2 to 36, letters of either case standing for 10 and up
+fn digit_value*(c: Char, radix: Int) -> Int?:
+    let v = if is_digit(c): Int(c) - 48 else: if is_lower(c): Int(c) - 87 else: if is_upper(c): Int(c) - 55 else: 99
+    if v < radix: Some(v) else: None
+
+# ---- more strings ----
+fn is_empty*(s: Str) -> Bool:
+    len(s) == 0
+
+# the string with white space taken off its start, or off its end
+fn trim_start*(s: Str) -> Str:
+    let n = len(s)
+    var i = 0
+    while i < n and is_space_byte(byte_at_or_end(s, i)):
+        i += 1
+    s[i..n]
+
+fn trim_end*(s: Str) -> Str:
+    var j = len(s)
+    while j > 0 and is_space_byte(byte_at_or_end(s, j - 1)):
+        j -= 1
+    s[0..j]
+
+fn is_space_byte(b: Int) -> Bool:
+    b == 32 or (b >= 9 and b <= 13)
+
+fn to_upper*(s: Str) -> Str:
+    var out = ""
+    for c in chars(s):
+        out += to_upper(c)
+    out
+
+fn to_lower*(s: Str) -> Str:
+    var out = ""
+    for c in chars(s):
+        out += to_lower(c)
+    out
+
+# every `from` in `s`, left to right and not overlapping, given as `to`. An empty `from` traps, as
+# a separator does in split: it stands everywhere.
+fn replace*(s: Str, from: Str, to: Str) -> Str:
+    if len(from) == 0:
+        return unreachable("replace of an empty string")
+    var out = ""
+    var start = 0
+    while true:
+        let at = find_or_end(s, from, start)
+        if at < 0:
+            break
+        out += s[start..at]
+        out += to
+        start = at + len(from)
+    out += s[start..len(s)]
+    out
+
+# how many times `sub` stands in `s`, not overlapping; an empty `sub` traps
+fn count*(s: Str, sub: Str) -> Int:
+    if len(sub) == 0:
+        return unreachable("count of an empty string")
+    var n = 0
+    var start = 0
+    while true:
+        let at = find_or_end(s, sub, start)
+        if at < 0:
+            break
+        n += 1
+        start = at + len(sub)
+    n
+
+# the byte offset of the last `sub` in `s`
+fn rfind*(s: Str, sub: Str) -> Int?:
+    var last = -1
+    var start = 0
+    while true:
+        let at = find_or_end(s, sub, start)
+        if at < 0:
+            break
+        last = at
+        start = at + 1
+        if start > len(s):
+            break
+    if last < 0: None else: Some(last)
+
+# what follows `prefix` when `s` starts with it, and what comes before `suffix` when it ends with it
+fn strip_prefix*(s: Str, prefix: Str) -> Str?:
+    if starts_with(s, prefix): Some(s[len(prefix)..len(s)]) else: None
+
+fn strip_suffix*(s: Str, suffix: Str) -> Str?:
+    if ends_with(s, suffix): Some(s[0..len(s) - len(suffix)]) else: None
+
+# the number of characters in `s`, where len counts its bytes
+fn char_count*(s: Str) -> Int:
+    var n = 0
+    for _ in chars(s):
+        n += 1
+    n
+
+# `s` made `width` characters wide with `fill` before it, or after it; a longer `s` is left whole
+fn pad_left*(s: Str, width: Int, fill: Char) -> Str:
+    var out = ""
+    var n = char_count(s)
+    while n < width:
+        out += fill
+        n += 1
+    out += s
+    out
+
+fn pad_right*(s: Str, width: Int, fill: Char) -> Str:
+    var out = s
+    var n = char_count(s)
+    while n < width:
+        out += fill
+        n += 1
+    out
+
+# ---- numbers as text ----
+# `n` written in the given radix, 2 to 36, with lower-case letters for 10 and up
+fn to_radix*(n: Int, radix: Int) -> Str:
+    if radix < 2 or radix > 36:
+        return unreachable("a radix is from 2 to 36")
+    if n == 0:
+        return "0"
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    var out: Array[Str] = []
+    # worked on the negative side, which holds the smallest Int too
+    var m = if n < 0: n else: -n
+    while m != 0:
+        let d = -(m % radix)
+        out.push(digits[d..d + 1])
+        m = m / radix
+    if n < 0:
+        out.push("-")
+    reverse(mut out)
+    join(out, "")
+
+# The number `s` writes in the given radix, 2 to 36, with an optional sign; letters of either case.
+# A digit outside the radix, nothing to read, or a number too large for an Int is an error.
+fn parse_radix*(s: Str, radix: Int) -> Int ! ParseError:
+    if radix < 2 or radix > 36:
+        return unreachable("a radix is from 2 to 36")
+    var neg = false
+    var body = s
+    if starts_with(s, "-"):
+        neg = true
+        body = s[1..len(s)]
+    else:
+        if starts_with(s, "+"):
+            body = s[1..len(s)]
+    if len(body) == 0:
+        fail(InvalidNumber(s))
+    # gathered on the negative side, which holds the smallest Int too
+    var m = 0
+    let floor = -9223372036854775807 - 1
+    for c in chars(body):
+        let Some(d) = digit_value(c, radix) else fail(InvalidNumber(s))
+        if m < (floor + d) / radix:
+            fail(OutOfRange(s))
+        m = m * radix - d
+    if not neg and m == floor:
+        fail(OutOfRange(s))
+    if neg: m else: -m
+
+# `x` with `digits` places after the point, rounded half away from zero. A value too large to be
+# written so, or one that is not a number, is written as it shows.
+fn fixed*(x: Float, digits: Int) -> Str:
+    if digits < 0 or digits > 18:
+        return unreachable("fixed takes from 0 to 18 digits")
+    var scale = 1.0
+    var i = 0
+    while i < digits:
+        scale = scale * 10.0
+        i += 1
+    let a = abs(x) * scale + 0.5
+    if not (a < 9.0e18):
+        return f"{x}"
+    let r = Int(floor(a))
+    var p = 1
+    i = 0
+    while i < digits:
+        p = p * 10
+        i += 1
+    let sign = if x < 0.0 and r != 0: "-" else: ""
+    if digits == 0:
+        return f"{sign}{r}"
+    f"{sign}{r / p}." + pad_left(f"{r % p}", digits, '0')
+
+# ---- more on arrays ----
+fn is_empty*[T](xs: Array[T]) -> Bool:
+    len(xs) == 0
+
+fn first*[T](xs: Array[T]) -> T?:
+    if len(xs) == 0: None else: Some(xs[0])
+
+fn last*[T](xs: Array[T]) -> T?:
+    if len(xs) == 0: None else: Some(xs[len(xs) - 1])
+
+# the position of the first element equal to `x`
+fn index_of*[T: Eq](xs: Array[T], x: T) -> Int?:
+    var i = 0
+    while i < len(xs):
+        if xs[i] == x:
+            return Some(i)
+        i += 1
+    None
+
+# The position of `x` in an array sorted in rising order, found by halving; when it is not there,
+# None. Of several equal to it, any one may be found.
+fn binary_search*[T: Ord](xs: Array[T], x: T) -> Int?:
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi:
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] < x:
+            lo = mid + 1
+        else:
+            if x < xs[mid]:
+                hi = mid
+            else:
+                return Some(mid)
+    None
+
+# where `x` would go in a sorted array to keep it sorted: after every element less than it
+fn lower_bound*[T: Ord](xs: Array[T], x: T) -> Int:
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi:
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    lo
+
+# The array sorted by an order the caller gives: `before(a, b)` says that `a` goes before `b`.
+# Stable, as sort is: elements neither goes before keep their order.
+fn sort_by*[T](mut xs: Array[T], before: fn(T, T) -> Bool):
+    let n = len(xs)
+    if n < 2:
+        return
+    if n <= 16:
+        var i = 1
+        while i < n:
+            let x = xs[i]
+            var j = i
+            while j > 0 and before(x, xs[j - 1]):
+                xs[j] = xs[j - 1]
+                j -= 1
+            xs[j] = x
+            i += 1
+        return
+    let mid = n / 2
+    var left = xs[0..mid]
+    var right = xs[mid..n]
+    sort_by(mut left, before)
+    sort_by(mut right, before)
+    var i = 0
+    var j = 0
+    var k = 0
+    while i < len(left) and j < len(right):
+        if before(right[j], left[i]):
+            xs[k] = right[j]
+            j += 1
+        else:
+            xs[k] = left[i]
+            i += 1
+        k += 1
+    while i < len(left):
+        xs[k] = left[i]
+        i += 1
+        k += 1
+    while j < len(right):
+        xs[k] = right[j]
+        j += 1
+        k += 1
+
+# the array sorted by what `key` gives of each element, which is worked out once for each
+fn sort_by_key*[T, K: Ord](mut xs: Array[T], key: fn(T) -> K):
+    var keyed: Array[(K, Int)] = []
+    var i = 0
+    for x in xs:
+        keyed.push((key(x), i))
+        i += 1
+    sort_by(mut keyed, fn(a, b): a.0 < b.0)
+    let was = copy(xs)
+    i = 0
+    for (_, at) in keyed:
+        xs[i] = was[at]
+        i += 1
+
+# a sorted copy, and a copy in the other order, leaving the array as it was
+fn sorted*[T: Ord](xs: Array[T]) -> Array[T]:
+    var out = copy(xs)
+    sort(mut out)
+    out
+
+fn reversed*[T](xs: Array[T]) -> Array[T]:
+    var out = copy(xs)
+    reverse(mut out)
+    out
+
+# elements equal to the one before them taken out, so that a sorted array keeps one of each
+fn dedup*[T: Eq](mut xs: Array[T]):
+    let n = len(xs)
+    if n < 2:
+        return
+    var k = 1
+    var i = 1
+    while i < n:
+        if not (xs[i] == xs[k - 1]):
+            xs[k] = xs[i]
+            k += 1
+        i += 1
+    while len(xs) > k:
+        pop(mut xs)
+
+# the elements added up, starting from the type's default: 0 for the numbers
+fn sum*[T: Add[T] + Default](xs: Array[T]) -> T:
+    var total: T = Default.default()
+    for x in xs:
+        total = total + x
+    total
+
+# the least and the greatest element; the first of several equal ones
+fn min_of*[T: Ord](xs: Array[T]) -> T?:
+    if len(xs) == 0:
+        return None
+    var best = xs[0]
+    for x in xs:
+        if x < best:
+            best = x
+    Some(best)
+
+fn max_of*[T: Ord](xs: Array[T]) -> T?:
+    if len(xs) == 0:
+        return None
+    var best = xs[0]
+    for x in xs:
+        if x > best:
+            best = x
+    Some(best)
+
+# an array of what `f` gives of each element, and one of the elements `keep` says yes to: for
+# an iterator, map and filter above do the same as the values are asked for
+fn map*[T, U](xs: Array[T], f: fn(T) -> U) -> Array[U]:
+    var out: Array[U] = []
+    for x in xs:
+        out.push(f(x))
+    out
+
+fn filter*[T](xs: Array[T], keep: fn(T) -> Bool) -> Array[T]:
+    var out: Array[T] = []
+    for x in xs:
+        if keep(x):
+            out.push(x)
+    out
+
+fn any*[T](xs: Array[T], f: fn(T) -> Bool) -> Bool:
+    for x in xs:
+        if f(x):
+            return true
+    false
+
+fn all*[T](xs: Array[T], f: fn(T) -> Bool) -> Bool:
+    for x in xs:
+        if not f(x):
+            return false
+    true
+
+# how many elements `f` says yes to
+fn count*[T](xs: Array[T], f: fn(T) -> Bool) -> Int:
+    var n = 0
+    for x in xs:
+        if f(x):
+            n += 1
+    n
+
+# ---- more on options and results ----
+fn map*[T, U](o: T?, f: fn(T) -> U) -> U?:
+    match o:
+        Some(v) -> Some(f(v))
+        None -> None
+
+fn and_then*[T, U](o: T?, f: fn(T) -> U?) -> U?:
+    match o:
+        Some(v) -> f(v)
+        None -> None
+
+# the value, or what `f` gives when there is none: `f` is called only then
+fn or_else*[T](o: T?, f: fn() -> T) -> T:
+    match o:
+        Some(v) -> v
+        None -> f()
+
+# the value, or a trap that says `msg`
+fn expect*[T](o: T?, msg: Str) -> T:
+    match o:
+        Some(v) -> v
+        None -> unreachable(msg)
+
+fn ok_or*[T, E](o: T?, e: E) -> Result[T, E]:
+    match o:
+        Some(v) -> Ok(v)
+        None -> Err(e)
+
+fn is_err*[T, E](r: Result[T, E]) -> Bool:
+    match r:
+        Ok(_) -> false
+        Err(_) -> true
+
+fn ok*[T, E](r: Result[T, E]) -> T?:
+    match r:
+        Ok(v) -> Some(v)
+        Err(_) -> None
+
+fn err*[T, E](r: Result[T, E]) -> E?:
+    match r:
+        Ok(_) -> None
+        Err(e) -> Some(e)
+
+fn map*[T, E, U](r: Result[T, E], f: fn(T) -> U) -> Result[U, E]:
+    match r:
+        Ok(v) -> Ok(f(v))
+        Err(e) -> Err(e)
+
+fn map_err*[T, E, F](r: Result[T, E], f: fn(E) -> F) -> Result[T, F]:
+    match r:
+        Ok(v) -> Ok(v)
+        Err(e) -> Err(f(e))
+
+fn and_then*[T, E, U](r: Result[T, E], f: fn(T) -> Result[U, E]) -> Result[U, E]:
+    match r:
+        Ok(v) -> f(v)
+        Err(e) -> Err(e)
+
+fn unwrap*[T, E](r: Result[T, E]) -> T:
+    match r:
+        Ok(v) -> v
+        Err(_) -> unreachable("unwrap of Err")
+
+fn expect*[T, E](r: Result[T, E], msg: Str) -> T:
+    match r:
+        Ok(v) -> v
+        Err(_) -> unreachable(msg)
+
+# ---- more on maps and sets ----
+# the keys, the values and the entries, in the order they were put in
+fn keys*[K, V](m: Map[K, V]) -> Array[K]:
+    var out: Array[K] = []
+    for (k, _) in m:
+        out.push(k)
+    out
+
+fn values*[K, V](m: Map[K, V]) -> Array[V]:
+    var out: Array[V] = []
+    for (_, v) in m:
+        out.push(v)
+    out
+
+fn entries*[K, V](m: Map[K, V]) -> Array[(K, V)]:
+    var out: Array[(K, V)] = []
+    for (k, v) in m:
+        out.push((k, v))
+    out
+
+fn get_or*[K: Hash + Eq, V](m: Map[K, V], k: K, default: V) -> V:
+    match get(m, k):
+        Some(v) -> v
+        None -> default
+
+fn is_empty*[K, V](m: Map[K, V]) -> Bool:
+    len(m) == 0
+
+fn is_empty*[K](s: Set[K]) -> Bool:
+    len(s) == 0
+
+fn items*[K](s: Set[K]) -> Array[K]:
+    var out: Array[K] = []
+    for k in s:
+        out.push(k)
+    out
+
+# ---- a queue open at both ends ----
+# Two arrays, the front one kept reversed, so that each end is the end of an array. When one end
+# is asked for and its array is empty, half of the other is moved across, so that taking from
+# either end costs a constant amount of work over many calls.
+type Deque*[T] = struct(front: Array[T], back: Array[T])
+
+fn deque*[T]() -> Deque[T]:
+    Deque([], [])
+
+fn len*[T](q: Deque[T]) -> Int:
+    len(q.front) + len(q.back)
+
+fn is_empty*[T](q: Deque[T]) -> Bool:
+    len(q.front) == 0 and len(q.back) == 0
+
+fn push_back*[T](mut q: Deque[T], take x: T):
+    q.back.push(x)
+
+fn push_front*[T](mut q: Deque[T], take x: T):
+    q.front.push(x)
+
+fn pop_back*[T](mut q: Deque[T]) -> T?:
+    if len(q.back) == 0:
+        balance(mut q.front, mut q.back)
+    pop(mut q.back)
+
+fn pop_front*[T](mut q: Deque[T]) -> T?:
+    if len(q.front) == 0:
+        balance(mut q.back, mut q.front)
+    pop(mut q.front)
+
+# the element at each end, left in place
+fn peek_front*[T](q: Deque[T]) -> T?:
+    if len(q.front) > 0: Some(q.front[len(q.front) - 1]) else: first(q.back)
+
+fn peek_back*[T](q: Deque[T]) -> T?:
+    if len(q.back) > 0: Some(q.back[len(q.back) - 1]) else: first(q.front)
+
+# the elements from front to back
+fn items*[T](q: Deque[T]) -> Array[T]:
+    var out = reversed(q.front)
+    extend(mut out, q.back)
+    out
+
+# Half of `from`, rounded up, the half nearest the end `into` stands for, moved to `into` (which is
+# empty): the two arrays are in opposite orders, so what is moved is turned round.
+fn balance[T](mut from: Array[T], mut into: Array[T]):
+    let n = len(from)
+    if n == 0:
+        return
+    # the elements below `cut` are the ones nearest the other end: they become into's, turned
+    # round. At least one is moved, so that a single element can be taken from either end.
+    let cut = (n + 1) / 2
+    var i = cut - 1
+    var moved: Array[T] = []
+    while i >= 0:
+        moved.push(from[i])
+        i -= 1
+    let rest = from[cut..n]
+    clear(mut from)
+    extend(mut from, rest)
+    extend(mut into, moved)
