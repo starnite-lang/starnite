@@ -3941,7 +3941,7 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
             let gens = List.map (fun (g : gparam) -> { g with gbounds = g.gbounds @ [ TyPath ([ "core!Show" ], [], l) ] }) td.tgenerics in
             let names = List.map (fun (g : gparam) -> g.gname) gens in
             let fty = conv_ty tb names None (TyPath ([ td.tname ], List.map (fun n -> TyPath ([ n ], [], l)) names, l)) in
-            Hashtbl.replace syn k { itparams = tparams_of tb gens (Some fty); itrait_ = "Show"; itargs_ = [ fty ]; ifor_ = fty; imethods_ = []; iloc_ = l }
+            Hashtbl.replace syn k { itparams = tparams_of tb gens (Some fty); itrait_ = "Show"; itargs_ = []; ifor_ = fty; imethods_ = []; iloc_ = l }
           with Error _ -> Hashtbl.remove live k))
     (Hashtbl.copy live);
   let rtab () =
@@ -3972,7 +3972,14 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
      field's is, so that `Wrap[Str]: Show` is not taken for true because Wrap[Int] has an impl. *)
   List.iter
     (fun ((whole : ty), l) ->
-      if not (shown whole) then begin
+      (* the parameters of the form are the ones the impl would be bounded by Show on *)
+      let rec params t = match repr t with
+        | TParam p -> [ p ]
+        | TNamed (_, xs) | TTuple xs -> List.concat_map params xs
+        | TArray e -> params e
+        | _ -> [] in
+      let bounds = List.map (fun p -> (p, [ ("Show", []) ])) (List.sort_uniq compare (params whole)) in
+      if not (shown ~bounds whole) then begin
         let n = match repr whole with TNamed (n, _) -> n | _ -> "" in
         err "E0204" l "%s cannot be given Show without an impl%s" (show_ty whole)
           (match Hashtbl.find_opt no_show_because n with
