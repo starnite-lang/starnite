@@ -59,7 +59,9 @@ let reason name =
   | "STN_PUSH" | "STN_PUSH_UNIQUE" | "stn_array_push" | "stn_array_extend" | "stn_array_insert" | "stn_array_reserve"
   | "stn_array_reserve_hint" -> "it can grow an array"
   | "stn_map_put" | "stn_map_slot_ref" | "stn_map_slot" -> "it can grow a map or set"
-  | "stn_array_new" | "stn_array_filled" | "stn_array_filled_i64" | "stn_array_slice" | "stn_array_order_i64" -> "it builds an array"
+  | "stn_array_new" | "stn_array_filled" | "stn_array_filled_i64" | "stn_array_slice" | "stn_array_order_i64" | "stn_array_apply_order" -> "it builds an array"
+  | "stn_array_hand_over" -> "it can grow an array"
+  | "stn_sort_buffer" -> "it makes a buffer for a sort"
   | "stn_map_new" | "stn_map_with_capacity" | "stn_set_union" | "stn_set_intersection" | "stn_set_difference" ->
       "it builds a map or set"
   | "stn_str_dup" | "STN_STR_DUP" -> "it keeps a string, which is copied if it is a view of another"

@@ -473,6 +473,8 @@ int64_t   stn_array_bsearch_i64(const StnArray* a, int64_t x);
 StnArray* stn_array_order_i64(const StnArray* keys, const StnElemOps* ops);
 void      stn_array_apply_order(StnArray** pa, StnArray* order, size_t size);
 void      stn_array_hand_over(StnArray** from, StnArray** into, int64_t cut);
+void*     stn_sort_buffer(size_t count, size_t size);
+void      stn_sort_buffer_free(void* p);
 int64_t   stn_array_count_true(const StnArray* a);
 int64_t   stn_array_sum_popped_i64(StnArray* a, int64_t count, int64_t sum,
                                   const char* file, int line, int col);

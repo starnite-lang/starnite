@@ -5784,33 +5784,27 @@ let sortby_helper st elt =
   if not (Hashtbl.mem st.defined name) then begin
     Hashtbl.replace st.defined name ();
     let c = cty st elt in
-    pr st.protos "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* code, StnError* err);\n" name c c;
-    pr st.helpers
-      "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* code, StnError* err) {\n\
-\x20 typedef uint8_t (*cmp_t)(StnClosure*, uint8_t*, StnError*, %s, %s);\n\
-\x20 cmp_t f = (cmp_t)code;\n\
-\x20 if (n <= 16) {\n\
-\x20   for (size_t i = 1; i < n; i++) {\n\
-\x20     %s x = a[i]; size_t j = i;\n\
-\x20     while (j > 0) { uint8_t r; if (f(clo, &r, err, x, a[j - 1])) { a[j] = x; return 1; } if (!r) break; a[j] = a[j - 1]; j--; }\n\
-\x20     a[j] = x;\n\
-\x20   }\n\
-\x20   return 0;\n\
-\x20 }\n\
-\x20 size_t mid = n / 2;\n\
-\x20 if (%s(a, mid, buf, clo, code, err) || %s(a + mid, n - mid, buf, clo, code, err)) return 1;\n\
-\x20 /* already in order: the last of the left is not after the first of the right */\n\
-\x20 { uint8_t r; if (f(clo, &r, err, a[mid], a[mid - 1])) return 1; if (!r) return 0; }\n\
-\x20 memcpy(buf, a, mid * sizeof(%s));\n\
-\x20 size_t i = 0, j = mid, k = 0;\n\
-\x20 while (i < mid && j < n) {\n\
-\x20   uint8_t r;\n\
-\x20   if (f(clo, &r, err, a[j], buf[i])) { memcpy(a + k, buf + i, (mid - i) * sizeof(%s)); return 1; }\n\
-\x20   if (r) a[k++] = a[j++]; else a[k++] = buf[i++];\n\
-\x20 }\n\
-\x20 memcpy(a + k, buf + i, (mid - i) * sizeof(%s));\n\
-\x20 return 0;\n\
-}\n" name c c c c c name name c c c
+    pr st.protos "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* before_code, StnError* err);\n" name c c;
+    (* the call is written as every call of a closure is, a cast of its code, which the checks of
+       section 9.6 read as a call through a pointer *)
+    let call x y = Printf.sprintf "((uint8_t (*)(StnClosure*, uint8_t*, StnError*, %s, %s))before_code)(clo, &r, err, %s, %s)" c c x y in
+    pr st.helpers "static uint8_t %s(%s* a, size_t n, %s* buf, StnClosure* clo, void* before_code, StnError* err) {\n" name c c;
+    pr st.helpers "  if (n <= 16) {\n";
+    pr st.helpers "    for (size_t i = 1; i < n; i++) {\n";
+    pr st.helpers "      %s x = a[i]; size_t j = i;\n" c;
+    pr st.helpers "      while (j > 0) { uint8_t r; if (%s) { a[j] = x; return 1; } if (!r) break; a[j] = a[j - 1]; j--; }\n" (call "x" "a[j - 1]");
+    pr st.helpers "      a[j] = x;\n    }\n    return 0;\n  }\n";
+    pr st.helpers "  size_t mid = n / 2;\n";
+    pr st.helpers "  if (%s(a, mid, buf, clo, before_code, err) || %s(a + mid, n - mid, buf, clo, before_code, err)) return 1;\n" name name;
+    pr st.helpers "  /* already in order: the first of the right is not before the last of the left */\n";
+    pr st.helpers "  { uint8_t r; if (%s) return 1; if (!r) return 0; }\n" (call "a[mid]" "a[mid - 1]");
+    pr st.helpers "  memcpy(buf, a, mid * sizeof(%s));\n" c;
+    pr st.helpers "  size_t i = 0, j = mid, k = 0;\n";
+    pr st.helpers "  while (i < mid && j < n) {\n";
+    pr st.helpers "    uint8_t r;\n";
+    pr st.helpers "    if (%s) { memcpy(a + k, buf + i, (mid - i) * sizeof(%s)); return 1; }\n" (call "a[j]" "buf[i]") c;
+    pr st.helpers "    if (r) a[k++] = a[j++]; else a[k++] = buf[i++];\n  }\n";
+    pr st.helpers "  memcpy(a + k, buf + i, (mid - i) * sizeof(%s));\n  return 0;\n}\n" c
   end;
   name
 
@@ -6043,11 +6037,10 @@ let compile_instance st cname uname tys =
     line fc "size_t _n = (size_t)(*%s)->len;" xs;
     line fc "if (_n > 1) {";
     line fc "  stn_array_make_unique(%s);" xs;
-    line fc "  %s* _buf = (%s*)malloc((_n / 2) * sizeof(%s));" c c c;
-    line fc "  if (!_buf) stn_trap(\"out of memory\", \"<runtime>\", 0, 0, \"could not allocate sort buffer\");";
+    line fc "  %s* _buf = (%s*)stn_sort_buffer(_n / 2, sizeof(%s));" c c c;
     line fc "  StnError _e;";
     line fc "  uint8_t _failed = %s((%s*)(*%s)->data, _n, _buf, %s, %s_code, &_e);" helper c xs before before;
-    line fc "  free(_buf);";
+    line fc "  stn_sort_buffer_free(_buf);";
     if can_fail then line fc "  if (_failed) { *_err = _e; return 1; }"
     else line fc "  if (_failed) stn_trap(\"unhandled failure\", __FILE__, __LINE__, 0, \"a failure reached a function that cannot fail\");";
     line fc "}";

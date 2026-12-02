@@ -949,6 +949,14 @@ static void stn_sort_i64s(int64_t* elements, size_t n) {
     free(scratch);
 }
 
+/* the buffer a generated sort puts elements aside in, and its release */
+void* stn_sort_buffer(size_t count, size_t size) {
+    void* p = malloc((count ? count : 1) * size);
+    if (!p) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate sort buffer");
+    return p;
+}
+void stn_sort_buffer_free(void* p) { free(p); }
+
 /* Half of one array of a Deque handed to the other, which is empty: the `cut` elements at the
    start of `from` go to the end of `into` in the other order, since the two arrays run in opposite
    directions, and the rest of `from` moves down to its start. Each element leaves one array and
