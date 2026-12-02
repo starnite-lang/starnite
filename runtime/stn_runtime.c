@@ -1016,35 +1016,50 @@ StnArray* stn_array_order_i64(const StnArray* keys, const StnElemOps* ops) {
 }
 
 /* The elements of an array put in the order given: `order[i]` is the position the element that
-   goes to i is at now. Each is moved once, as it is, along the cycles of the order; the array keeps
-   every element once, so no count changes. The order is the caller's to give up, and is used up
-   in following the cycles. One that is not an order of the positions is a fault of the caller. */
+   goes to i is at now. They are gathered, as they are, into a new block in that order, the element
+   a few places ahead asked of memory early, and the new block takes the old one's place, which is
+   freed without its elements being dropped: they are all in the new one, once each, so no count
+   changes. (Following the cycles of the order instead needs no second block, but waits on memory
+   at every element, and costs three times as long on a large array.) The order is the caller's to
+   give up. One that is not an order of the positions is a fault of the caller. */
 void stn_array_apply_order(StnArray** pa, StnArray* order, size_t size) {
     size_t n = (size_t)(*pa)->len;
     if ((size_t)order->len != n) stn_trap("invalid argument", "<runtime>", 0, 0, "an order of another length");
-    stn_array_make_unique(&order);
-    int64_t* at = (int64_t*)order->data;
+    const int64_t* at = (const int64_t*)order->data;
     if (n > 1) {
-        stn_array_make_unique(pa);
-        char* d = (*pa)->data;
-        unsigned char small[64];
-        unsigned char* hold = size <= sizeof small ? small : malloc(size);
-        if (!hold) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate a place to hold an element");
+        StnArray* old = *pa;
+        /* every position named once: checked before anything moves */
+        uint8_t* seen = calloc(n, 1);
+        if (!seen) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate a sort buffer");
         for (size_t i = 0; i < n; i++) {
-            if (at[i] == (int64_t)i) continue;
-            memcpy(hold, d + i * size, size);
-            size_t k = i;
-            for (;;) {
-                int64_t from = at[k];
-                if (from < 0 || (size_t)from >= n) stn_trap("invalid argument", "<runtime>", 0, 0, "an order with a position out of range");
-                at[k] = (int64_t)k;
-                if ((size_t)from == i) { memcpy(d + k * size, hold, size); break; }
-                if (at[from] == from) stn_trap("invalid argument", "<runtime>", 0, 0, "an order that names a position twice");
-                memcpy(d + k * size, d + (size_t)from * size, size);
-                k = (size_t)from;
-            }
+            int64_t from = at[i];
+            if (from < 0 || (size_t)from >= n || seen[from]) stn_trap("invalid argument", "<runtime>", 0, 0, "an order that is not one of the positions");
+            seen[from] = 1;
         }
-        if (hold != small) free(hold);
+        free(seen);
+        if (!stn_unique(old)) {
+            /* shared: the elements are copied, with their counts, into the new block */
+            StnArray* fresh = stn_array_new(old->ops, (int64_t)n);
+            for (size_t i = 0; i < n; i++) {
+                memcpy(fresh->data + i * size, old->data + (size_t)at[i] * size, size);
+                if (old->ops->dup) old->ops->dup(fresh->data + i * size);
+            }
+            fresh->len = (int64_t)n;
+            *pa = fresh;
+            stn_drop(old, stn_array_release);
+        } else {
+            StnArray* fresh = stn_array_new(old->ops, (int64_t)n);
+            const char* src = old->data;
+            char* dst = fresh->data;
+            for (size_t i = 0; i < n; i++) {
+                if (i + 16 < n) __builtin_prefetch(src + (size_t)at[i + 16] * size);
+                memcpy(dst + i * size, src + (size_t)at[i] * size, size);
+            }
+            fresh->len = (int64_t)n;
+            *pa = fresh;
+            old->len = 0;   /* its elements moved: nothing is dropped with it */
+            stn_drop(old, stn_array_release);
+        }
     }
     stn_drop(order, stn_array_release);
 }

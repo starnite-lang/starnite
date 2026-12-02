@@ -1,0 +1,97 @@
+# Sorting and the Deque with elements that are counted (section 20.1): the runtime moves them as
+# they are, so the debug build's check that every count is balanced at the end is part of the test.
+type Item = struct(name: Str, key: Int)
+type Stop = Stop(at: Int)
+
+impl Show for Stop:
+    fn show(s: Stop) -> Str:
+        match s:
+            Stop(at) -> f"stopped after {at} comparisons"
+
+# a stable sort the slow way, to check the others against
+fn insertion_by_key(xs: Array[Item]) -> Array[Item]:
+    var out: Array[Item] = []
+    for x in xs:
+        var i = len(out)
+        out.push(x)
+        while i > 0 and out[i - 1].key > x.key:
+            out[i] = out[i - 1]
+            i -= 1
+        out[i] = x
+    out
+
+fn names(xs: Array[Item]) -> Str:
+    join(map(xs, fn(x): x.name), ",")
+
+fn items(n: Int, seed: Int, spread: Int) -> Array[Item]:
+    var out: Array[Item] = []
+    var s = seed
+    var i = 0
+    while i < n:
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push(Item(f"item number {i} of {n}", (s / 7) % spread - spread / 2))
+        i += 1
+    out
+
+fn main() ! io:
+    var agree = true
+    for n in [0, 1, 2, 15, 16, 17, 33, 100, 1000]:
+        for spread in [1, 3, 1000, 4000000000000000000]:
+            let xs = items(n, n + spread % 97, spread)
+            let want = names(insertion_by_key(xs))
+            var a = copy(xs)
+            sort_by(mut a, fn(p, q): p.key < q.key)
+            var b = copy(xs)
+            sort_by_key(mut b, fn(p): p.key)
+            # keys that are strings take the order found in Starnite
+            var c = copy(xs)
+            sort_by_key(mut c, fn(p): f"{p.key + 5000000000000000000}")
+            if names(a) != want or names(b) != want:
+                agree = false
+            if spread < 1000000 and names(c) != names(insertion_by_key(map(xs, fn(p): Item(p.name, p.key + spread)))):
+                agree = false
+    print(f"{agree}")
+    # keys too far apart to share an Int with their positions
+    var wide: Array[Item] = []
+    for k in [9223372036854775807, -9223372036854775807 - 1, 0, 9223372036854775807, -1, -9223372036854775807 - 1, 5]:
+        wide.push(Item(f"k{len(wide)}", k))
+    sort_by_key(mut wide, fn(p): p.key)
+    print(names(wide))
+    # a comparison that fails part of the way: the array still holds each of its elements once
+    var xs = items(300, 5, 50)
+    let before = sorted(map(xs, fn(p): p.name))
+    var calls = 0
+    fn stops(p: Item, q: Item) -> Bool ! Stop:
+        calls += 1
+        if calls == 777:
+            fail(Stop(calls))
+        p.key < q.key
+    let r = try sort_by(mut xs, stops)
+    print(f"{r} {sorted(map(xs, fn(p): p.name)) == before} {len(xs)}")
+    # the queue with counted elements, against an array that does the same slowly
+    var model: Array[Str] = []
+    var q: Deque[Str] = deque()
+    var seed = 99
+    var same = true
+    var i = 0
+    while i < 4000:
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let op = (seed / 65536) % 4
+        let v = f"value {i}"
+        if op == 0:
+            push_back(mut q, v)
+            model.push(v)
+        else:
+            if op == 1:
+                push_front(mut q, v)
+                insert(mut model, 0, v)
+            else:
+                if op == 2:
+                    let want = if len(model) == 0: None else: Some(remove(mut model, 0))
+                    if pop_front(mut q) != want:
+                        same = false
+                else:
+                    if pop_back(mut q) != pop(mut model):
+                        same = false
+        i += 1
+    print(f"{same} {items(q) == model} {len(q)}")

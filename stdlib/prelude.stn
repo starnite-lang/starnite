@@ -650,68 +650,66 @@ fn lower_bound*[T: Ord](xs: Array[T], x: T) -> Int:
     lo
 
 # The array sorted by an order the caller gives: `before(a, b)` says that `a` goes before `b`.
-# Stable, as sort is: elements neither goes before keep their order.
+# Stable, as sort is: elements neither goes before keep their order. A merge sort: halves are sorted,
+# then merged unless already in order, the left half put aside in a buffer of half the length.
+# Both backends build it as it is written here, moving the elements as they are; when `before`
+# fails, what is put aside goes back, so that the array holds each of its elements once, in some
+# order, and the failure goes on.
 fn sort_by*[T](mut xs: Array[T], before: fn(T, T) -> Bool):
     let n = len(xs)
     if n < 2:
         return
-    if n <= 16:
-        insertion_sort_by(mut xs, 0, n, before)
-        return
-    # one copy to merge out of, made once: each level merges from one array into the other
-    var other = copy(xs)
-    sort_into(mut other, mut xs, 0, n, before)
+    var aside: Array[T] = []
+    sort_part(mut xs, mut aside, 0, n, before)
 
-# The elements of [lo, hi) of `into` sorted, with `from` holding the same ones on entry and used to
-# merge out of: its two halves are sorted into it first, with the roles of the two turned round.
-fn sort_into[T](mut from: Array[T], mut into: Array[T], lo: Int, hi: Int, before: fn(T, T) -> Bool):
-    if hi - lo <= 16:
-        insertion_sort_by(mut into, lo, hi, before)
+fn sort_part[T](mut xs: Array[T], mut aside: Array[T], lo: Int, n: Int, before: fn(T, T) -> Bool):
+    if n <= 16:
+        var i = 1
+        while i < n:
+            let x = xs[lo + i]
+            var j = i
+            while j > 0 and before(x, xs[lo + j - 1]):
+                xs[lo + j] = xs[lo + j - 1]
+                j -= 1
+            xs[lo + j] = x
+            i += 1
         return
-    let mid = lo + (hi - lo) / 2
-    sort_into(mut into, mut from, lo, mid, before)
-    sort_into(mut into, mut from, mid, hi, before)
-    var i = lo
+    let mid = n / 2
+    sort_part(mut xs, mut aside, lo, mid, before)
+    sort_part(mut xs, mut aside, lo + mid, n - mid, before)
+    if not before(xs[lo + mid], xs[lo + mid - 1]):
+        return
+    clear(mut aside)
+    extend(mut aside, xs[lo..lo + mid])
+    var i = 0
     var j = mid
-    var k = lo
-    # an element of the right half goes first only when it is before the left one: stable
-    while i < mid and j < hi:
-        if before(from[j], from[i]):
-            into[k] = from[j]
+    var k = 0
+    while i < mid and j < n:
+        if before(xs[lo + j], aside[i]):
+            xs[lo + k] = xs[lo + j]
             j += 1
         else:
-            into[k] = from[i]
+            xs[lo + k] = aside[i]
             i += 1
         k += 1
     while i < mid:
-        into[k] = from[i]
+        xs[lo + k] = aside[i]
         i += 1
         k += 1
-    while j < hi:
-        into[k] = from[j]
-        j += 1
-        k += 1
-
-fn insertion_sort_by[T](mut xs: Array[T], lo: Int, hi: Int, before: fn(T, T) -> Bool):
-    var i = lo + 1
-    while i < hi:
-        let x = xs[i]
-        var j = i
-        while j > lo and before(x, xs[j - 1]):
-            xs[j] = xs[j - 1]
-            j -= 1
-        xs[j] = x
-        i += 1
 
 # The array sorted by what `key` gives of each element, which is worked out once for each: the
 # order of the keys is found, then each element is moved once, to where it goes.
 fn sort_by_key*[T, K: Ord](mut xs: Array[T], key: fn(T) -> K):
     if len(xs) < 2:
         return
+    apply_order(mut xs, key_order(xs, key))
+
+# the order of the keys of the elements; the keys are let go when it is found
+fn key_order[T, K: Ord](xs: Array[T], key: fn(T) -> K) -> Array[Int]:
     var keys: Array[K] = []
     for x in xs:
         keys.push(key(x))
-    apply_order(mut xs, order_of(keys))
+    order_of(keys)
 
 # The positions of `keys` in the order that sorts them, those of equal keys in the order they had:
 # a merge sort of the positions. For Int keys the runtime's radix sort is used instead.
@@ -762,7 +760,7 @@ fn merge_positions[K: Ord](keys: Array[K], from: Array[Int], mut into: Array[Int
         lo = end
 
 # The elements put in the order given: `order[i]` is the position of the one that goes to i. Built
-# in: each element is moved once, along the cycles of the order.
+# in: each element is moved once, as it is, into a new block in that order.
 fn apply_order[T](mut xs: Array[T], take order: Array[Int])
 
 # a sorted copy, and a copy in the other order, leaving the array as it was

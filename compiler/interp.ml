@@ -319,6 +319,9 @@ and call_fn env (name : string) (targs : ty list) (args : value list) loc : valu
 (* A call of a user function with mut parameters: run it, then read back the
    final values of the mut parameters. *)
 and invoke env (tf : tfn) sub (vals : value list) : value * value list =
+  match tf.fsig.smodule, tf.fsig.sdisplay, vals with
+  | "core", "sort_by", [ VArr a; f ] -> sort_by_as_built env a f
+  | _ ->
   let env' = { env with vars = Hashtbl.create 16; sub } in
   List.iter2 (fun v a -> bind env' v a) tf.fparams vals;
   let outs () = List.map (fun (v : var) -> !(get_var env' v)) tf.fparams in
@@ -328,6 +331,57 @@ and invoke env (tf : tfn) sub (vals : value list) : value * value list =
   | r -> (r, outs ())
   | exception Return r -> (r, outs ())
   | exception (Failed _ as e) -> raise (Partial (outs (), e))
+
+(* The prelude's sort_by as the C backend builds it (cgen's sortby_helper), step for step, so that a
+   function `before` that prints, counts or fails sees the same calls in the same order: insertion
+   below seventeen elements; halves sorted, then merged unless already in order, with the left half
+   put aside and, when `before` fails, put back into the gap it leaves. *)
+and sort_by_as_built env (a : value array) (f : value) : value * value list =
+  let a = Array.copy a in
+  let n = Array.length a in
+  let buf = Array.make (max 1 (n / 2)) VUnit in
+  let before x y =
+    let r = match f with
+      | VClosure (lam, caps, sub) -> fst (invoke_closure env lam caps sub [ x; y ])
+      | VFn (name, tys) ->
+          let tf = Hashtbl.find env.prog.fns name in
+          fst (invoke env tf (List.combine (List.map fst tf.fsig.stparams) tys) [ x; y ])
+      | _ -> failwith "interp: sort_by of a non-function" in
+    match r with VBool b -> b | _ -> failwith "interp: sort_by: before gave no Bool" in
+  let failed e = raise (Partial ([ VArr a; f ], (match e with Partial (_, inner) -> inner | e -> e))) in
+  let rec go lo n =
+    if n <= 16 then
+      for i = 1 to n - 1 do
+        let x = a.(lo + i) in
+        let j = ref i in
+        (try
+           while !j > 0 do
+             let r = try before x a.(lo + !j - 1) with e -> a.(lo + !j) <- x; failed e in
+             if not r then raise Exit;
+             a.(lo + !j) <- a.(lo + !j - 1);
+             decr j
+           done
+         with Exit -> ());
+        a.(lo + !j) <- x
+      done
+    else begin
+      let mid = n / 2 in
+      go lo mid;
+      go (lo + mid) (n - mid);
+      let ordered = try not (before a.(lo + mid) a.(lo + mid - 1)) with e -> failed e in
+      if not ordered then begin
+        Array.blit a lo buf 0 mid;
+        let i = ref 0 and j = ref mid and k = ref 0 in
+        while !i < mid && !j < n do
+          let r = try before a.(lo + !j) buf.(!i) with e -> Array.blit buf !i a (lo + !k) (mid - !i); failed e in
+          if r then (a.(lo + !k) <- a.(lo + !j); incr j) else (a.(lo + !k) <- buf.(!i); incr i);
+          incr k
+        done;
+        Array.blit buf !i a (lo + !k) (mid - !i)
+      end
+    end in
+  if n > 1 then go 0 n;
+  (VUnit, [ VArr a; f ])
 
 and invoke_closure env (lam : lambda) caps sub (vals : value list) : value * value list =
   let env' = { env with vars = Hashtbl.create 16; sub } in
