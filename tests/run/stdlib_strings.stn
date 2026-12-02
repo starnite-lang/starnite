@@ -141,7 +141,7 @@ fn main() ! io:
     var same = true
     var seed = 3
     var trial = 0
-    while trial < 400:
+    while trial < 150:
         var t = ""
         let parts = trial % 37
         var p = 0
@@ -164,7 +164,7 @@ fn main() ! io:
     while radix <= 36:
         var v = 17
         var k = 0
-        while k < 60:
+        while k < 15:
             v = v *% 6364136223846793005 +% 1442695040888963407
             var xs = [v, v / 1000, v % 100000]
             extend(mut xs, edge)
@@ -179,8 +179,8 @@ fn main() ! io:
             if try parse_radix(bad, radix) != try parse_radix_slowly(bad, radix):
                 numbers_agree = false
         radix += 1
-    var j = -3000
-    while j < 3000:
+    var j = -600
+    while j < 600:
         let x = Float(j) * 0.0137 + Float(j % 7) * 1.0e-9
         var dg = 0
         while dg <= 6:

@@ -1838,29 +1838,69 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
   mk (XCall (callee, targs, convs)) ret l
 
 (* Pick an overload by the head of the first argument's type. *)
-(* The function a call by name means, of those with that name. Those that cannot take as many
-   arguments as the call has are left out first, so that a function of the program with a closure
-   for its first parameter is not made to wait on the type of that closure: only when more than one
-   is left is the first argument looked at alone, and a first argument that cannot be typed alone,
-   a closure whose parameters only its expected type says, then decides nothing. When the choice
-   still cannot be made, the error is the one the argument gave. *)
+(* The function a call by name means, of those with that name. Those whose parameters the arguments
+   cannot be matched to, by position and by name as match_args does it, are left out first, so that
+   a function of the program with a closure for its first parameter is not made to wait on the type
+   of that closure. When more than one is left, each is asked of the argument its own first
+   parameter is given, written first or named later, and one that takes it from its default says
+   nothing; an argument that cannot be typed alone, a closure whose parameters only its expected
+   type says, decides nothing either. Of those that fit, the program's are taken before the
+   prelude's (pick_overload). When the choice still cannot be made, the error is the one the
+   argument gave. *)
 and choose_overload c l n (cands : string list) (args : Syntax.arg list) : string =
   let k = List.length args in
-  let takes u =
+  let quiet f = try Some (f ()) with Error _ -> None in
+  let bound u =
     let sg = Hashtbl.find c.tb.fns u in
-    k <= List.length sg.sparams && k >= List.length (List.filter (fun (_, _, _, d) -> d = None) sg.sparams) in
-  let cands = match List.filter takes cands with [] -> cands | fit -> fit in
-  if List.length cands <= 1 then pick_overload ~nargs:k c l n cands None
-  else
-    match args with
-    | [] -> pick_overload ~nargs:k c l n cands None
-    | a :: _ -> (
-        let snap = snapshot c in
-        match infer c a.aexpr with
-        | te -> restore c snap; pick_overload ~nargs:k c l n cands (Some te)
-        | exception (Error _ as e) ->
-            restore c snap;
-            (try pick_overload ~nargs:k c l n cands None with Error _ -> raise e))
+    quiet (fun () -> match match_args c l sg.sparams args with
+        | (_, _, t, a, _) :: _ -> (t, a)
+        | [] -> raise (Error ("E0203", l, ""))) in
+  let viable = List.filter_map (fun u -> match bound u with Some b -> Some (u, b) | None ->
+      (* a function of no parameters is matched by a call of none *)
+      if args = [] && (Hashtbl.find c.tb.fns u).sparams = [] then Some (u, (TUnit, None)) else None) cands in
+  match viable with
+  | [] -> pick_overload ~nargs:k c l n cands None
+  | [ (u, _) ] -> u
+  | _ ->
+      (* the type of each argument, tried once, alone *)
+      let tried : (Syntax.loc * (texpr option * exn option)) list ref = ref [] in
+      let probe (a : Syntax.arg) =
+        match List.assoc_opt a.aloc !tried with
+        | Some r -> r
+        | None ->
+            let snap = snapshot c in
+            let r = match infer c a.aexpr with
+              | te -> restore c snap; (Some te, None)
+              | exception (Error _ as e) -> restore c snap; (None, Some e) in
+            tried := (a.aloc, r) :: !tried;
+            r in
+      let fits (_, (pt, a)) =
+        match a with
+        | None -> true
+        | Some a -> (
+            match fst (probe a) with
+            | None -> true
+            | Some te -> (match repr pt, repr te.ty with
+                | (TParam _ | TAny _), _ | _, TVar _ -> true
+                | _ -> head pt = head te.ty)) in
+      let fit = List.filter fits viable in
+      let core u = (Hashtbl.find c.tb.fns u).smodule = "core" in
+      let chosen = match List.partition (fun (u, _) -> not (core u)) fit with
+        | (own, _) when own <> [] -> own
+        | (_, prel) -> prel in
+      match chosen with
+      | [ (u, _) ] -> u
+      | _ ->
+          (* none fits, or more than one: decided, or refused with its message, as before, by the
+             argument written first; one that could not be typed alone gives its own error *)
+          let pool = List.map fst (if chosen = [] then viable else chosen) in
+          match args with
+          | [] -> pick_overload ~nargs:k c l n pool None
+          | a :: _ -> (
+              match probe a with
+              | Some te, _ -> pick_overload ~nargs:k c l n pool (Some te)
+              | None, Some e -> (try pick_overload ~nargs:k c l n pool None with Error _ -> raise e)
+              | None, None -> pick_overload ~nargs:k c l n pool None)
 
 and pick_overload ?nargs c l name (cands : string list) (first : texpr option) : string =
   (* A function of the program hides the prelude's of its name wherever it can take the call: the
