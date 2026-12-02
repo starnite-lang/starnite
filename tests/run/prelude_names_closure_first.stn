@@ -1,0 +1,14 @@
+# A function of the program whose first parameter is a closure, named as one of the prelude's is
+# (count, first): the call is not made to type the closure alone before the function is chosen,
+# so the closure takes its parameter types from the program's function (section 20.1).
+fn count(f: fn(Int) -> Int) -> Int:
+    f(1)
+
+fn first[T](f: fn(T) -> T) -> Str:
+    "the program's first"
+
+fn main() ! io:
+    print(f"{count(fn(x): x + 1)}")
+    print(f"{first[Int](fn(x): x * 3)}")
+    # the prelude's still, where the program's cannot take the call
+    print(f"{count("banana", "an")} {first([4, 5])}")

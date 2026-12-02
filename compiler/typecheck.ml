@@ -1838,6 +1838,30 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
   mk (XCall (callee, targs, convs)) ret l
 
 (* Pick an overload by the head of the first argument's type. *)
+(* The function a call by name means, of those with that name. Those that cannot take as many
+   arguments as the call has are left out first, so that a function of the program with a closure
+   for its first parameter is not made to wait on the type of that closure: only when more than one
+   is left is the first argument looked at alone, and a first argument that cannot be typed alone,
+   a closure whose parameters only its expected type says, then decides nothing. When the choice
+   still cannot be made, the error is the one the argument gave. *)
+and choose_overload c l n (cands : string list) (args : Syntax.arg list) : string =
+  let k = List.length args in
+  let takes u =
+    let sg = Hashtbl.find c.tb.fns u in
+    k <= List.length sg.sparams && k >= List.length (List.filter (fun (_, _, _, d) -> d = None) sg.sparams) in
+  let cands = match List.filter takes cands with [] -> cands | fit -> fit in
+  if List.length cands <= 1 then pick_overload ~nargs:k c l n cands None
+  else
+    match args with
+    | [] -> pick_overload ~nargs:k c l n cands None
+    | a :: _ -> (
+        let snap = snapshot c in
+        match infer c a.aexpr with
+        | te -> restore c snap; pick_overload ~nargs:k c l n cands (Some te)
+        | exception (Error _ as e) ->
+            restore c snap;
+            (try pick_overload ~nargs:k c l n cands None with Error _ -> raise e))
+
 and pick_overload ?nargs c l name (cands : string list) (first : texpr option) : string =
   (* A function of the program hides the prelude's of its name wherever it can take the call: the
      number of arguments is one it takes, and its first parameter is of the type of the first
@@ -1944,15 +1968,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let _, (tn, idx) = Option.get (found_opt (find_variant c.tb n)) in
       construct_variant c l tn idx n args exp
   | Name n when lookup c n = None && lookup_fns c n <> [] ->
-      let cands = lookup_fns c n in
-      let first =
-        if List.length cands > 1 then
-          match args with
-          | a :: _ -> let snap = snapshot c in (match infer c a.aexpr with te -> restore c snap; Some te | exception (Error _ as e) -> restore c snap; raise e)
-          | [] -> None
-        else None
-      in
-      let u = pick_overload ~nargs:(List.length args) c l n cands first in
+      let u = choose_overload c l n (lookup_fns c n) args in
       call_sig c l u ~receiver:None args exp
   | Bracket (b, bargs) when (match (norm_qual c b).d with Name n -> lookup c n = None && lookup_fns c n <> [] | _ -> false) ->
       (* a generic function with its type arguments written: first[Int](xs) *)
@@ -1962,12 +1978,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let cands =
         match List.filter (fun u -> List.length (Hashtbl.find c.tb.fns u).stparams >= List.length tys) cands with [] -> cands | fit -> fit
       in
-      let first =
-        if List.length cands > 1 then
-          (match args with a :: _ -> let snap = snapshot c in let te = infer c a.aexpr in restore c snap; Some te | [] -> None)
-        else None
-      in
-      let u = pick_overload ~nargs:(List.length args) c l n cands first in
+      let u = choose_overload c l n cands args in
       call_sig c l u ~receiver:None ~explicit:tys args exp
   | Bracket (b, bargs)
     when (match (norm_qual c b).d with
