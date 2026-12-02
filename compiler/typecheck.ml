@@ -1858,8 +1858,19 @@ and choose_overload c l n (cands : string list) (args : Syntax.arg list) : strin
   let viable = List.filter_map (fun u -> match bound u with Some b -> Some (u, b) | None ->
       (* a function of no parameters is matched by a call of none *)
       if args = [] && (Hashtbl.find c.tb.fns u).sparams = [] then Some (u, (TUnit, None)) else None) cands in
+  (* the choice as it was made before: by the type of the argument written first, alone *)
+  let by_first pool =
+    match args with
+    | [] -> pick_overload ~nargs:k c l n pool None
+    | a :: _ -> (
+        let snap = snapshot c in
+        match infer c a.aexpr with
+        | te -> restore c snap; pick_overload ~nargs:k c l n pool (Some te)
+        | exception (Error _ as e) -> restore c snap; (try pick_overload ~nargs:k c l n pool None with Error _ -> raise e)) in
   match viable with
-  | [] -> pick_overload ~nargs:k c l n cands None
+  (* no function can take these arguments: the one meant is chosen as before, and the call then
+     says what is wrong with them (a missing argument, one too many) *)
+  | [] -> by_first cands
   | [ (u, _) ] -> u
   | _ ->
       (* the type of each argument, tried once, alone *)
@@ -1874,9 +1885,17 @@ and choose_overload c l n (cands : string list) (args : Syntax.arg list) : strin
               | exception (Error _ as e) -> restore c snap; (None, Some e) in
             tried := (a.aloc, r) :: !tried;
             r in
+      (* An argument fits a parameter of a type with no type parameter when it checks against that
+         type, as the call would check it, then undone: a literal 4 fits an I32, and a closure a
+         function type. Against a type with type parameters, the argument's own type is asked. *)
       let fits (_, (pt, a)) =
         match a with
         | None -> true
+        | Some a when not (has_tparam pt) -> (
+            let snap = snapshot c in
+            match check c a.aexpr pt with
+            | _ -> restore c snap; true
+            | exception Error _ -> restore c snap; false)
         | Some a -> (
             match fst (probe a) with
             | None -> true
@@ -1893,14 +1912,7 @@ and choose_overload c l n (cands : string list) (args : Syntax.arg list) : strin
       | _ ->
           (* none fits, or more than one: decided, or refused with its message, as before, by the
              argument written first; one that could not be typed alone gives its own error *)
-          let pool = List.map fst (if chosen = [] then viable else chosen) in
-          match args with
-          | [] -> pick_overload ~nargs:k c l n pool None
-          | a :: _ -> (
-              match probe a with
-              | Some te, _ -> pick_overload ~nargs:k c l n pool (Some te)
-              | None, Some e -> (try pick_overload ~nargs:k c l n pool None with Error _ -> raise e)
-              | None, None -> pick_overload ~nargs:k c l n pool None)
+          by_first (List.map fst (if chosen = [] then viable else chosen))
 
 and pick_overload ?nargs c l name (cands : string list) (first : texpr option) : string =
   (* A function of the program hides the prelude's of its name wherever it can take the call: the

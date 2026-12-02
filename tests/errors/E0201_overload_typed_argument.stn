@@ -1,0 +1,9 @@
+# expect: E0201 9:14
+# an argument whose type is written is not made to fit the program's function: no count takes an Int
+fn count(n: I32, s: Str) -> Int:
+    Int(n) + len(s)
+
+fn main() ! io:
+    let n: Int = 4
+    print(f"{count("x", "y")}")
+    print(f"{count(n, "abc")}")
