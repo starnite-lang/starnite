@@ -1861,7 +1861,7 @@ and tentatively : 'a. fctx -> (unit -> 'a) -> ('a, exn) result =
   restore c snap;
   r
 
-and choose_overload ?(explicit : ty list = []) c l n (cands : string list) (args : Syntax.arg list) : string =
+and choose_overload ?(explicit : ty list = []) ?exp c l n (cands : string list) (args : Syntax.arg list) : string =
   let k = List.length args in
   let quiet f = try Some (f ()) with Error _ -> None in
   let bound u =
@@ -1889,18 +1889,43 @@ and choose_overload ?(explicit : ty list = []) c l n (cands : string list) (args
   | [ (u, _) ] -> u
   | _ ->
       (* An argument fits a candidate when it checks against the type the candidate gives its
-         parameter, as the call would check it (a literal 4 fits an I32, a closure a function type,
-         a value an option of its type): the candidate's type parameters are the type arguments
-         written, in order, and fresh variables for the rest. All of it is undone after. *)
-      let fits (u, (pt, a)) =
-        match a with
-        | None -> true
-        | Some a ->
-            let sg = Hashtbl.find c.tb.fns u in
-            let inst () =
-              subst (List.mapi (fun i (p, _) -> (p, match List.nth_opt explicit i with Some t -> t | None -> fresh ())) sg.stparams) pt in
-            (match tentatively c (fun () -> ignore (check c a.aexpr (inst ()))) with Ok () -> true | Error _ -> false) in
-      let fit = List.filter fits viable in
+         parameter, as the call would check it: the candidate's type parameters are the type
+         arguments written, in order, and fresh variables for the rest, and all of it is undone
+         after. It fits exactly when its own type is that type (a literal 4 an I32, a closure a
+         function type); it fits by a conversion when the call would have to lift it, as 4 to an
+         Int?. A conversion fits anything to an option, so the candidates it fits exactly are
+         taken first, and the others only when there are none. *)
+      (* A candidate fits when the call itself, written with it, checks (call_sig, with the type
+         arguments written and the type expected), all of it undone after: what the call would
+         take, it takes, a literal 4 for an I32, a closure for a function type, a value for an
+         option of it. Of those that fit, the ones whose first parameter has the shape of the
+         argument's own type (or is a type parameter) are taken first; the others need a
+         conversion, as a literal narrowed or a value lifted into an option is, and are taken
+         only when no candidate fits without one. *)
+      let tried : (Syntax.loc * (texpr option * exn option)) list ref = ref [] in
+      let probe (a : Syntax.arg) =
+        match List.assoc_opt a.aloc !tried with
+        | Some r -> r
+        | None ->
+            let r = match alone a with Ok te -> (Some te, None) | Error e -> (None, Some e) in
+            tried := (a.aloc, r) :: !tried;
+            r in
+      let fits (u, (pt, a)) : [ `Exact | `Lifted | `No ] =
+        match tentatively c (fun () -> ignore (call_sig c l u ~receiver:None ~explicit args exp)) with
+        | Error _ -> `No
+        | Ok () -> (
+            match a with
+            | None -> `Exact
+            | Some a -> (
+                match fst (probe a) with
+                | None -> `Exact
+                | Some te -> (match repr pt, repr te.ty with
+                    | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> `Exact
+                    | _ -> if head pt = head te.ty then `Exact else `Lifted))) in
+      let judged = List.map (fun v -> (v, fits v)) viable in
+      let fit = match List.filter (fun (_, j) -> j = `Exact) judged with
+        | [] -> List.filter_map (fun (v, j) -> if j = `Lifted then Some v else None) judged
+        | some -> List.map fst some in
       let core u = (Hashtbl.find c.tb.fns u).smodule = "core" in
       let chosen = match List.partition (fun (u, _) -> not (core u)) fit with
         | (own, _) when own <> [] -> own
@@ -2018,7 +2043,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let _, (tn, idx) = Option.get (found_opt (find_variant c.tb n)) in
       construct_variant c l tn idx n args exp
   | Name n when lookup c n = None && lookup_fns c n <> [] ->
-      let u = choose_overload c l n (lookup_fns c n) args in
+      let u = choose_overload ?exp c l n (lookup_fns c n) args in
       call_sig c l u ~receiver:None args exp
   | Bracket (b, bargs) when (match (norm_qual c b).d with Name n -> lookup c n = None && lookup_fns c n <> [] | _ -> false) ->
       (* a generic function with its type arguments written: first[Int](xs) *)
@@ -2028,7 +2053,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let cands =
         match List.filter (fun u -> List.length (Hashtbl.find c.tb.fns u).stparams >= List.length tys) cands with [] -> cands | fit -> fit
       in
-      let u = choose_overload ~explicit:tys c l n cands args in
+      let u = choose_overload ~explicit:tys ?exp c l n cands args in
       call_sig c l u ~receiver:None ~explicit:tys args exp
   | Bracket (b, bargs)
     when (match (norm_qual c b).d with

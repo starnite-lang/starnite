@@ -1,0 +1,14 @@
+# Of the prelude's map functions, an iterator is given to the one over iterators (section 20.1):
+# that a value could be lifted into an option does not make the map over options fit it as well,
+# since a function that takes the argument as it is comes first.
+fn y_count(a: Int, b: Int) -> yield Int:
+    var i = a
+    while i < b:
+        yield i
+        i += 1
+
+fn main() ! io:
+    var out: Array[Int] = []
+    for x in map(y_count(0, 4), fn(x): x *% 3):
+        out.push(x)
+    print(f"{out} {map(Some(2), fn(x): x + 1)} {map([1, 2], fn(x): x * 10)}")
