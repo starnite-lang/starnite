@@ -1,0 +1,14 @@
+# expect: E0332 8:17
+trait Source:
+    fn items(x: Self, f: local fn(Int) -> Int) -> Iter[Int]
+
+type One = struct(n: Int)
+
+One: Source:
+    fn items(x, f) -> yield Int:
+        yield f(x.n)
+
+fn main() ! io:
+    let x: any Source = One(1)
+    var it = x.items(fn(n): n + 1)
+    print(f"{next(mut it)}")

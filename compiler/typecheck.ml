@@ -3241,11 +3241,15 @@ let make_sig ?(like : (ty list * ty) option) ?(like_local : bool list = []) tb ~
      function that does not yield. Anywhere else it would be trusted and never checked, a type
      parameter that a caller fills with a closure among them, so it is refused. *)
   let slocal =
-    List.map2
-      (fun (p : Syntax.param) (m, _, ty, _) ->
-        if p.plocal then begin
+    List.mapi
+      (fun i ((p : Syntax.param), (m, _, ty, _)) ->
+        (* a parameter that leaves its type to the trait takes `local` from the trait with it:
+           there is no type here to write it before. It is checked here exactly as if written. *)
+        let inherited = p.pty = None && (match List.nth_opt like_local i with Some b -> b | None -> false) in
+        let local = p.plocal || inherited in
+        if local then begin
           let refuse why =
-            err "E0332" p.ploc "'local' cannot be promised of '%s': %s. It is checked on a read-only parameter that is a function or a trait value, in a function that does not yield" p.pname why in
+            err "E0332" p.ploc "'local' cannot be promised of '%s'%s: %s. It is checked on a read-only parameter that is a function or a trait value, in a function that does not yield" p.pname (if inherited then " (the trait says it)" else "") why in
           if List.mem "yield" fd.fmods then refuse "a function that yields keeps its parameters in its frame, which outlives the call";
           if m <> MBorrow then refuse (if m = MTake then "a parameter taken with 'take' is the function's to keep" else "a 'mut' parameter is a place of the caller's");
           (match repr ty with
@@ -3253,13 +3257,8 @@ let make_sig ?(like : (ty list * ty) option) ?(like_local : bool list = []) tb ~
            | TParam n -> refuse (Printf.sprintf "its type is the type parameter %s, which a caller may fill with anything, and the promise is not checked for those yet" n)
            | _ -> refuse (Printf.sprintf "its type is %s, and the promise is not checked for that yet" (show_ty ty)))
         end;
-        p.plocal)
-      fd.fparams params in
-  (* A parameter of a method of an impl that leaves its type to the trait takes `local` from the
-     trait with it: there is no type here to write it before, and it is part of what the trait says
-     of the parameter. The body is checked against it as against one that is written. *)
-  let slocal =
-    List.mapi (fun i l -> l || ((List.nth fd.fparams i).pty = None && (match List.nth_opt like_local i with Some b -> b | None -> false))) slocal in
+        local)
+      (List.combine fd.fparams params) in
   { sname = uname; sdisplay = fd.fname; stparams = tps; sparams = params; sret = ret; seff = eff;
     sdeclared = declared; sexport = fd.fexport; smods = fd.fmods; sloc = fd.floc; smodule = modname;
     slend = (match fd.fret_lend with Some "lend mut" -> Some true | Some _ -> Some false | None -> None);
