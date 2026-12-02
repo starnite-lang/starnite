@@ -2500,6 +2500,8 @@ Status: Specified. Version 1 ships 13 modules; anything not listed is out of sco
 | `test` | Test and benchmark runner, assertions, `Arbitrary` generators, snapshots, I/O fakes (sections 20.2 and 20.3) | 1 |
 | `ffi` | `extern` support types | 4 |
 
+Until the modules are split out, the functions of `array`, `str`, `map` and `iter` that are built are in the prelude, which every module sees. A function a module defines hides the prelude's functions of the same name wherever it can take the call: where it takes as many arguments as the call has, and its first parameter is of the type of the first argument, or is a type parameter or a trait value. Only where none of the module's can take the call are the prelude's considered. A program can so define `count`, `first` or `map` of its own, and still give `len` a meaning for a type of its own beside the prelude's.
+
 Module `io` defines `IoError`, the error of every I/O operation. It is open (section 5.5), so a `match` on it outside the standard library needs a `_` arm. Errors the operating system reports with no matching variant arrive as `Os`.
 
 ```
