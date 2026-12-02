@@ -1867,11 +1867,14 @@ and choose_overload ?(explicit : ty list = []) ?exp c l n (cands : string list) 
   let bound u =
     let sg = Hashtbl.find c.tb.fns u in
     quiet (fun () -> match match_args c l sg.sparams args with
-        | (_, _, t, a, _) :: _ -> (t, a)
+        | ((_, _, t, a, _) :: _) as all -> ((t, a), List.map (fun (_, _, t, a, _) -> (t, a)) all)
         | [] -> raise (Error ("E0203", l, ""))) in
   let viable = List.filter_map (fun u -> match bound u with Some b -> Some (u, b) | None ->
       (* a function of no parameters is matched by a call of none *)
-      if args = [] && (Hashtbl.find c.tb.fns u).sparams = [] then Some (u, (TUnit, None)) else None) cands in
+      if args = [] && (Hashtbl.find c.tb.fns u).sparams = [] then Some (u, ((TUnit, None), [])) else None) cands in
+  (* each candidate with the first parameter and its argument, and all of them *)
+  let all_of = List.map (fun (u, (_, all)) -> (u, all)) viable in
+  let viable = List.map (fun (u, (first, _)) -> (u, first)) viable in
   (* the choice as it was made before: by the type of the argument written first, alone *)
   (* the type of an argument alone, resolved, and nothing it did kept *)
   let alone (a : Syntax.arg) = tentatively c (fun () -> let te = infer c a.aexpr in { te with ty = zonk te.ty }) in
@@ -1922,6 +1925,38 @@ and choose_overload ?(explicit : ty list = []) ?exp c l n (cands : string list) 
                 | Some te -> (match repr pt, repr te.ty with
                     | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> `Exact
                     | _ -> if head pt = head te.ty then `Exact else `Lifted))) in
+      (* First the cheap way: the argument's own type against each one's first parameter. When
+         that leaves exactly one of the program's, or else exactly one of the prelude's, it is
+         taken; only when it decides nothing is each candidate tried as the whole call, which
+         types the arguments again for each and, nested, would cost the more the deeper. *)
+      (* each argument against its parameter, by the shape of its own type: true, false, or
+         nothing said when an argument cannot be typed alone *)
+      let shape_fits (pt, a) =
+        match a with
+        | None -> Some true
+        | Some a -> (
+            match fst (probe a) with
+            | None -> None
+            | Some te -> Some (match repr pt, repr te.ty with
+                | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> true
+                | _ -> head pt = head te.ty)) in
+      let cheap (u, _) =
+        let rs = List.map shape_fits (List.assoc u all_of) in
+        if List.mem (Some false) rs then Some false
+        else if List.mem None rs then None
+        else Some true in
+      let cheap_choice =
+        let verdicts = List.map (fun v -> (v, cheap v)) viable in
+        if List.exists (fun (_, r) -> r = None) verdicts then None
+        else
+          let fit = List.filter_map (fun (v, r) -> if r = Some true then Some v else None) verdicts in
+          match List.partition (fun (u, _) -> (Hashtbl.find c.tb.fns u).smodule <> "core") fit with
+          | [ (u, _) ], _ -> Some u
+          | [], [ (u, _) ] -> Some u
+          | _ -> None in
+      match cheap_choice with
+      | Some u -> u
+      | None ->
       let judged = List.map (fun v -> (v, fits v)) viable in
       let fit = match List.filter (fun (_, j) -> j = `Exact) judged with
         | [] -> List.filter_map (fun (v, j) -> if j = `Lifted then Some v else None) judged
