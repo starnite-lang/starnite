@@ -1987,6 +1987,12 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
       let shape_fits (pt, a) : [ `Exact | `Lifted | `Out | `Unknown ] =
         match a with
         | None -> `Exact
+        (* a closure is a function, which a function type or a type parameter takes; its own
+           types need the parameter's, so it is not typed alone *)
+        | Some ({ aexpr = { d = Lambda _; _ }; _ } : Syntax.arg) -> (
+            match repr pt with
+            | TFn _ | TParam _ | TVar _ | TAny _ -> `Exact
+            | _ -> `Out)
         | Some (a : Syntax.arg) -> (
             match fst (probe a) with
             | None -> `Unknown
@@ -2013,9 +2019,18 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
           | [] -> None
           | g :: rest -> (match g with [ (u, _) ] -> Some u | [] -> go rest | _ -> None) in
         go [ group true `Exact; group true `Lifted; group false `Exact; group false `Lifted ] in
+      (* past the depth bound an argument that could not be typed alone counts as fitting through a
+         conversion: the groups then always decide, and the call's own check says the rest *)
+      let verdicts_deep = List.map (fun (v, r) -> (v, if r = `Unknown then `Lifted else r)) verdicts in
+      let by_groups_deep () =
+        let group o v = List.filter_map (fun ((u, f), r) -> if own u = o && r = v then Some (u, f) else None) verdicts_deep in
+        let first_of gs = List.find_map (function [ (u, _) ] -> Some (Some u) | [] -> None | _ -> Some None) gs in
+        match first_of [ group true `Exact; group true `Lifted; group false `Exact; group false `Lifted ] with
+        | Some (Some u) -> Some u
+        | _ -> (match List.find_opt (fun (_, r) -> r <> `No) verdicts_deep with Some ((u, _), _) -> Some u | None -> None) in
       let any_unknown = List.exists (fun (_, r) -> r = `Unknown) verdicts in
       (* deep inside other speculative checks, the groups decide whatever an argument says *)
-      match (if !overload_depth >= overload_depth_limit then by_groups () else None) with
+      match (if !overload_depth >= overload_depth_limit then by_groups_deep () else None) with
       | Some u -> u
       | None ->
       let cheap_choice = if any_unknown then None else by_groups () in
