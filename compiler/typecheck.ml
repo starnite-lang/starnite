@@ -629,6 +629,20 @@ let restore c s =
   c.obligations <- s.sn_obligations; c.unsolved <- s.sn_unsolved; c.moved <- s.sn_moved; c.lent <- s.sn_lent;
   c.tb.lambdas <- s.sn_lambdas
 
+(* How many speculative checks of overloaded calls are open around this point. Each tries a call's
+   arguments again, and a nested call does the same inside; past a small depth a call is decided
+   without trying, so that nesting costs as many checks as calls rather than a power of them. *)
+let overload_depth = ref 0
+(* The type of each argument of a call by name of several functions, typed alone, by the place of
+   the argument, while one function is checked. It is a guess at which function is meant, which the
+   call's own check then confirms; kept, an argument inside nested calls is typed alone once, not
+   again at each level of the calls around it, so nesting costs as many checks as calls. *)
+let probe_cache : (Syntax.loc, (texpr option * exn option)) Hashtbl.t = Hashtbl.create 64
+let overload_depth_limit = 2
+let deeper f =
+  incr overload_depth;
+  Fun.protect ~finally:(fun () -> decr overload_depth) f
+
 (* Run an attempt. If it fails with a compile error, everything it did is undone and the
    error is returned; the caller can try another way. *)
 let speculate c (f : unit -> 'a) : ('a, exn) result =
@@ -1867,7 +1881,7 @@ and tentatively : 'a. fctx -> (unit -> 'a) -> ('a, exn) result =
 and call_overloaded c l n cands (args : Syntax.arg list) exp (explicit : ty list) : texpr =
   let checked = ref None in
   let accept u =
-    match speculate c (fun () -> call_sig c l u ~receiver:None ~explicit args exp) with
+    match deeper (fun () -> speculate c (fun () -> call_sig c l u ~receiver:None ~explicit args exp)) with
     | Ok te -> checked := Some (u, te); true
     | Error _ -> false in
   let u = choose_overload ~explicit ?exp ~accept c l n cands args in
@@ -1891,7 +1905,14 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
   let viable = List.map (fun (u, (first, _)) -> (u, first)) viable in
   (* the choice as it was made before: by the type of the argument written first, alone *)
   (* the type of an argument alone, resolved, and nothing it did kept *)
-  let alone (a : Syntax.arg) = tentatively c (fun () -> let te = infer c a.aexpr in { te with ty = zonk te.ty }) in
+  let alone (a : Syntax.arg) =
+    match Hashtbl.find_opt probe_cache a.aloc with
+    | Some (Some te, _) -> Ok te
+    | Some (None, Some e) -> Error e
+    | _ ->
+        let r = tentatively c (fun () -> let te = infer c a.aexpr in { te with ty = zonk te.ty }) in
+        Hashtbl.replace probe_cache a.aloc (match r with Ok te -> (Some te, None) | Error e -> (None, Some e));
+        r in
   let by_first pool =
     match args with
     | [] -> pick_overload ~nargs:k c l n pool None
@@ -1919,16 +1940,9 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
          argument's own type (or is a type parameter) are taken first; the others need a
          conversion, as a literal narrowed or a value lifted into an option is, and are taken
          only when no candidate fits without one. *)
-      let tried : (Syntax.loc * (texpr option * exn option)) list ref = ref [] in
-      let probe (a : Syntax.arg) =
-        match List.assoc_opt a.aloc !tried with
-        | Some r -> r
-        | None ->
-            let r = match alone a with Ok te -> (Some te, None) | Error e -> (None, Some e) in
-            tried := (a.aloc, r) :: !tried;
-            r in
+      let probe (a : Syntax.arg) = match alone a with Ok te -> (Some te, None) | Error e -> (None, Some e) in
       let fits (u, (pt, a)) : [ `Exact | `Lifted | `No ] =
-        match tentatively c (fun () -> ignore (call_sig c l u ~receiver:None ~explicit args exp)) with
+        match deeper (fun () -> tentatively c (fun () -> ignore (call_sig c l u ~receiver:None ~explicit args exp))) with
         | Error _ -> `No
         | Ok () -> (
             match a with
@@ -1945,34 +1959,54 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
          types the arguments again for each and, nested, would cost the more the deeper. *)
       (* each argument against its parameter, by the shape of its own type: true, false, or
          nothing said when an argument cannot be typed alone *)
-      let shape_fits (pt, a) =
+      (* Each argument against its parameter, by the shape of its own type: it fits as it is; it
+         fits through a conversion of the call, a value lifted into an option of a type it fits, or
+         a literal narrowed to the number type of the parameter; no conversion could make it fit;
+         or nothing is said, when the argument cannot be typed alone. Shapes only: a guess, which
+         the call then checks (accept below). *)
+      let rec literal (e : Syntax.expr) = match e.d with
+        | Lit (LInt _ | LFloat _) -> true
+        | Unop ("-", x) -> literal x
+        | _ -> false in
+      let rec shape p t =
+        match repr p, repr t with
+        | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> true
+        | p, t -> head p = head t in
+      let shape_fits (pt, a) : [ `Exact | `Lifted | `Out | `Unknown ] =
         match a with
-        | None -> Some true
-        | Some a -> (
+        | None -> `Exact
+        | Some (a : Syntax.arg) -> (
             match fst (probe a) with
-            | None -> None
-            | Some te -> Some (match repr pt, repr te.ty with
-                | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> true
-                | _ -> head pt = head te.ty)) in
+            | None -> `Unknown
+            | Some te -> (
+                if shape pt te.ty then `Exact
+                else match repr pt, repr te.ty with
+                  | TNamed ("Option", [ inner ]), _ when shape inner te.ty -> `Lifted
+                  | (TInt _ | TFloat | TF32), (TInt _ | TFloat | TF32) when literal a.aexpr -> `Lifted
+                  | _ -> `Out)) in
       let cheap (u, _) =
         let rs = List.map shape_fits (List.assoc u all_of) in
-        if List.mem (Some false) rs then Some false
-        else if List.mem None rs then None
-        else Some true in
-      let cheap_choice =
-        let verdicts = List.map (fun v -> (v, cheap v)) viable in
-        if List.exists (fun (_, r) -> r = None) verdicts then None
-        else
-          let fit = List.filter_map (fun (v, r) -> if r = Some true then Some v else None) verdicts in
-          (* a function of the program ruled out by shape alone may still take the call through a
-             conversion (a later Str lifted to a Str?, a literal narrowed): then the shapes decide
-             nothing, and every candidate is tried, the program's first *)
-          if List.exists (fun ((u, _), r) -> r = Some false && (Hashtbl.find c.tb.fns u).smodule <> "core") verdicts then None
-          else
-          match List.partition (fun (u, _) -> (Hashtbl.find c.tb.fns u).smodule <> "core") fit with
-          | [ (u, _) ], _ -> Some u
-          | [], [ (u, _) ] -> Some u
-          | _ -> None in
+        if List.mem `Out rs then `No
+        else if List.mem `Unknown rs then `Unknown
+        else if List.mem `Lifted rs then `Lifted
+        else `Exact in
+      let verdicts = List.map (fun v -> (v, cheap v)) viable in
+      let own u = (Hashtbl.find c.tb.fns u).smodule <> "core" in
+      (* the program's before the prelude's, and of each those that fit as they are before those
+         that need a conversion: the first of these four groups that has one function gives it;
+         a group of more than one decides nothing *)
+      let by_groups () =
+        let group o v = List.filter_map (fun ((u, f), r) -> if own u = o && r = v then Some (u, f) else None) verdicts in
+        let rec go = function
+          | [] -> None
+          | g :: rest -> (match g with [ (u, _) ] -> Some u | [] -> go rest | _ -> None) in
+        go [ group true `Exact; group true `Lifted; group false `Exact; group false `Lifted ] in
+      let any_unknown = List.exists (fun (_, r) -> r = `Unknown) verdicts in
+      (* deep inside other speculative checks, the groups decide whatever an argument says *)
+      match (if !overload_depth >= overload_depth_limit then by_groups () else None) with
+      | Some u -> u
+      | None ->
+      let cheap_choice = if any_unknown then None else by_groups () in
       (* the shapes are a guess, not a proof: the one they choose is taken only if the call checks
          with it (accept), and otherwise every candidate is tried *)
       match cheap_choice with
@@ -3781,6 +3815,7 @@ let check_lend_paths (sg : fsig) (body : Syntax.block) =
   ends body sg.sloc
 
 let check_fn tb uname : tfn =
+  Hashtbl.reset probe_cache;
   let sg = Hashtbl.find tb.fns uname in
   in_module tb sg.smodule @@ fun () ->
   let fd, selfb = Hashtbl.find tb.bodies uname in
