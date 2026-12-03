@@ -637,7 +637,18 @@ let overload_depth = ref 0
    the argument, while one function is checked. It is a guess at which function is meant, which the
    call's own check then confirms; kept, an argument inside nested calls is typed alone once, not
    again at each level of the calls around it, so nesting costs as many checks as calls. *)
-let probe_cache : (Syntax.loc, (texpr option * exn option)) Hashtbl.t = Hashtbl.create 64
+let probe_cache : (Syntax.loc * int, (texpr option * exn option)) Hashtbl.t = Hashtbl.create 64
+(* The typing context a probe was made in. One expression is typed again in another context where
+   its names have other types: a default of a generic function at each call, with that call's type
+   arguments, and the body of a closure. Each of those is a scope of its own, and a probe is reused
+   only in the scope it was made in. *)
+let probe_scope = ref 0
+let probe_scopes = ref 0
+let in_probe_scope f =
+  let saved = !probe_scope in
+  incr probe_scopes;
+  probe_scope := !probe_scopes;
+  Fun.protect ~finally:(fun () -> probe_scope := saved) f
 let overload_depth_limit = 2
 let deeper f =
   incr overload_depth;
@@ -1611,6 +1622,7 @@ and args_check c l (st : args_state) (slots : int list) : targ list =
                 (* a type parameter of the function the default belongs to means what this call made of it *)
                 c.tb.tenv <- st.a_tenv;
                 let te =
+                  in_probe_scope @@ fun () ->
                   Fun.protect
                     ~finally:(fun () -> c.frames <- caller_frames; c.tnames <- caller_tnames; c.self_ty <- caller_self; c.tb.tenv <- caller_tenv)
                     (fun () -> in_module c.tb dm (fun () -> check c d t))
@@ -1906,12 +1918,12 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
   (* the choice as it was made before: by the type of the argument written first, alone *)
   (* the type of an argument alone, resolved, and nothing it did kept *)
   let alone (a : Syntax.arg) =
-    match Hashtbl.find_opt probe_cache a.aloc with
+    match Hashtbl.find_opt probe_cache (a.aloc, !probe_scope) with
     | Some (Some te, _) -> Ok te
     | Some (None, Some e) -> Error e
     | _ ->
         let r = tentatively c (fun () -> let te = infer c a.aexpr in { te with ty = zonk te.ty }) in
-        Hashtbl.replace probe_cache a.aloc (match r with Ok te -> (Some te, None) | Error e -> (None, Some e));
+        Hashtbl.replace probe_cache (a.aloc, !probe_scope) (match r with Ok te -> (Some te, None) | Error e -> (None, Some e));
         r in
   let by_first pool =
     match args with
@@ -2521,7 +2533,9 @@ and index_call c l ~mut_ (base : texpr) (key : Syntax.expr) : texpr =
          err "E0204" l "%s cannot be indexed%s; it does not implement %s" (show_ty t) (if mut_ then " as a place" else "") tn);
   trait_call c l tn [] m sg base.ty (Some base) [ ({ aname = None; amode = None; aexpr = key; aloc = key.loc } : Syntax.arg) ] None
 
-and infer_lambda c l ps body exp : texpr =
+and infer_lambda c l ps body exp : texpr = in_probe_scope (fun () -> infer_lambda_in c l ps body exp)
+
+and infer_lambda_in c l ps body exp : texpr =
   let expected_fn = match exp with Some (TFn f) -> Some f | _ -> None in
   (match expected_fn with
    | Some f when List.length f.fps <> List.length ps ->
