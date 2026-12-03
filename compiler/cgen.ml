@@ -2979,7 +2979,8 @@ and match_ ?tail fc t (s : texpr) arms : r =
 and match_try ?tail fc t rty (a : texpr) (ok_arm : tarm) (err_arm : tarm) : r =
   let st = fc.st in
   let t = if tail <> None then TUnit else t in
-  let ok_t, err_t = match repr rty with TNamed ("Result", [ o; e ]) -> (o, e) | _ -> assert false in
+  (* the Result as this instance has it, its type parameters substituted *)
+  let ok_t, err_t = match repr (ts fc rty) with TNamed ("Result", [ o; e ]) -> (o, e) | _ -> assert false in
   let has_value = match repr t with TUnit | TNever -> false | _ -> true in
   let res = fresh st "_r" and ev = fresh st "_te" and lbl = fresh st "try_fail" and endl = fresh st "match_end" in
   if has_value then line fc "%s %s;" (ct fc t) res;

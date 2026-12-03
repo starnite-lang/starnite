@@ -1964,6 +1964,11 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
         if List.exists (fun (_, r) -> r = None) verdicts then None
         else
           let fit = List.filter_map (fun (v, r) -> if r = Some true then Some v else None) verdicts in
+          (* a function of the program ruled out by shape alone may still take the call through a
+             conversion (a later Str lifted to a Str?, a literal narrowed): then the shapes decide
+             nothing, and every candidate is tried, the program's first *)
+          if List.exists (fun ((u, _), r) -> r = Some false && (Hashtbl.find c.tb.fns u).smodule <> "core") verdicts then None
+          else
           match List.partition (fun (u, _) -> (Hashtbl.find c.tb.fns u).smodule <> "core") fit with
           | [ (u, _) ], _ -> Some u
           | [], [ (u, _) ] -> Some u

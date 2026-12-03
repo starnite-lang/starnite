@@ -1,0 +1,10 @@
+# A function of the program whose later parameter takes an option is still chosen over the
+# prelude's of the same name when the call lifts a value into it (sections 5.3 and 20.1): the shape
+# of "a", a Str, is not that of a Str?, and the call checks all the same.
+fn count(s: Str, sub: Str?) -> Int:
+    match sub:
+        Some(x) -> 100 + len(x)
+        None -> 99
+
+fn main() ! io:
+    print(f"{count("aaa", "a")} {count("aaa", None)} {count("aaa", Some("bb"))}")
