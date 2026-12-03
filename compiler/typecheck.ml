@@ -1984,6 +1984,12 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
         match repr p, repr t with
         | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> true
         | p, t -> head p = head t in
+      (* a value is lifted into an option as many times over as the option is deep (coerce does it
+         layer by layer): it fits when what one of the layers holds fits it *)
+      let rec lifts_into p fits_inner =
+        match repr p with
+        | TNamed ("Option", [ inner ]) -> fits_inner inner || lifts_into inner fits_inner
+        | _ -> false in
       let shape_fits (pt, a) : [ `Exact | `Lifted | `Out | `Unknown ] =
         match a with
         | None -> `Exact
@@ -1994,7 +2000,7 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
             | TFn _ | TParam _ | TVar _ | TAny _ -> `Exact
             (* and an option of one, the closure lifted into it, as any value is into an option of
                its type *)
-            | TNamed ("Option", [ inner ]) when (match repr inner with TFn _ | TParam _ | TVar _ | TAny _ -> true | _ -> false) -> `Lifted
+            | _ when lifts_into pt (fun i -> match repr i with TFn _ | TParam _ | TVar _ | TAny _ -> true | _ -> false) -> `Lifted
             | _ -> `Out)
         | Some (a : Syntax.arg) -> (
             match fst (probe a) with
@@ -2002,7 +2008,7 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
             | Some te -> (
                 if shape pt te.ty then `Exact
                 else match repr pt, repr te.ty with
-                  | TNamed ("Option", [ inner ]), _ when shape inner te.ty -> `Lifted
+                  | _ when lifts_into pt (fun i -> shape i te.ty) -> `Lifted
                   | (TInt _ | TFloat | TF32), (TInt _ | TFloat | TF32) when literal a.aexpr -> `Lifted
                   | _ -> `Out)) in
       let cheap (u, _) =

@@ -1,0 +1,17 @@
+# A value is lifted into an option as many times over as the option is deep (section 5.3): a Str
+# into a Str??, a closure into an optional optional callback. The program's functions that take
+# them are chosen over the prelude's of the same name (section 20.1).
+fn count(s: Str, sub: Option[Option[Str]]) -> Int:
+    match sub:
+        Some(Some(x)) -> 100 + len(x)
+        Some(None) -> 98
+        None -> 99
+
+fn map(xs: Array[Int], f: Option[Option[fn(Int) -> Int]]) -> Str:
+    match f:
+        Some(Some(g)) -> f"user map {g(len(xs))}"
+        _ -> "user map, no callback"
+
+fn main() ! io:
+    print(f"{count("aaa", "a")} {count("aaa", None)}")
+    print(f"{map([1], fn(x: Int): x + 1)} {map([1], None)}")
