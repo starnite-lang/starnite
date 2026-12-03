@@ -1,0 +1,5 @@
+user map 2
+[10, 20]
+user map, no callback
+Some(4)
+exit 0

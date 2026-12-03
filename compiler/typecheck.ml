@@ -1992,6 +1992,9 @@ and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) 
         | Some ({ aexpr = { d = Lambda _; _ }; _ } : Syntax.arg) -> (
             match repr pt with
             | TFn _ | TParam _ | TVar _ | TAny _ -> `Exact
+            (* and an option of one, the closure lifted into it, as any value is into an option of
+               its type *)
+            | TNamed ("Option", [ inner ]) when (match repr inner with TFn _ | TParam _ | TVar _ | TAny _ -> true | _ -> false) -> `Lifted
             | _ -> `Out)
         | Some (a : Syntax.arg) -> (
             match fst (probe a) with

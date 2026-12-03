@@ -1,0 +1,14 @@
+# A closure is lifted into an option of a function type, as any value is into an option of its type
+# (section 5.3): the program's map, which takes an optional callback, is still chosen over the
+# prelude's map over arrays, whose first parameter the array fits as well (section 20.1).
+fn map(xs: Array[Int], f: Option[fn(Int) -> Int]) -> Str:
+    match f:
+        Some(g) -> f"user map {g(len(xs))}"
+        None -> "user map, no callback"
+
+fn main() ! io:
+    print(f"{map([1], fn(x: Int): x + 1)}")
+    print(f"{map([1, 2], fn(x): x * 10)}")
+    print(f"{map([1], None)}")
+    # the prelude's map, where the program's cannot take the call
+    print(f"{map(Some(3), fn(x): x + 1)}")
