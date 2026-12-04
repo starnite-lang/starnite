@@ -20,13 +20,15 @@ jobs:
   corpus:
     name: corpus (${{ matrix.cc }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         cc: [gcc, clang]
     env:
       CC: ${{ matrix.cc }}
+      # the runtime is compiled once per set of flags and linked into every program
+      STN_RUNTIME_CACHE: /tmp/stn-runtime
     steps:
       - uses: actions/checkout@v4
       - name: Install OCaml, dune and the C compiler
@@ -36,25 +38,32 @@ jobs:
       - name: Build
         run: dune build
       - name: Conformance corpus
-        # each program on the reference interpreter and the debug and release C
-        # builds, golden error codes, test blocks with rejection tests, and the
-        # fuzzer's own checks (tests/fuzz/selftest.sh)
-        run: tests/run.sh
+        # each program on the reference interpreter and the debug and release C builds,
+        # golden error codes, and test blocks with rejection tests. With Clang only the
+        # C builds are run against the golden output: the interpreter and the checks of
+        # the compiler itself do not depend on the C compiler, and run with GCC.
+        run: |
+          if [ "$CC" = clang ]; then CORPUS_C_ONLY=1 SKIP_SELFTEST=1 tests/run.sh
+          else SKIP_SELFTEST=1 tests/run.sh; fi
       - name: Constant stack
         # a million-element list through functions that must run as loops (tests/deep.sh)
         run: tests/deep.sh
       - name: Model of counting
         # P1 and P2 on random programs in the model of section 21.4 (tests/model.sh)
+        if: matrix.cc == 'gcc'
         run: tests/model.sh
       - name: Reporting copies
         # --explain-copies and --profile-copies on a program that copies (tests/copies.sh)
+        if: matrix.cc == 'gcc'
         run: tests/copies.sh
       - name: Functions that yield
         # every local kept in the frame gives the same output, and no local is read after a
         # resume jumped past it (tests/yield.sh)
+        if: matrix.cc == 'gcc'
         run: tests/yield.sh
       - name: Closures in the stack frame
         # every closure and cell on the heap gives the same output (tests/stack.sh)
+        if: matrix.cc == 'gcc'
         run: tests/stack.sh
 
   portable:
@@ -79,7 +88,9 @@ jobs:
   fuzz:
     name: fuzz
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
+    env:
+      STN_RUNTIME_CACHE: /tmp/stn-runtime
     steps:
       - uses: actions/checkout@v4
       - name: Install OCaml and dune
@@ -91,20 +102,21 @@ jobs:
       - name: Differential and negative fuzzing
         # each program runs on the interpreter and the C build, and then one mutation of it
         # with a known violation must be rejected with the code of the rule it breaks.
-        # The fuzzer picks a random seed on every run, reruns included, and prints it
-        # first; a failing case is reported by number and can be replayed with:
+        # tests/fuzz/campaign.sh splits the programs into one range of seeds per processor;
+        # the campaign picks a random first seed on every run, reruns included, and prints
+        # it first; a failing case is reported by number and can be replayed with:
         #   dune exec tests/fuzz/fuzz.exe -- --seed <case> --count 1
-        # The first three failures are shrunk: caseN.min.stn (or caseN.neg.min.stn for a
-        # mutation) next to the program that failed.
+        # The first three failures of each range are shrunk: caseN.min.stn (or
+        # caseN.neg.min.stn for a mutation) next to the program that failed.
         # the step's limit is below the job's, so failing programs are still uploaded
         # when repeated hangs (120 s each) use up the time
-        timeout-minutes: 20
+        timeout-minutes: 15
         # STN_CHECK_UNIQUE: the compiler checks its own account of what is unique as it goes
-        run: STN_CHECK_UNIQUE=1 ./_build/default/tests/fuzz/fuzz.exe --count 500 --shrink --keep fuzz-failures
+        run: STN_CHECK_UNIQUE=1 tests/fuzz/campaign.sh --count 500 --shrink --keep fuzz-failures
       - name: Crash fuzzing
         # the bytes of each program are changed, and the compiler must not crash on what is left
-        timeout-minutes: 10
-        run: ./_build/default/tests/fuzz/fuzz.exe --crash --count 300 --shrink --keep fuzz-failures
+        timeout-minutes: 5
+        run: tests/fuzz/campaign.sh --crash --count 300 --shrink --keep fuzz-failures/crash
       - name: Keep failing programs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -112,3 +124,21 @@ jobs:
           name: fuzz-failures
           path: fuzz-failures/
           if-no-files-found: ignore
+
+  fuzz-selftest:
+    name: fuzz (self-test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      STN_RUNTIME_CACHE: /tmp/stn-runtime
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OCaml and dune
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ocaml-nox ocaml-dune gcc
+      - name: Build
+        run: dune build
+      - name: The fuzzer's own checks
+        # a compiler with a planted bug of each kind must be caught (tests/fuzz/selftest.sh)
+        run: tests/fuzz/selftest.sh
