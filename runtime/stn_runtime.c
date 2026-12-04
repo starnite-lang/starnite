@@ -1364,7 +1364,11 @@ int stn_env_var(const StnStr* name, StnStr* out) {
 }
 
 /* the whole of a file as text; text that is not UTF-8 is invalid data */
+/* Each of these first writes out what the program has printed, as the interpreter does: a path
+   can name a standard stream (/dev/stdout, /dev/stdin), and output written before the call must
+   come before what the call writes, or before the call waits for input. */
 int stn_sys_read_file(const StnStr* path, StnStr* out) {
+    stn_flush();
     char* p = stn_path(path);
     if (!p) return 1;
     int fd = open(p, O_RDONLY | O_CLOEXEC);
@@ -1400,6 +1404,7 @@ int stn_sys_read_file(const StnStr* path, StnStr* out) {
 }
 
 int stn_sys_write_file(const StnStr* path, const StnStr* text, int append) {
+    stn_flush();
     char* p = stn_path(path);
     if (!p) return 1;
     int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC), 0666);
@@ -1418,6 +1423,7 @@ int stn_sys_write_file(const StnStr* path, const StnStr* text, int append) {
 }
 
 int stn_sys_remove(const StnStr* path, int dir) {
+    stn_flush();
     char* p = stn_path(path);
     if (!p) return 1;
     int r = dir ? rmdir(p) : unlink(p);
@@ -1427,6 +1433,7 @@ int stn_sys_remove(const StnStr* path, int dir) {
 }
 
 int stn_sys_make_dir(const StnStr* path) {
+    stn_flush();
     char* p = stn_path(path);
     if (!p) return 1;
     int r = mkdir(p, 0777);
@@ -1436,6 +1443,7 @@ int stn_sys_make_dir(const StnStr* path) {
 }
 
 int stn_sys_rename(const StnStr* from, const StnStr* to) {
+    stn_flush();
     char* a = stn_path(from);
     if (!a) return 1;
     char* b = stn_path(to);
@@ -1456,6 +1464,7 @@ static int stn_str_cmp_ptr(const void* x, const void* y) {
 
 /* the names in a directory, without . and .., in the order of their bytes */
 int stn_sys_list_dir(const StnStr* path, const StnElemOps* ops, StnArray** out) {
+    stn_flush();
     char* p = stn_path(path);
     if (!p) return 1;
     DIR* dir = opendir(p);

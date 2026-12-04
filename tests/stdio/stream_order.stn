@@ -1,0 +1,6 @@
+# Output written before a file operation on a standard stream comes before what the operation
+# writes: tests/run.sh runs this with stdout a pipe and expects "first second third".
+fn main() ! io, IoError:
+    write("first ")
+    write_file("/dev/stdout", "second ")
+    print("third")

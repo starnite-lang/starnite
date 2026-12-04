@@ -1285,10 +1285,24 @@ fn next_bits*(mut r: Rng) -> Int:
     r.state = rng_advance(r.state)
     rng_output(r.state)
 
+# any Int, each as likely as the others: 63 bits, and one more for the sign
+fn any_int(mut r: Rng) -> Int:
+    let low = next_bits(mut r)
+    if next_bits(mut r) < 4611686018427387904:
+        return low
+    low - 9223372036854775807 - 1
+
 # a number from lo up to but not including hi, each as likely as the others
 fn random_int*(mut r: Rng, lo: Int, hi: Int) -> Int:
     if hi <= lo:
         return unreachable(f"random_int from {lo} to {hi}: an empty range")
+    if lo < 0 and hi > 9223372036854775807 + lo:
+        # more numbers than a non-negative Int counts, so hi - lo would overflow: draw from every
+        # Int and keep one in the range, which more than half of them are
+        var w = any_int(mut r)
+        while w < lo or w >= hi:
+            w = any_int(mut r)
+        return w
     let span = hi - lo
     let top = 9223372036854775807 - (9223372036854775807 % span + 1) % span
     var x = next_bits(mut r)
