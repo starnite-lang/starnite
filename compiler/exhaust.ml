@@ -54,6 +54,20 @@ let ctors decls t : (ctor * ty list * string) list option =
   | TErr ms -> Some (List.map (fun m -> (KErr (show_ty m), [ m ], show_ty m)) ms)
   | _ -> None
 
+(* An open type of another package (section 5.5) may gain variants, so a match must have a `_`
+   arm for it: its constructors are taken as a list that is never whole. While [closed_open] is
+   set they are taken as they are, to tell that error (E0205) from a case left out (E0202). *)
+let current_module = ref ""
+let closed_open = ref false
+
+let foreign_open decls t =
+  (not !closed_open)
+  && match repr t with
+     | TNamed (n, _) -> (match Hashtbl.find_opt decls n with Some d -> d.dopen && d.dmodule = "core" && !current_module <> "core" | None -> false)
+     | _ -> false
+
+let whole_ctors decls t = if foreign_open decls t then None else ctors decls t
+
 let arity_of decls t k =
   match (k, repr t) with
   | KLen n, TArray e -> List.init n (fun _ -> e)
@@ -116,7 +130,7 @@ let rec useful decls (rows : cpat list list) (v : cpat list) (tys : ty list) : b
             (List.init (top + 1) Fun.id)
       | W -> (
           let present = List.filter_map (function C (k, _) :: _ -> Some k | _ -> None) rows in
-          match ctors decls t with
+          match whole_ctors decls t with
           | Some all when all <> [] && List.for_all (fun (k, _, _) -> List.mem k present) all ->
               List.exists
                 (fun (k, ats, _) ->
@@ -133,7 +147,7 @@ let rec missing decls (rows : cpat list list) (tys : ty list) : string list opti
   | t :: ts -> (
       let split n ws = (List.filteri (fun i _ -> i < n) ws, List.filteri (fun i _ -> i >= n) ws) in
       let present = List.filter_map (function C (k, _) :: _ -> Some k | _ -> None) rows in
-      match (longest rows, ctors decls t) with
+      match (longest rows, whole_ctors decls t) with
       | Some l, _ ->
           List.find_map
             (fun n ->
@@ -188,4 +202,9 @@ let check decls (t : ty) (arms : (tpat * bool) list) loc (arm_locs : Syntax.loc 
     arms;
   match witness decls !rows t with
   | None -> ()
-  | Some w -> Syntax.error "E0202" loc "match does not cover every case; %s is not matched" w
+  | Some w ->
+      closed_open := true;
+      let closed = Fun.protect ~finally:(fun () -> closed_open := false) (fun () -> witness decls !rows t) in
+      if closed = None then
+        Syntax.error "E0205" loc "this match is over an open type of the standard library, which may gain variants; add a `_` arm"
+      else Syntax.error "E0202" loc "match does not cover every case; %s is not matched" w

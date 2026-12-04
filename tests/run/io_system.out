@@ -1,0 +1,60 @@
+ok
+ok
+AlreadyExists work
+true true false
+ok
+ok
+Ok(first
+second
+third ünïcode
+)
+Ok(first)
+true false
+NotFound missing.txt
+IsADirectory work
+NotADirectory inside
+Os 39
+NotFound such.txt
+InvalidData a path with a zero byte
+ok
+ok
+ok
+ok
+Z.txt,a,notes.txt
+deep.stn
+ok
+NotFound Z.txt
+a,notes.txt,y.txt
+Ok()
+ok
+ok
+ok
+NotFound y.txt
+IsADirectory a
+ok
+ok
+ok
+ok
+false
+ok
+'/usr/lib/libc.so.6': base 'libc.so.6' dir '/usr/lib' ext Some(6)
+'a/b/': base 'b' dir 'a' ext None
+'file': base 'file' dir '.' ext None
+'/': base '/' dir '/' ext None
+'': base '' dir '.' ext None
+'.hidden': base '.hidden' dir '.' ext None
+'dir/.hidden': base '.hidden' dir 'dir' ext None
+'x.tar.gz': base 'x.tar.gz' dir '.' ext Some(gz)
+'//a//b//': base 'b' dir '//a' ext None
+'a/b.d/c': base 'c' dir 'a/b.d' ext None
+a/b a/b b a /b
+None None None 0
+true true
+[6839728766377637706, 1474913046063446145, 2569641874231381929, 3174599030129127882]
+[6, 4, 1, 5, 1, 2, 6, 6, 2, 4, 5, 2, 3, 5, 2, 1, 1, 1, 5, 1]
+-9223372036854775807
+true true
+[1, 3, 9, 6, 5, 4, 10, 7, 8, 2] true
+[c, a, b, d]
+true true
+exit 0

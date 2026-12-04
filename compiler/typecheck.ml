@@ -3045,9 +3045,9 @@ and check_stmt_expr c (s : Syntax.stmt) (want : ty option) : texpr =
                      let p = check_pat c a.apat ts.ty true in
                      pop_frame c;
                      (p, a.aguard <> None)) named in
-                 Exhaust.check c.tb.decls (zonk ts.ty) pats l (List.map (fun (a : Syntax.arm) -> a.arm_loc) named);
+                 Exhaust.current_module := c.tb.cur; Exhaust.check c.tb.decls (zonk ts.ty) pats l (List.map (fun (a : Syntax.arm) -> a.arm_loc) named);
                  true
-               with Syntax.Error ("E0202", _, _) -> false) in
+               with Syntax.Error (("E0202" | "E0205"), _, _) -> false) in
             c.moved <- saved_moved; c.errs <- saved_errs;
             if covered then named else arms
         | _ -> arms in
@@ -3083,7 +3083,7 @@ and check_stmt_expr c (s : Syntax.stmt) (want : ty option) : texpr =
           arms
       in
       c.moved <- !after;
-      Exhaust.check c.tb.decls (zonk ts.ty) (List.map (fun a -> (a.pat, a.guard <> None)) tarms) l
+      Exhaust.current_module := c.tb.cur; Exhaust.check c.tb.decls (zonk ts.ty) (List.map (fun a -> (a.pat, a.guard <> None)) tarms) l
         (List.map (fun (a : Syntax.arm) -> a.arm_loc) arms);
       let ty = match want with Some t -> t | None -> TUnit in
       mk (XMatch (ts, tarms)) ty l
@@ -3106,7 +3106,7 @@ and check_stmt c (s : Syntax.stmt) : tstmt =
        | _ -> ());
       (match p.p with
        | PVar _ | PWild | PTuple _ -> ()
-       | _ -> Exhaust.check c.tb.decls (zonk te.ty) [ (tp, false) ] l [ l ]);
+       | _ -> Exhaust.current_module := c.tb.cur; Exhaust.check c.tb.decls (zonk te.ty) [ (tp, false) ] l [ l ]);
       mks (SLet (tp, te))
   | Var (_, n, t, e) ->
       let te =

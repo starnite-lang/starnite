@@ -84,10 +84,10 @@ let build o (prog : Types.tprog) (exe : string) =
     exit 1
   end
 
-let run o prog file =
+let run ?(args = []) o prog file =
   let dir = scratch_dir () in
   let exe = Filename.concat dir "a.out" in
   build o prog exe;
-  let status = Sys.command (Filename.quote exe) in
+  let status = Sys.command (String.concat " " (List.map Filename.quote (exe :: args))) in
   (try Sys.remove exe; Unix.rmdir dir with _ -> ());
   status

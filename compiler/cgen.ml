@@ -5435,6 +5435,76 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       { c = res; owned = true }
   | "read_all@" -> owned (Printf.sprintf "stn_read_all(%s)" (loc_args e.l))
   | "clock_ns@" -> value "stn_clock_ns()"
+  | "sys_read_file@Str" | "sys_write_file@Str" | "sys_remove@Str" | "sys_make_dir@Str" | "sys_rename@Str" | "sys_list_dir@Str" ->
+      (* a nonzero status: the runtime keeps what failed, which becomes a SysError *)
+      let failing rc =
+        let pe = TNamed ("SysError", []) in
+        ignore (err_id st pe);
+        line fc "if (__builtin_expect(%s != 0, 0)) {" rc;
+        fc.ind <- fc.ind + 1;
+        let msg = tmp fc TStr "stn_io_message()" in
+        let v = construct fc pe 0 [ "stn_io_kind()"; "stn_io_code()"; msg ] in
+        let ev = fresh st "_e" in
+        line fc "StnError %s = errmake_%s(%s);" ev (mangle pe) v.c;
+        apply_convs fc convs ev;
+        propagate fc ev;
+        fc.ind <- fc.ind - 1;
+        line fc "}" in
+      (match name with
+       | "sys_read_file@Str" ->
+           let p = sref fc (b 0) in
+           let out = fresh st "_s" in
+           line fc "StnStr %s;" out;
+           failing (tmp fc TBool (Printf.sprintf "stn_sys_read_file(%s, &%s)" p out));
+           { c = out; owned = true }
+       | "sys_list_dir@Str" ->
+           let p = sref fc (b 0) in
+           let out = fresh st "_a" in
+           line fc "StnArray* %s;" out;
+           failing (tmp fc TBool (Printf.sprintf "stn_sys_list_dir(%s, %s, &%s)" p (elem_ops st TStr) out));
+           { c = out; owned = true }
+       | "sys_write_file@Str" ->
+           let p, text = b2 () in
+           let p = sref fc p and text = sref fc text in
+           let app = b 2 in
+           failing (tmp fc TBool (Printf.sprintf "stn_sys_write_file(%s, %s, %s)" p text app));
+           unit_ ()
+       | "sys_rename@Str" ->
+           let a, c = b2 () in
+           failing (tmp fc TBool (Printf.sprintf "stn_sys_rename(%s, %s)" (sref fc a) (sref fc c)));
+           unit_ ()
+       | "sys_remove@Str" ->
+           let p = sref fc (b 0) in
+           let dir = b 1 in
+           failing (tmp fc TBool (Printf.sprintf "stn_sys_remove(%s, %s)" p dir));
+           unit_ ()
+       | _ ->
+           failing (tmp fc TBool (Printf.sprintf "stn_sys_make_dir(%s)" (sref fc (b 0))));
+           unit_ ())
+  | "sys_kind_of@Str" -> value (tmp fc (TInt IInt) (Printf.sprintf "stn_sys_kind_of(%s)" (sref fc (b 0))))
+  | "args@" -> owned (Printf.sprintf "stn_args(%s)" (elem_ops st TStr))
+  | "env_var@Str" ->
+      let n = sref fc (b 0) in
+      let s = fresh st "_s" in
+      line fc "StnStr %s;" s;
+      let ok = tmp fc TBool (Printf.sprintf "stn_env_var(%s, &%s)" n s) in
+      let res = fresh st "_r" in
+      line fc "%s %s;" (ct fc t) res;
+      line fc "if (%s) {" ok;
+      let sv = construct fc t 1 [ s ] in
+      line fc "  %s = %s;" res sv.c;
+      line fc "} else {";
+      let nv = construct fc t 0 [] in
+      line fc "  %s = %s;" res nv.c;
+      line fc "}";
+      { c = res; owned = true }
+  | "wall_ns@" -> value (tmp fc (TInt IInt) "stn_wall_ns()")
+  | "sleep_ns@Int" -> line fc "stn_sleep_ns(%s);" (b 0); unit_ ()
+  | "eprint@Str" -> line fc "stn_eprint(%s);" (sref fc (b 0)); unit_ ()
+  | "exit@Int" -> line fc "stn_exit(%s);" (b 0); unit_ ()
+  | "random_seed@" -> value (tmp fc (TInt IInt) "stn_os_random()")
+  | "rng_advance@Int" -> value (Printf.sprintf "stn_rng_advance(%s)" (b 0))
+  | "rng_output@Int" -> value (Printf.sprintf "stn_rng_output(%s)" (b 0))
   | "bench_running@" -> value "stn_bench_running()"
   | "bench_end@Str" -> line fc "stn_bench_end(%s);" (sref fc (b 0)); unit_ ()
   | "bench_begin@Str" ->
@@ -6480,7 +6550,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
       | Some (_, def) -> Buffer.add_string out def
       | None -> ()) st.entries;
   Buffer.add_buffer out show_err2;
-  pr out "\nint main(void) {\n  stn_runtime_init();\n";
+  pr out "\nint main(int argc, char** argv) {\n  stn_runtime_init();\n  stn_set_args(argc, argv);\n";
   if sig_can_fail main_sg then begin
     pr out "  StnUnit r; StnError e;\n  if (%s(&r, &e)) {\n" main_c;
     pr out "    StnStr s = stn_show_error(e);\n    fflush(stdout);\n";

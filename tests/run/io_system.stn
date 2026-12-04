@@ -1,0 +1,119 @@
+# The module io (section 20.1): files and directories, paths, the environment, the clock and
+# random numbers, the same on the interpreter and both C builds. Everything is done in a directory
+# of its own under $TMPDIR, whose name is not printed.
+
+# what an error says, without the directory of the test in it
+fn told(e: IoError) -> Str:
+    match e:
+        NotFound(p) -> f"NotFound {base_name(p)}"
+        AlreadyExists(p) -> f"AlreadyExists {base_name(p)}"
+        NotADirectory(p) -> f"NotADirectory {base_name(p)}"
+        IsADirectory(p) -> f"IsADirectory {base_name(p)}"
+        PermissionDenied(p) -> f"PermissionDenied {base_name(p)}"
+        InvalidData(r) -> f"InvalidData {r}"
+        Os(code, _) -> f"Os {code}"
+        _ -> f"other {e}"
+
+fn outcome(r: Result[Unit, IoError]) -> Str:
+    match r:
+        Ok(_) -> "ok"
+        Err(e) -> told(e)
+
+# a function that lists IoError passes it on
+fn first_line(path: Str) -> Str ! io, IoError:
+    let text = read_file(path)
+    split(text, "\n")[0]
+
+fn main() ! io:
+    let base = env_var("TMPDIR").or("/tmp")
+    var r = rng(random_seed())
+    let root = join_path(base, f"stn-io-{random_int(mut r, 0, 1000000000)}")
+    print(outcome(try make_dir(root)))
+    let dir = join_path(root, "work")
+    print(outcome(try make_dir(dir)))
+    print(outcome(try make_dir(dir)))
+    print(f"{exists(dir)} {is_dir(dir)} {is_file(dir)}")
+
+    let notes = join_path(dir, "notes.txt")
+    print(outcome(try write_file(notes, "first\nsecond\n")))
+    print(outcome(try append_file(notes, "third ünïcode\n")))
+    print(f"{try read_file(notes)}")
+    print(f"{try first_line(notes)}")
+    print(f"{is_file(notes)} {is_dir(notes)}")
+
+    # failures, each with its kind
+    match try read_file(join_path(dir, "missing.txt")):
+        Ok(_) -> print("read what is not there")
+        Err(e) -> print(told(e))
+    match try first_line(dir):
+        Ok(_) -> print("read a directory")
+        Err(e) -> print(told(e))
+    match try read_file(join_path(notes, "inside")):
+        Ok(_) -> print("read under a file")
+        Err(e) -> print(told(e))
+    print(outcome(try remove_dir(dir)))
+    print(outcome(try write_file(join_path(join_path(dir, "no"), "such.txt"), "x")))
+    print(outcome(try write_file("a\u{0}b", "")))
+
+    # directories, listed in the order of their bytes
+    print(outcome(try make_dirs(join_path(dir, "a/b/c"))))
+    print(outcome(try make_dirs(join_path(dir, "a/b"))))
+    print(outcome(try write_file(join_path(dir, "Z.txt"), "")))
+    print(outcome(try write_file(join_path(dir, "a/b/c/deep.stn"), "fn main():\n    pass\n")))
+    print(join((try list_dir(dir)).or([]), ","))
+    print(join((try list_dir(join_path(dir, "a/b/c"))).or([]), ","))
+    print(outcome(try rename(join_path(dir, "Z.txt"), join_path(dir, "y.txt"))))
+    print(outcome(try rename(join_path(dir, "Z.txt"), join_path(dir, "w.txt"))))
+    print(join((try list_dir(dir)).or([]), ","))
+    print(f"{try read_file(join_path(dir, "y.txt"))}")
+
+    # everything taken away again
+    for p in ["a/b/c/deep.stn", "y.txt", "notes.txt"]:
+        print(outcome(try remove_file(join_path(dir, p))))
+    print(outcome(try remove_file(join_path(dir, "y.txt"))))
+    print(outcome(try remove_file(join_path(dir, "a"))))
+    for p in ["a/b/c", "a/b", "a", ""]:
+        print(outcome(try remove_dir(join_path(dir, p))))
+    print(f"{exists(dir)}")
+    print(outcome(try remove_dir(root)))
+
+    # paths, as text
+    for p in ["/usr/lib/libc.so.6", "a/b/", "file", "/", "", ".hidden", "dir/.hidden", "x.tar.gz", "//a//b//", "a/b.d/c"]:
+        print(f"'{p}': base '{base_name(p)}' dir '{dir_name(p)}' ext {extension(p)}")
+    print(f"{join_path("a", "b")} {join_path("a/", "b")} {join_path("", "b")} {join_path("a", "")} {join_path("a", "/b")}")
+
+    # the environment and the clock
+    print(f"{env_var("STN_SURELY_NOT_SET_ANYWHERE")} {env_var("")} {env_var("A=B")} {len(args())}")
+    let t0 = wall_ns()
+    let m0 = clock_ns()
+    sleep_ns(2000000)
+    print(f"{t0 > 1600000000000000000} {clock_ns() - m0 >= 2000000}")
+
+    # numbers that look random: the same seed gives the same ones in every build
+    var g = rng(42)
+    var firsts: Array[Int] = []
+    for _ in 0..4:
+        firsts.push(next_bits(mut g))
+    print(f"{firsts}")
+    var dice: Array[Int] = []
+    for _ in 0..20:
+        dice.push(random_int(mut g, 1, 7))
+    print(f"{dice}")
+    print(f"{random_int(mut g, -9223372036854775807 - 1, -9223372036854775807 - 1 + 3)}")
+    var inside = true
+    var total = 0.0
+    for _ in 0..1000:
+        let x = random_float(mut g)
+        if x < 0.0 or x >= 1.0:
+            inside = false
+        total = total + x
+    print(f"{inside} {total > 400.0 and total < 600.0}")
+    var xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    shuffle(mut g, mut xs)
+    print(f"{xs} {sorted(xs) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}")
+    var words = ["a", "b", "c", "d"]
+    shuffle(mut g, mut words)
+    print(f"{words}")
+    var a = rng(7)
+    var b = rng(7)
+    print(f"{next_bits(mut a) == next_bits(mut b)} {random_seed() != random_seed()}")
