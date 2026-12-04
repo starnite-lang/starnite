@@ -1,0 +1,55 @@
+# Comprehensions that do not outlive their scope are built on the value stack, and given back
+# at the end of it: in loops, across blocks of the stack, when a loop is left early, in
+# recursion, and beside comprehensions that are kept.
+
+fn total(xs: Array[Int]) -> Int:
+    var t = 0
+    for x in xs:
+        t += x
+    t
+
+fn depth(n: Int) -> Int:
+    if n == 0:
+        return 0
+    let here = [i * n for i in 0..n]
+    let below = depth(n - 1)
+    total(here) + below + len(here)
+
+fn kept(n: Int) -> Array[Int]:
+    let made = [i + 1 for i in 0..n]
+    made
+
+fn first_big(limit: Int) -> Int:
+    for k in 0..100:
+        let sq = [i * k for i in 0..8]
+        if total(sq) > limit:
+            return k
+    return -1
+
+fn main():
+    var s = 0
+    for i in 0..1000:
+        let sq = [x * x for x in 0..16]
+        let evens = [x for x in sq if x % 2 == 0]
+        let pairs = [(x, y) for x in 0..3 for y in 0..i % 3]
+        s += total(sq) + total(evens) + len(pairs)
+    print(f"{s}")
+    # larger than a block of the stack, and grown past the room it starts with
+    let big = [x % 7 for x in 0..200000]
+    let small = [x for x in big if x == 3]
+    print(f"{total(big)} {len(small)}")
+    # from an array
+    let base = kept(10)
+    let doubled = [x * 2 for x in base]
+    print(f"{doubled} {total(doubled)}")
+    print(f"{depth(30)}")
+    print(f"{first_big(500)}")
+    var outer: Array[Int] = []
+    for i in 0..5:
+        let tmp = [i + j for j in 0..3]
+        if i == 3:
+            break
+        outer.push(total(tmp))
+    print(f"{outer}")
+    let floats = [Float(x) / 2.0 for x in 0..5]
+    print(f"{floats}")

@@ -430,8 +430,10 @@ let compute_inlined (prog : tprog) : unit =
 (* An array literal of elements that hold nothing counted, bound by let to a name whose every use
    is one of those [walk] allows, is built in the frame of its block (section 10.2): it is not
    allocated, not counted and not released. So is one written as an argument for a parameter that
-   stays. Only literals small enough for a frame are taken, and not in a function that yields,
-   whose locals may live in a frame on the heap. *)
+   stays. Only literals small enough for a frame are taken. A comprehension bound the same way,
+   whose size is known only as it runs, is built on the value stack of the runtime instead, and
+   the end of its scope takes the space back. Neither is done in a function that yields, whose
+   locals may live in a frame on the heap and outlive a scope that is left at a yield. *)
 let stack_arrays : (int, unit) Hashtbl.t = Hashtbl.create 64      (* by the vid of the name *)
 let stack_literals : (string * int * int, unit) Hashtbl.t = Hashtbl.create 64   (* by where the literal starts *)
 
@@ -445,12 +447,17 @@ let small_literal (e : texpr) =
 let array_stays (v : var) = Hashtbl.mem stack_arrays v.vid
 let literal_stays (e : texpr) = Hashtbl.mem stack_literals (e.l.file, e.l.line, e.l.col)
 
+(* A comprehension of count-free elements: what it makes is built on the value stack of the
+   runtime when it stays, and the space is taken back at the end of the binding's scope. *)
+let region_comp (e : texpr) =
+  match e.e, repr e.ty with XComp _, TArray et -> count_free et | _ -> false
+
 let compute_arrays_in (body : texpr) : unit =
   let found = ref [] in
   each_expr
     (fun s ->
       match s.st with
-      | SLet (TPVar v, x) when small_literal x && not v.vmut && not v.vcell -> found := v :: !found
+      | SLet (TPVar v, x) when (small_literal x || region_comp x) && not v.vmut && not v.vcell -> found := v :: !found
       | _ -> ())
     (fun e ->
       match e.e with

@@ -412,6 +412,8 @@ and drop_stmt st t e =
       (if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a trait value boxed on the stack was kept\"); " e else "")
       ^ (if needs_rc st at then drop_stmt st at (Printf.sprintf "(*(%s*)%s->data)" (cty st at) e) else "")
   | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
+  (* the mark of a scope that put values on the value stack: they are all given back at once *)
+  | TNamed ("__vs_mark", _) -> Printf.sprintf "stn_vs_release(%s);" e
   | TNamed ("__stack_array", _) ->
       if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"an array kept on the stack was kept\");" e else ""
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
@@ -1790,27 +1792,51 @@ and expr_at fc (e : texpr) : r =
       (* control does not come back, but the checker gave the expression the type it was used at,
          and C wants a value of it *)
       { c = (match repr t with TNever | TUnit -> "0" | _ -> dead_value fc t); owned = false }
-  | XComp (body, comps) ->
-      let elt = match repr t with TArray et -> et | _ -> assert false in
-      let a = fresh st "_t" in
-      (* the result grows by doubling; sizing it up front from the source would evaluate
-         the source twice *)
-      line fc "StnArray* %s = stn_array_new(%s, 4);" a (elem_ops st elt);
-      comp_loops fc comps (fun () ->
-          let v = own fc (expr fc body) body.ty in
-          let n = tmp fc elt v in
-          line fc "STN_PUSH(&%s, %s, %s);" a (cty st elt) n);
-      { c = a; owned = true }
+  | XComp (body, comps) -> { c = comprehension fc t body comps ~region:false; owned = true }
 
-(* the loops of a comprehension, with [sink] run for each element, in a statement frame of its own *)
-and comp_loops fc (comps : tcomp list) (sink : unit -> unit) =
+(* The array a comprehension makes: on the heap, or with [region] on the value stack, where the
+   caller has taken a mark. With one source and no condition the source says how many elements
+   are coming, once it is evaluated and held: the array starts with that much room, up to a
+   bound, so it is not copied as it grows and has no slack. Past the bound it grows by doubling,
+   so that a body that leaves early has not asked for the whole of a large source. *)
+and comprehension fc t (body : texpr) (comps : tcomp list) ~region : string =
+  let st = fc.st in
+  let elt = match repr t with TArray et -> et | _ -> assert false in
+  let a = fresh st "_t" in
+  let make room =
+    Printf.sprintf "%s(%s, %s)" (if region then "stn_vs_array_new" else "stn_array_new") (elem_ops st elt) room in
+  let counted = match comps with
+    | [ { ccond = None; csrc = IRange _; _ } ] -> true
+    | [ { ccond = None; csrc = IArray ({ e = XCall (CBuiltin (("chars@Str" | "entries@Map" | "items@Set"), _), _, _); _ }, _); _ } ] -> false
+    | [ { ccond = None; csrc = IArray (_, m); _ } ] -> m <> MMut
+    | _ -> false
+  in
+  let count = if counted then begin
+      line fc "StnArray* %s;" a;
+      Some (fun n -> line fc "%s = %s;" a (make (Printf.sprintf "stn_comp_room(%s)" n)))
+    end else begin
+      line fc "StnArray* %s = %s;" a (make "4");
+      None
+    end in
+  comp_loops fc comps ?count (fun () ->
+      let v = own fc (expr fc body) body.ty in
+      let n = tmp fc elt v in
+      line fc "%s(&%s, %s, %s);" (if region then "STN_VS_PUSH" else "STN_PUSH") a (cty st elt) n);
+  a
+
+(* the loops of a comprehension, with [sink] run for each element, in a statement frame of its own;
+   [count] is given how many turns the first loop makes, once its source is held *)
+and comp_loops fc (comps : tcomp list) ?count (sink : unit -> unit) =
+      let first = ref true in
       let rec go = function
         | [] ->
             push fc FStmt;
             sink ();
             pop fc
         | cp :: rest ->
-            loop_over fc cp.csrc cp.cvar (fun () ->
+            let count = if !first then count else None in
+            first := false;
+            loop_over fc cp.csrc cp.cvar ?count (fun () ->
                 match cp.ccond with
                 | Some c ->
                     push fc FStmt;
@@ -3409,7 +3435,7 @@ and hold_busy fc (e : texpr) =
 
 (* ---------- loops ---------- *)
 
-and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?indexed_body (body : unit -> unit) =
+and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_array ?indexed_body (body : unit -> unit) =
   (* [before] runs once the source is evaluated and held, and the loop is about to start: it is
      where the arrays the body uses are hoisted, which must see what the source did to them *)
   let st = fc.st in
@@ -3419,6 +3445,7 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?i
       let lo = tmp fc it (expr fc a).c and hi = tmp fc it (expr fc b).c in
       let i = fresh st "_i" in
       before ();
+      Option.iter (fun k -> k (Printf.sprintf "(%s < %s ? (uint64_t)%s - (uint64_t)%s : 0)" lo hi hi lo)) count;
       let range_var = match p, natural_bound fc a, natural_bound fc b with
         | TPVar v, Some _, Some upper when upper > 0L && not v.vmut && not v.vcell ->
             Some (v.vid, Int64.pred upper)
@@ -3684,6 +3711,7 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?i
       line fc "%s const* %s = (%s const*)%s->data; int64_t %s = stn_len(%s);"
         (ct fc et) data (ct fc et) av len av;
       before ();
+      Option.iter (fun k -> k (Printf.sprintf "(uint64_t)%s" len)) count;
       if indexed_body <> None && not (needs_rc st et) then line fc "#pragma GCC unroll 2";
       line fc "for (int64_t %s = 0; %s < %s; %s++) {" i i len i;
       fc.ind <- fc.ind + 1;
@@ -5042,6 +5070,20 @@ and stmt_at fc (s : tstmt) =
        let f = List.hd fc.frames in
        fc.frames <- List.tl fc.frames;
        emit_drops fc f;
+       own_in fc a (TNamed ("__stack_array", [ elt ]));
+       declare_var ~owned:false fc v a;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SLet (TPVar v, ({ e = XComp (body, comps); _ } as e)) when Escape.array_stays v && stacks_on () ->
+       (* a comprehension that stays is built on the value stack, which the end of the scope
+          takes back to the mark *)
+       let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       let a = comprehension fc (ts fc e.ty) body comps ~region:true in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc m (TNamed ("__vs_mark", []));
        own_in fc a (TNamed ("__stack_array", [ elt ]));
        declare_var ~owned:false fc v a;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames

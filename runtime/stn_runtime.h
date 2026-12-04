@@ -463,6 +463,50 @@ void      stn_array_push_slow8(StnArray** a, uint64_t word);
         else { T stn_value_ = (v); stn_array_push_slow(stn_slot_, &stn_value_); }   \
     } while (0)
 
+/* ---- the value stack: values that do not outlive a scope (milestone 3) ----
+   A value the compiler shows does not outlive the scope that makes it, and that holds no counted
+   value, is put here rather than in a buffer of its own: a bump of a pointer, and nothing to free
+   one by one. The scope takes a mark before the value is made and goes back to it at its end,
+   so the space is used again by the next turn of a loop and the stack is no larger than the
+   values live at once. It is a chain of blocks; going back past a block keeps one block to use
+   next, so a scope that crosses the end of a block does not allocate each time. Single-threaded,
+   like the free lists, until milestone 6. */
+typedef struct stn_vblock { struct stn_vblock* prev; size_t size; _Alignas(16) char data[]; } stn_vblock;
+typedef struct stn_vstack { char* top; char* end; stn_vblock* blk; } stn_vstack;
+typedef struct stn_vmark { char* top; stn_vblock* blk; } stn_vmark;
+extern stn_vstack stn_vs;
+void* stn_vs_alloc_slow(size_t n);
+void  stn_vs_unwind(stn_vmark m);
+static inline __attribute__((always_inline)) stn_vmark stn_vs_mark(void) { return (stn_vmark){ stn_vs.top, stn_vs.blk }; }
+static inline __attribute__((always_inline)) void stn_vs_release(stn_vmark m) {
+    if (__builtin_expect(m.blk == stn_vs.blk, 1)) stn_vs.top = m.top; else stn_vs_unwind(m);
+}
+/* n is a multiple of 16 */
+static inline __attribute__((always_inline)) void* stn_vs_alloc(size_t n) {
+    if (__builtin_expect((size_t)(stn_vs.end - stn_vs.top) >= n, 1)) { void* p = stn_vs.top; stn_vs.top += n; return p; }
+    return stn_vs_alloc_slow(n);
+}
+#define STN_VS_ROUND(n) (((size_t)(n) + 15) & ~(size_t)15)
+/* An array on the value stack, with room for cap elements: not counted, so nothing frees it but
+   the mark of its scope. A debug build counts it, to check at that mark that nothing kept it. */
+StnArray* stn_vs_array_new(const StnElemOps* ops, int64_t cap);
+/* twice the room: in place when the array is the last thing on the stack and its block has room */
+void stn_vs_array_grow(StnArray** pa);
+#define STN_VS_PUSH(pa, T, v) do {                                                    \
+        StnArray* stn_va_ = *(pa);                                                    \
+        if (__builtin_expect(stn_va_->len < stn_va_->cap, 1))                         \
+            ((T*)stn_va_->data)[stn_va_->len++] = (v);                                \
+        else { T stn_vv_ = (v); stn_vs_array_grow(pa); stn_va_ = *(pa);               \
+               ((T*)stn_va_->data)[stn_va_->len++] = stn_vv_; }                       \
+    } while (0)
+/* The parts joined, as a view of bytes on the value stack (or inline, when short): a view is not
+   counted, and duplicating it copies its bytes, so a copy that is kept owns its own. */
+StnStr stn_vs_str_concat_n(int n, StnStr* parts);   /* borrows parts */
+
+/* The room a comprehension starts with when its source says how many elements are coming: all of
+   them, up to a bound past which it grows by doubling. */
+static inline int64_t stn_comp_room(uint64_t n) { return n > 65536 ? 65536 : (int64_t)n; }
+
 /* takes the element; constant time on average, since capacity doubles */
 static inline void stn_array_push(StnArray** pa, const void* elem) {
     StnArray* a = *pa;
