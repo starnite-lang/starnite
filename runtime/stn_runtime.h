@@ -680,6 +680,19 @@ static inline uint8_t stn_iter_next(StnIter* root, void* out) {
     return stn_iter_next_slow(root, a, r, out);
 }
 
+/* stn_iter_next for an iterator that is likely of one instance, whose resume and step are given:
+   when it is, and is not handing on to another, the step is called by name, which the C compiler
+   can write in place; the iterator it is otherwise asked through its pointer, as usual. */
+static inline uint8_t stn_iter_next_as(StnIter* root, void* out, uint8_t (*resume)(StnIter*, void*),
+                                       uint8_t (*step)(StnIter*, void*)) {
+    if (__builtin_expect(root->active == NULL && root->resume == resume, 1)) {
+        uint8_t r = step(root, out);
+        if (__builtin_expect(r == 1, 1)) return 1;
+        return stn_iter_next_slow(root, root, r, out);
+    }
+    return stn_iter_next(root, out);
+}
+
 /* an iterator that was moved out of its variable leaves an odd pointer there, which is not read */
 static inline void stn_iter_drop(StnIter* it) { if (!((uintptr_t)it & 1)) stn_drop(it, it->release); }
 

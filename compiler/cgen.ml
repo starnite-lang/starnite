@@ -449,6 +449,12 @@ let known_code : (int, string) Hashtbl.t = Hashtbl.create 8
 (* An instance written for closures given at the call (see call_instance): by the instance, the
    parameters that are such a closure, each with the name of its code *)
 let spec_codes : (string, (int * string) list) Hashtbl.t = Hashtbl.create 16
+(* the instances written for the function that yields which a parameter is given at the call
+   (see spec_instance), by instance: the parameter's position and that function's instance *)
+let spec_producers : (string, (int * string) list) Hashtbl.t = Hashtbl.create 16
+(* a parameter, or the variable a loop reads it through, that likely holds an iterator of a known
+   instance: stn_iter_next_as asks that instance by name when it does *)
+let known_producer : (int, string) Hashtbl.t = Hashtbl.create 16
 (* the instance the last call written called *)
 let last_instance = ref ""
 (* The parameters of the function being compiled that are closures, by their C name: the code of
@@ -2008,7 +2014,7 @@ and u_argument ?soft fc (a : texpr) (what : string) : string =
     c
   end
 
-and args_c ?(codes : (int * string) list ref = ref []) ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
+and args_c ?(codes : (int * string) list ref = ref []) ?(producers : (int * string) list ref = ref []) ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
   (* Arguments are evaluated left to right (section 4.4). A read-only argument is a C expression
      that is read when the call is made, after the arguments that follow it have run; when it
      names something they can change, a variable declared with var or a place inside one, and
@@ -2069,6 +2075,14 @@ and args_c ?(codes : (int * string) list ref = ref []) ?(needs : bool list = [])
              end else `Arg (borrow fc x ta.a.ty) in
          (* a closure written here: the code it runs is known, by name *)
          (match ta.a.e with XLambda _ when !last_closure <> "" -> codes := (!position, !last_closure) :: !codes | _ -> ());
+         (* an iterator made here by a call of a function that yields: its instance is known *)
+         (match ta.a.e with
+          | XCall (CFn (u, _), _, _) when !last_instance <> ""
+              && (match Hashtbl.find_opt fc.st.prog.fns u with
+                  | Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody)
+                  | None -> false) ->
+              producers := (!position, !last_instance) :: !producers
+          | _ -> ());
          r)
        (List.combine needs soft)
        (with_later (List.combine params targs))) in
@@ -2291,8 +2305,8 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
     line fc "%s* %s = %s(%s);" (ct fc t) p (Lazy.force name) (String.concat ", " avs);
     { c = "(*" ^ p ^ ")"; owned = false }
   end else
-  let codes = ref [] in
-  let avs = args_c ~codes ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
+  let codes = ref [] and producers = ref [] in
+  let avs = args_c ~codes ~producers ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
   (* sort_by with a comparison whose code is known here, a closure written at the call or a local
      function: the sort is written here, with a helper for that comparison, which it calls by name
      (see sortby_helper); any other comparison goes through the instance, by its pointer *)
@@ -2329,7 +2343,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
       line fc "}";
       { c = "0"; owned = false }
   | None ->
-  let name = match spec_instance st uname tys targs !codes with
+  let name = match spec_instance st uname tys targs !codes !producers with
     | Some cname -> entry cname
     | None -> Lazy.force name in
   last_instance := name;
@@ -2351,7 +2365,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
    call of that parameter calls the code by name, so that the C compiler can write it in place,
    as Rust does with a closure, which has a type of its own. A parameter that is a cell, or that
    is mut, may be another closure by the time it is called, and is left alone. *)
-and spec_instance st uname tys (targs : targ list) (codes : (int * string) list) : string option =
+and spec_instance st uname tys (targs : targ list) (codes : (int * string) list) (producers : (int * string) list) : string option =
   if env_on "STN_NO_SPECIALIZE" then None else
   let tf = Hashtbl.find st.prog.fns uname in
   if List.length tf.fparams <> List.length targs then None else
@@ -2363,13 +2377,26 @@ and spec_instance st uname tys (targs : targ list) (codes : (int * string) list)
       match code with
       | Some c when not pv.vcell && not pv.vmut && ta.amode <> MMut && calls_param tf pv -> [ (i, c) ]
       | _ -> []) (List.combine tf.fparams targs)) in
-  if known = [] then None else begin
+  (* A function that yields and reads an iterator it is given, given one made at the call by
+     another function that yields: an instance of its own asks that one for its values by name,
+     once it has checked the iterator is still that one (stn_iter_next_as), which holds whatever
+     the function does with the parameter (a take parameter may be given another), so that the C
+     compiler can write one into the other where the loop was not fused (bench/iter). *)
+  let fed =
+    if not (List.mem "yield" tf.fsig.smods) || env_on "STN_NO_PRODUCER" then [] else
+    List.filter (fun (i, _) ->
+        i < List.length tf.fparams
+        && not (List.nth tf.fparams i).vcell) producers
+    |> List.sort compare in
+  if known = [] && fed = [] then None else begin
     let base = inst_name uname tys in
     let strip c = if Filename.check_suffix c "_code" then Filename.chop_suffix c "_code" else c in
-    let cname = base ^ "__k" ^ String.concat "_" (List.map (fun (_, c) -> strip c) known) in
+    let cname = base ^ (if known = [] then "" else "__k" ^ String.concat "_" (List.map (fun (_, c) -> strip c) known))
+                ^ (if fed = [] then "" else "__p" ^ String.sub (Digest.to_hex (Digest.string (String.concat "," (List.map snd fed)))) 0 8) in
     if not (Hashtbl.mem st.instances cname) then begin
       Hashtbl.replace st.instances cname ();
-      Hashtbl.replace spec_codes cname known;
+      if known <> [] then Hashtbl.replace spec_codes cname known;
+      if fed <> [] then Hashtbl.replace spec_producers cname fed;
       let size = List.fold_left (fun n t -> n + type_size t) 0 tys in
       Hashtbl.replace st.asked_by cname (uname, size, !(st.compiling));
       Queue.add (cname, uname, tys) st.queue
@@ -5255,6 +5282,8 @@ and stmt fc (s : tstmt) =
      when String.length v.vname > 7 && String.sub v.vname 0 7 = "__iter_"
           && (match Hashtbl.find_opt fc.st.prog.fns u with Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody) | None -> false) ->
        Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_step")
+   | SVar (v, { e = XVar p; _ }) when Hashtbl.mem known_producer p.vid ->
+       Hashtbl.replace known_producer v.vid (Hashtbl.find known_producer p.vid)
    | _ -> ());
   last_instance := "";
   let saved = !(fc.st.cur) in
@@ -5727,6 +5756,9 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let ok =
         match (arg 0).a.e with
         | XVar v when Hashtbl.mem gen_known v.vid -> tmp fc TBool (Printf.sprintf "%s(%s, &%s)" (Hashtbl.find gen_known v.vid) it x)
+        | XVar v when Hashtbl.mem known_producer v.vid ->
+            let p = Hashtbl.find known_producer v.vid in
+            tmp fc TBool (Printf.sprintf "stn_iter_next_as(%s, &%s, %s_resume, %s_step)" it x p p)
         | _ -> tmp fc TBool (Printf.sprintf "stn_iter_next(%s, &%s)" it x) in
       (* an iterator that can fail: the failure is this call's *)
       (match repr (ts fc (arg 0).a.ty) with
@@ -6275,6 +6307,15 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
 
 (* ---------- function instances ---------- *)
 let rec compile_instance st cname uname tys =
+  match Hashtbl.find_opt spec_producers cname with
+  | Some fed ->
+      let tf = Hashtbl.find st.prog.fns uname in
+      let vids = List.map (fun (i, p) -> let v = (List.nth tf.fparams i).vid in Hashtbl.replace known_producer v p; v) fed in
+      Fun.protect ~finally:(fun () -> List.iter (Hashtbl.remove known_producer) vids)
+        (fun () -> compile_codes st cname uname tys)
+  | None -> compile_codes st cname uname tys
+
+and compile_codes st cname uname tys =
   match Hashtbl.find_opt spec_codes cname with
   | Some known ->
       (* the parameters given a closure with known code call that code by name *)
