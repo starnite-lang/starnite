@@ -28,6 +28,33 @@ let cc_cmd o =
   | Some c -> c
   | None -> (match Sys.getenv_opt "CC" with Some c when c <> "" -> c | _ -> "cc")
 
+(* The runtime as the C compiler is to see it: its source, or, when STN_RUNTIME_CACHE names a
+   directory, an object compiled from it once for this source, compiler and set of flags and kept
+   there. The runtime is most of what a small program compiles (1.3 s of 1.5 at -O2), so a test
+   suite that builds hundreds of programs sets it. The name of the object is a digest of all three;
+   it is written under a name of its own and then renamed, so that builds running at once share it
+   without ever reading half of one. *)
+let runtime_object o flags dir =
+  let src = Filename.concat dir "stn_runtime.c" in
+  match Sys.getenv_opt "STN_RUNTIME_CACHE" with
+  | None | Some "" -> src
+  | Some cache ->
+      let key = Digest.to_hex (Digest.string (String.concat "\000" [ Runtime_src.header; Runtime_src.source; cc_cmd o; flags ])) in
+      let obj = Filename.concat cache (key ^ ".o") in
+      if Sys.file_exists obj then obj
+      else begin
+        (try Unix.mkdir cache 0o700 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+        let part = Printf.sprintf "%s.%d.part.o" (Filename.concat cache key) (Unix.getpid ()) in
+        let cmd = Printf.sprintf "%s -std=c11 %s -w -I%s -c %s -o %s" (cc_cmd o) flags (Filename.quote dir) (Filename.quote src) (Filename.quote part) in
+        if Sys.command cmd = 0 then begin
+          (try Unix.rename part obj with Unix.Unix_error _ -> ());
+          if Sys.file_exists obj then obj else src
+        end else begin
+          (try Sys.remove part with _ -> ());
+          src
+        end
+      end
+
 let build o (prog : Types.tprog) (exe : string) =
   let c = Cgen.emit ?explain:o.explain ~profile:o.profile prog ~debug:(not o.release) in
   let dir = scratch_dir () in
@@ -44,9 +71,10 @@ let build o (prog : Types.tprog) (exe : string) =
   let flags = if o.counters then flags ^ " -DSTN_COUNTERS" else flags in
   (* for the tests: a release build that still checks what the compiler took to be unique *)
   let flags = if Sys.getenv_opt "STN_CHECK_UNIQUE" <> None then flags ^ " -DSTN_CHECK_UNIQUE" else flags in
+  let runtime = runtime_object o flags dir in
   let cmd =
     Printf.sprintf "%s -std=c11 %s -w -I%s -o %s %s %s -lm" (cc_cmd o) flags (Filename.quote dir) (Filename.quote exe)
-      (Filename.quote cfile) (Filename.quote (Filename.concat dir "stn_runtime.c"))
+      (Filename.quote cfile) (Filename.quote runtime)
   in
   let status = Sys.command cmd in
   List.iter (fun f -> try Sys.remove (Filename.concat dir f) with _ -> ()) [ "stn_runtime.h"; "stn_runtime.c"; "main.c" ];

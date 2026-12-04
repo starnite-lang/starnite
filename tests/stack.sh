@@ -12,16 +12,32 @@ starnite=${STARNITE:-"$root/_build/default/compiler/main.exe"}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fail=0; pass=0
-for f in "$here"/run/*.stn; do
-    name=$(basename "$f" .stn)
-    grep -q 'fn(\|^  *fn \|any ' "$f" || continue
-    [ -f "$here/run/$name.stdin-dir" ] && continue
-    rel=${f#"$root/"}
-    for mode in "" --release; do
-        (cd "$root" && STN_NO_STACK=1 "$starnite" run $mode "$rel" < /dev/null > "$tmp/out" 2>&1; echo "exit $?" >> "$tmp/out")
-        if cmp -s "$tmp/out" "$here/run/$name.out"; then pass=$((pass + 1))
-        else echo "FAIL stack/$name every closure on the heap ${mode:-debug}"; diff "$here/run/$name.out" "$tmp/out" | head -10; fail=$((fail + 1)); fi
-    done
+# each program is checked by a process of its own, one for each processor (JOBS), with the runtime
+# compiled once for each set of flags (STN_RUNTIME_CACHE); the results are read back in order
+jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}
+export STN_RUNTIME_CACHE=${STN_RUNTIME_CACHE:-"$tmp/runtime"}
+export here root starnite tmp
+mkdir -p "$tmp/res"
+cat > "$tmp/one.sh" <<'ONE'
+f=$1
+name=$(basename "$f" .stn)
+grep -q 'fn(\|^  *fn \|any ' "$f" || exit 0
+[ -f "$here/run/$name.stdin-dir" ] && exit 0
+rel=${f#"$root/"}
+out="$tmp/out.$name"
+for mode in "" --release; do
+    (cd "$root" && STN_NO_STACK=1 "$starnite" run $mode "$rel" < /dev/null > "$out" 2>&1; echo "exit $?" >> "$out")
+    if cmp -s "$out" "$here/run/$name.out"; then echo pass
+    else echo "FAIL stack/$name every closure on the heap ${mode:-debug}"; diff "$here/run/$name.out" "$out" | head -10; echo FAILED; fi
+done > "$tmp/res/$name" 2>&1
+rm -f "$out"
+ONE
+ls "$here"/run/*.stn | xargs -P "$jobs" -n 1 sh "$tmp/one.sh"
+for r in "$tmp"/res/*; do
+    [ -f "$r" ] || continue
+    grep -v '^pass$\|^FAILED$' "$r"
+    pass=$((pass + $(grep -c '^pass$' "$r")))
+    fail=$((fail + $(grep -c '^FAILED$' "$r")))
 done
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
