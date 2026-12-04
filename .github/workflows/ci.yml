@@ -28,7 +28,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
       # the runtime is compiled once per set of flags and linked into every program
-      STN_RUNTIME_CACHE: ${{ runner.temp }}/stn-runtime
+      STN_RUNTIME_CACHE: /tmp/stn-runtime
     steps:
       - uses: actions/checkout@v4
       - name: Install OCaml, dune and the C compiler
@@ -90,7 +90,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      STN_RUNTIME_CACHE: ${{ runner.temp }}/stn-runtime
+      STN_RUNTIME_CACHE: /tmp/stn-runtime
     steps:
       - uses: actions/checkout@v4
       - name: Install OCaml and dune
@@ -130,7 +130,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      STN_RUNTIME_CACHE: ${{ runner.temp }}/stn-runtime
+      STN_RUNTIME_CACHE: /tmp/stn-runtime
     steps:
       - uses: actions/checkout@v4
       - name: Install OCaml and dune
