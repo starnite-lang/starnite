@@ -60,12 +60,49 @@ let trait_stays (tr : string) (m : string) (i : int) : bool =
           List.for_all (fun methods -> match List.assoc_opt m methods with Some g -> stays g i | None -> false) impls
       | _ -> false)
 
-(* Walks [e]. [tracked v] says whether v is a parameter whose uses are being judged; a use that
-   is not one of the two allowed raises. *)
+(* A value of this type holds nothing that is counted: dropping it releases nothing but itself.
+   An array of such elements can be placed in a frame (section 10.2) with nothing to release
+   inside it, and what is read out of it is a plain value, which cannot keep the array. *)
+let rec count_free (t : ty) : bool =
+  match repr t with
+  | TInt _ | TFloat | TF32 | TBool | TChar | TUnit | TNever | TDur | TBytes -> true
+  | TTuple ts -> List.for_all count_free ts
+  | _ -> false
+
+let is_array (t : ty) = match repr t with TArray _ -> true | _ -> false
+
+(* A value that holds no function and no trait value, so nothing that could write a variable of
+   the caller: numbers, strings, and arrays of them. A call that is lent only such values, and
+   whose function has no other way out, can keep an array it is lent only through its result, and
+   a result that holds no array cannot hold that one. There is no other place a call can leave a
+   value in: what a function writes is its mut parameters', and a value sent elsewhere goes
+   through a channel (milestone 6). *)
+let rec inert (t : ty) : bool =
+  match repr t with
+  | TStr -> true
+  | TArray et -> inert et
+  | t -> count_free t
+
+let cannot_hold_array (t : ty) = count_free t || repr t = TStr
+
+(* a named function, a built-in, or a trait's method: not a closure, which may write what it captured *)
+let callee_inert = function CFn _ | CBuiltin _ | CTrait _ -> true | CClosure _ -> false
+
+(* Walks [e]. [tracked v] says whether v is a value whose uses are being judged; a use that
+   is not one of those allowed raises. Besides the uses of a function or a trait value above,
+   an array may have an element read, be looped over, be sliced (a slice is a copy), be compared,
+   and be lent to a built-in that is lent everything it is given and gives back a value that
+   holds nothing counted, such as its length: none of these can keep it. *)
 let rec walk tracked (e : texpr) : unit =
   let w = walk tracked in
+  let lent (x : texpr) = match x.e with XVar v when tracked v && is_array v.vty -> () | _ -> w x in
   match e.e with
   | XVar v -> if tracked v then raise (Escapes (v.vid, e.l))
+  | XIndex (a, i) when is_array a.ty -> lent a; w i
+  | XSlice (a, lo, hi) when is_array a.ty -> lent a; w lo; w hi
+  | XBin (_, a, b) when count_free e.ty -> lent a; lent b
+  | XCall (callee, targs, _) when callee_inert callee && cannot_hold_array e.ty && List.for_all (fun (ta : targ) -> ta.amode = MBorrow && inert ta.a.ty) targs ->
+      List.iter (fun (ta : targ) -> lent ta.a) targs
   | XLit _ | XFnRef _ | XNone -> ()
   | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
   | XCall (callee, targs, _) ->
@@ -101,6 +138,7 @@ and lambda tracked l (lam : lambda) =
 
 and iter tracked = function
   | IRange (a, b) -> walk tracked a; walk tracked b
+  | IArray ({ e = XVar v; _ }, _) when tracked v && is_array v.vty -> ()
   | IArray (a, _) -> walk tracked a
 
 and stmt tracked (s : tstmt) : unit =
@@ -121,7 +159,7 @@ let eligible (f : tfn) : bool array =
   let yields = List.mem "yield" f.fsig.smods in
   Array.of_list
     (List.map2
-       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ | TAny _ -> true | _ -> false))
+       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ | TAny _ | TArray _ -> true | _ -> false))
        f.fsig.sparams f.fparams)
 
 let compute (prog : tprog) : unit =
@@ -359,7 +397,9 @@ let compute_inlined (prog : tprog) : unit =
   Hashtbl.iter
     (fun name (f : tfn) ->
       match Hashtbl.find_opt summaries name, Hashtbl.find_opt calls name with
-      | Some a, Some (_, _, size) when Array.exists (fun b -> b) a && size <= small_enough && f.fsig.smods = [] ->
+      | Some a, Some (_, _, size)
+        when List.exists2 (fun b (v : var) -> b && (match repr v.vty with TFn _ | TAny _ -> true | _ -> false)) (Array.to_list a) f.fparams
+             && size <= small_enough && f.fsig.smods = [] ->
           let seen = Hashtbl.create 16 in
           let ok = ref true in
           let rec go g =
@@ -384,3 +424,53 @@ let compute_inlined (prog : tprog) : unit =
               Hashtbl.replace inlined name ()
           | _ -> ()))
     prog.fns
+
+(* ---------- arrays that stay ---------- *)
+
+(* An array literal of elements that hold nothing counted, bound by let to a name whose every use
+   is one of those [walk] allows, is built in the frame of its block (section 10.2): it is not
+   allocated, not counted and not released. So is one written as an argument for a parameter that
+   stays. Only literals small enough for a frame are taken, and not in a function that yields,
+   whose locals may live in a frame on the heap. *)
+let stack_arrays : (int, unit) Hashtbl.t = Hashtbl.create 64      (* by the vid of the name *)
+let stack_literals : (string * int * int, unit) Hashtbl.t = Hashtbl.create 64   (* by where the literal starts *)
+
+let max_frame_bytes = 4096
+
+let small_literal (e : texpr) =
+  match e.e, repr e.ty with
+  | XArray es, TArray et -> count_free et && es <> [] && 16 * (List.length es + 2) <= max_frame_bytes
+  | _ -> false
+
+let array_stays (v : var) = Hashtbl.mem stack_arrays v.vid
+let literal_stays (e : texpr) = Hashtbl.mem stack_literals (e.l.file, e.l.line, e.l.col)
+
+let compute_arrays_in (body : texpr) : unit =
+  let found = ref [] in
+  each_expr
+    (fun s ->
+      match s.st with
+      | SLet (TPVar v, x) when small_literal x && not v.vmut && not v.vcell -> found := v :: !found
+      | _ -> ())
+    (fun e ->
+      match e.e with
+      | XCall (CFn (g, _), targs, _) ->
+          List.iteri (fun i (ta : targ) -> if ta.amode = MBorrow && small_literal ta.a && stays g i then
+                         Hashtbl.replace stack_literals (ta.a.l.file, ta.a.l.line, ta.a.l.col) ()) targs
+      | _ -> ())
+    body;
+  let live = Hashtbl.create 8 in
+  List.iter (fun (v : var) -> Hashtbl.replace live v.vid ()) !found;
+  let again = ref (!found <> []) in
+  while !again do
+    again := false;
+    (try walk (fun v -> Hashtbl.mem live v.vid) body
+     with Escapes (vid, _) -> Hashtbl.remove live vid; again := true)
+  done;
+  Hashtbl.iter (fun vid () -> Hashtbl.replace stack_arrays vid ()) live
+
+let compute_arrays (prog : tprog) : unit =
+  Hashtbl.reset stack_arrays;
+  Hashtbl.reset stack_literals;
+  Hashtbl.iter (fun _ (f : tfn) -> if not (List.mem "yield" f.fsig.smods) then compute_arrays_in f.fbody) prog.fns;
+  List.iter (fun (_, body, _, _, where) -> List.iter compute_arrays_in (body :: Option.to_list where)) prog.tests

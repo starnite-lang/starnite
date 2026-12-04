@@ -412,6 +412,8 @@ and drop_stmt st t e =
       (if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a trait value boxed on the stack was kept\"); " e else "")
       ^ (if needs_rc st at then drop_stmt st at (Printf.sprintf "(*(%s*)%s->data)" (cty st at) e) else "")
   | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
+  | TNamed ("__stack_array", _) ->
+      if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"an array kept on the stack was kept\");" e else ""
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_drop(%s, stn_map_release);" e
@@ -915,6 +917,8 @@ let gen_mode : gen option ref = ref None
 let stack_closure = ref false
 (* the same for the value that is boxed next as a trait value *)
 let stack_any = ref false
+(* the same for the array literal that comes next *)
+let stack_array = ref false
 (* the closure last built in a frame: its name, and the type that its release is registered with *)
 let last_stack_closure : (string * ty) ref = ref ("", TUnit)
 let stacks_on () = (match !gen_mode with None -> true | Some _ -> false) && not (env_on "STN_NO_STACK")
@@ -1521,6 +1525,7 @@ let rec expr fc (e : texpr) : r =
   if boxy fc.st (ts fc e.ty) then begin
     let fresh = match e.e with
       | XVar v -> r.owned && Hashtbl.mem u_vars v.vid && not v.vcell
+      | XArray _ when Escape.literal_stays e -> false
       | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.for_all (u_is_fresh fc) es
       | XCall (CBuiltin ("copy@T", _), _, _) -> true
       | XCall (CBuiltin (("filled@Int" | "repeat@Array" | "chars@Str" | "split@Str"), _), _, _) -> flat fc.st (ts fc e.ty)
@@ -1615,6 +1620,12 @@ and expr_at fc (e : texpr) : r =
       let vs = List.map (fun x -> own fc (expr fc x) x.ty) es in
       let vs = List.map2 (fun v x -> tmp fc x.ty v) vs es in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " vs)); owned = true }
+  | XArray es when !stack_array ->
+      stack_array := false;
+      let elt = match repr t with TArray et -> et | _ -> assert false in
+      let a = stack_array_of fc elt es in
+      own_in fc a (TNamed ("__stack_array", [ elt ]));
+      { c = a; owned = false }
   | XArray es ->
       let elt = match repr t with TArray et -> et | _ -> assert false in
       let a = tmp fc t (Printf.sprintf "stn_array_new(%s, %d)" (elem_ops st elt) (max 1 (List.length es))) in
@@ -2008,10 +2019,12 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
              (match ta.a.e with
               | XLambda _ when stays !position && stacks_on () -> stack_closure := true
               | XPack p when stays !position && stacks_on () && (match repr (ts fc p.ty) with TAny _ -> false | _ -> true) -> stack_any := true
+              | XArray _ when stays !position && stacks_on () && Escape.literal_stays ta.a -> stack_array := true
               | _ -> ());
              let x = expr fc ta.a in
              stack_closure := false;
              stack_any := false;
+             stack_array := false;
              let later_writes = List.exists (fun ((_, (la : targ))) -> la.amode = MMut || not (writes_nothing la.a)) later in
              if later_writes && can_change ta.a && not x.owned then begin
                if rc fc ta.a.ty then begin
@@ -4036,6 +4049,22 @@ and hoistable (v : var) (body : texpr list) : bool option =
 
 (* ---------- statements ---------- *)
 
+(* An array literal that stays (section 10.2), built in this frame: a block of the array's size in
+   which its elements are written, with a count that is not kept. Its elements hold nothing counted
+   (Escape.count_free), so there is nothing to release, and nothing can keep it. A debug build counts
+   it all the same and checks, where it ends, that nothing kept it. *)
+and stack_array_of fc elt (es : texpr list) : string =
+  let st = fc.st in
+  let vs = List.map (fun x -> tmp fc elt (own fc (expr fc x) x.ty)) es in
+  let n = List.length vs in
+  let b = fresh st "_sa" in
+  let ec = cty st elt in
+  line fc "_Alignas(16) char %s_b[sizeof(StnArray) + %d * sizeof(%s)]; StnArray* %s = (StnArray*)%s_b;" b n ec b b;
+  line fc "%s->h = (stn_header){ .rc = 1, .flags = %s }; %s->len = %s->cap = %d; %s->ops = %s;" b
+    (if st.debug then "0" else "STN_NOCOUNT") b b n b (elem_ops st elt);
+  List.iteri (fun i v -> line fc "((%s*)%s->data)[%d] = %s;" ec b i v) vs;
+  b
+
 (* The cell of a variable that closures share (section 13.3): a heap block, or a place in this frame
    when none of those closures can outlive the block (section 10.2). The result is the kind its
    release is registered with. *)
@@ -5006,6 +5035,16 @@ and stmt_at fc (s : tstmt) =
   note fc (s.sl, "this statement");
   push fc FStmt;
   (match s.st with
+   | SLet (TPVar v, ({ e = XArray es; _ } as e)) when Escape.array_stays v && stacks_on () ->
+       (* an array that stays is built in the frame of its block (section 10.2) *)
+       let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
+       let a = stack_array_of fc elt es in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc a (TNamed ("__stack_array", [ elt ]));
+       declare_var ~owned:false fc v a;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, e) when borrows_array_string fc v e ->
        let c = (expr fc e).c in
        let f = List.hd fc.frames in
@@ -6420,6 +6459,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   Escape.compute prog;
   Escape.compute_locals prog;
   Escape.compute_inlined prog;
+  Escape.compute_arrays prog;
   if not !u_inferring then begin
     (* which results are unique without being declared so: see u_inferred *)
     Hashtbl.reset u_inferred;

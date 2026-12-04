@@ -37,7 +37,7 @@ let final = [ "stn_trap_str" ]
 
 (* C itself, and the functions of its library that the generated code uses *)
 let c_names = [
-  "if"; "for"; "while"; "switch"; "return"; "sizeof"; "do"; "else"; "case"; "goto"; "break"; "continue"; "default";
+  "if"; "for"; "while"; "switch"; "return"; "sizeof"; "_Alignas"; "do"; "else"; "case"; "goto"; "break"; "continue"; "default";
   "INT64_C"; "UINT64_C"; "INT32_C"; "UINT32_C"; "memcpy"; "memcmp"; "memmove"; "memset"; "offsetof";
   "fmod"; "fmodf"; "sqrt"; "sqrtf"; "floor"; "floorf"; "ceil"; "ceilf"; "fabs"; "fabsf"; "trunc"; "truncf";
   "round"; "roundf"; "pow"; "powf"; "exp"; "log"; "sin"; "cos"; "tan"; "isnan"; "isinf"; "isfinite";
