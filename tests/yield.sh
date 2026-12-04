@@ -53,11 +53,16 @@ tmp="$tmp/w.$name"; mkdir -p "$tmp"
 mv "$tmp.res" "$(dirname "$tmp")/res/$name"
 rm -rf "$tmp"
 ONE
-ls "$here"/run/yield_*.stn | xargs -P "$jobs" -n 1 sh "$tmp/one.sh"
-for r in "$tmp"/res/*; do
+# A report is moved into place only when its worker has finished: a worker that failed to start,
+# or was killed part way, leaves none, and that is a failure, as is xargs failing.
+ls "$here"/run/yield_*.stn > "$tmp/list"
+xargs -P "$jobs" -n 1 sh "$tmp/one.sh" < "$tmp/list" || { echo "FAIL the workers: xargs exited with status $?"; fail=$((fail + 1)); }
+while read -r f; do
+    name=$(basename "$f" .stn); r="$tmp/res/$name"
+    if [ ! -f "$r" ]; then echo "FAIL yield/$name: no complete report (its worker did not finish)"; fail=$((fail + 1)); continue; fi
     grep -v '^pass$\|^FAILED$' "$r"
     pass=$((pass + $(grep -c '^pass$' "$r")))
     fail=$((fail + $(grep -c '^FAILED$' "$r")))
-done
+done < "$tmp/list"
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

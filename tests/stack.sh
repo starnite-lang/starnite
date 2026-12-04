@@ -21,23 +21,29 @@ mkdir -p "$tmp/res"
 cat > "$tmp/one.sh" <<'ONE'
 f=$1
 name=$(basename "$f" .stn)
-grep -q 'fn(\|^  *fn \|any ' "$f" || exit 0
-[ -f "$here/run/$name.stdin-dir" ] && exit 0
+res="$tmp/res/$name"
+# a program with nothing to check here still reports, so that a report missing is a worker lost
+if ! grep -q 'fn(\|^  *fn \|any ' "$f" || [ -f "$here/run/$name.stdin-dir" ]; then : > "$res"; exit 0; fi
 rel=${f#"$root/"}
 out="$tmp/out.$name"
 for mode in "" --release; do
     (cd "$root" && STN_NO_STACK=1 "$starnite" run $mode "$rel" < /dev/null > "$out" 2>&1; echo "exit $?" >> "$out")
     if cmp -s "$out" "$here/run/$name.out"; then echo pass
     else echo "FAIL stack/$name every closure on the heap ${mode:-debug}"; diff "$here/run/$name.out" "$out" | head -10; echo FAILED; fi
-done > "$tmp/res/$name" 2>&1
+done > "$res.part" 2>&1
+mv "$res.part" "$res"
 rm -f "$out"
 ONE
-ls "$here"/run/*.stn | xargs -P "$jobs" -n 1 sh "$tmp/one.sh"
-for r in "$tmp"/res/*; do
-    [ -f "$r" ] || continue
+# A report is moved into place only when its worker has finished: a worker that failed to start,
+# or was killed part way, leaves none, and that is a failure, as is xargs failing.
+ls "$here"/run/*.stn > "$tmp/list"
+xargs -P "$jobs" -n 1 sh "$tmp/one.sh" < "$tmp/list" || { echo "FAIL the workers: xargs exited with status $?"; fail=$((fail + 1)); }
+while read -r f; do
+    name=$(basename "$f" .stn); r="$tmp/res/$name"
+    if [ ! -f "$r" ]; then echo "FAIL stack/$name: no complete report (its worker did not finish)"; fail=$((fail + 1)); continue; fi
     grep -v '^pass$\|^FAILED$' "$r"
     pass=$((pass + $(grep -c '^pass$' "$r")))
     fail=$((fail + $(grep -c '^FAILED$' "$r")))
-done
+done < "$tmp/list"
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

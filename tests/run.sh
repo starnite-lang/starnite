@@ -61,13 +61,24 @@ golden="$here/run/$name.out"
         elif [ ! -f "$golden" ]; then echo "FAIL run/$name: no golden output (run with UPDATE=1 and review)"; ok=0; fi
     fi
     [ $ok = 1 ] && echo PASS
-} > "$tmp/res/$name" 2>&1
+} > "$tmp/res/$name.part" 2>&1
+mv "$tmp/res/$name.part" "$tmp/res/$name"
 rm -rf "$w"
 ONE
-ls "$here"/run/*.stn | xargs -P "$jobs" -n 1 sh "$tmp/one.sh"
-for r in "$tmp"/res/*; do
-    if [ "$(tail -1 "$r")" = PASS ]; then pass=$((pass + 1)); else cat "$r"; fail=$((fail + 1)); fi
-done
+# A report is moved into place only when its worker has finished: a worker that failed to start,
+# or was killed part way, leaves none, and that is a failure, as is xargs failing. results reads
+# back the reports of the programs listed in $1, from the directory $2, for the kind $3.
+results() {
+    while read -r f; do
+        name=$(basename "$f" .stn); r="$2/$name"
+        if [ ! -f "$r" ]; then note "FAIL $3/$name: no complete report (its worker did not finish)"; fail=$((fail + 1))
+        elif [ "$(tail -1 "$r")" = PASS ]; then pass=$((pass + 1)); else cat "$r"; fail=$((fail + 1)); fi
+    done < "$1"
+}
+dispatch() { xargs -P "$jobs" -n 1 sh "$1" < "$2" || { note "FAIL the workers: xargs exited with status $?"; fail=$((fail + 1)); }; }
+ls "$here"/run/*.stn > "$tmp/list"
+dispatch "$tmp/one.sh" "$tmp/list"
+results "$tmp/list" "$tmp/res" run
 
 # With CORPUS_C_ONLY, as in the second job of the matrix, nothing below depends on the C compiler or
 # is the first job's to run: that is all.
@@ -82,13 +93,13 @@ name=$(basename "$f" .stn)
 want=$(head -1 "$f" | sed 's/^# expect: //')
 got=$(cd "$root" && "$starnite" check --json "${f#"$root/"}" 2>&1 | head -1 |
       sed -n 's/.*"code":"\([^"]*\)".*"line":\([0-9]*\),"col":\([0-9]*\).*/\1 \2:\3/p')
-if [ "$want" = "$got" ]; then echo PASS; else echo "FAIL errors/$name: expected '$want', got '$got'"; fi > "$tmp/eres/$name"
+if [ "$want" = "$got" ]; then echo PASS; else echo "FAIL errors/$name: expected '$want', got '$got'"; fi > "$tmp/eres/$name.part"
+mv "$tmp/eres/$name.part" "$tmp/eres/$name"
 ERR
 mkdir -p "$tmp/eres"
-ls "$here"/errors/*.stn | xargs -P "$jobs" -n 1 sh "$tmp/err.sh"
-for r in "$tmp"/eres/*; do
-    if [ "$(cat "$r")" = PASS ]; then pass=$((pass + 1)); else cat "$r"; fail=$((fail + 1)); fi
-done
+ls "$here"/errors/*.stn > "$tmp/elist"
+dispatch "$tmp/err.sh" "$tmp/elist"
+results "$tmp/elist" "$tmp/eres" errors
 fi
 
 # a program nested deeper than the compiler's own recursion is E0100, with the code in the JSON of --json
@@ -103,8 +114,11 @@ else note "FAIL a program nested too deeply: json code '$got', text '$text'"; fa
 # The checks of noalloc and inplace functions (section 9.6, compiler/verify.ml) take any name in
 # generated C that they do not know to allocate. STN_VERIFY_NAMES lists such names: there must be
 # none in the code of the corpus, or a function would be refused for an allocation it does not make.
-unlisted=$(ls "$here"/run/*.stn | STN_VERIFY_NAMES=1 xargs -P "$jobs" -I{} sh -c '"$1" emit-c "$2" 2>&1 >/dev/null | grep "^unlisted: "' _ "$starnite" {} | sort -u)
-if [ -z "$unlisted" ]; then pass=$((pass + 1)); else note "FAIL names the checks of section 9.6 do not know:"; note "$unlisted"; fail=$((fail + 1)); fi
+# Each worker exits 0 whether or not it found a name, so a status from xargs is a worker lost.
+if STN_VERIFY_NAMES=1 xargs -P "$jobs" -I{} sh -c '"$1" emit-c "$2" 2>&1 >/dev/null | grep "^unlisted: "; exit 0' _ "$starnite" {} < "$tmp/list" > "$tmp/unlisted"; then names_ok=1; else names_ok=0; fi
+unlisted=$(sort -u "$tmp/unlisted")
+if [ $names_ok = 0 ]; then note "FAIL the workers that look for unlisted names did not all finish"; fail=$((fail + 1))
+elif [ -z "$unlisted" ]; then pass=$((pass + 1)); else note "FAIL names the checks of section 9.6 do not know:"; note "$unlisted"; fail=$((fail + 1)); fi
 
 # test blocks, including rejection tests (section 20.2)
 for f in "$here"/unit/*.stn; do
