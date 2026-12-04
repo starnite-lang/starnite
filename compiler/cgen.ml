@@ -2090,9 +2090,14 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
       let fty = match repr (ts fc f.ty) with TFn ft -> ft | _ -> assert false in
       let ps = fty.fps in
       let avs = args_c fc ps targs in
+      (* A closure whose body only fails has the result type Never, which its code writes as Unit,
+         while the call may be used at any type: the call is made at the closure's own type, and
+         since it never returns a value, the value at the type of the call is one that is never read *)
+      let never = repr (ts fc fty.fret) = TNever in
+      let rt = if never then fty.fret else t in
       let res = fresh st "_r" and ev = fresh st "_e" in
-      line fc "%s %s; StnError %s;" (ct fc t) res ev;
-      let sigc = Printf.sprintf "uint8_t (*)(StnClosure*, %s*, StnError*%s)" (ct fc t)
+      line fc "%s %s; StnError %s;" (ct fc rt) res ev;
+      let sigc = Printf.sprintf "uint8_t (*)(StnClosure*, %s*, StnError*%s)" (ct fc rt)
           (String.concat "" (List.map (fun (m, pt) -> ", " ^ (match m with MMut -> ct fc pt ^ "*" | _ -> ct fc pt)) ps)) in
       let code = match f.e with
         | XVar v when Hashtbl.mem known_code v.vid -> Hashtbl.find known_code v.vid
@@ -2106,7 +2111,8 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
       propagate fc ev;
       fc.ind <- fc.ind - 1;
       line fc "}";
-      { c = res; owned = true }
+      if never && repr (ts fc t) <> TNever then { c = (match repr (ts fc t) with TUnit -> "0" | _ -> dead_value fc t); owned = false }
+      else { c = res; owned = true }
 
 (* The method table of [any] for the concrete type [at], and the release function of its
    box. One wrapper per method takes the box and forwards the payload to the impl's

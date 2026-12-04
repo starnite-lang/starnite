@@ -24,7 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cc: [gcc, clang]
+        # GCC 14 makes incompatible pointer types an error, which older versions only warn about
+        cc: [gcc-14, clang]
     env:
       CC: ${{ matrix.cc }}
       # the runtime is compiled once per set of flags and linked into every program
@@ -50,20 +51,20 @@ jobs:
         run: tests/deep.sh
       - name: Model of counting
         # P1 and P2 on random programs in the model of section 21.4 (tests/model.sh)
-        if: matrix.cc == 'gcc'
+        if: matrix.cc == 'gcc-14'
         run: tests/model.sh
       - name: Reporting copies
         # --explain-copies and --profile-copies on a program that copies (tests/copies.sh)
-        if: matrix.cc == 'gcc'
+        if: matrix.cc == 'gcc-14'
         run: tests/copies.sh
       - name: Functions that yield
         # every local kept in the frame gives the same output, and no local is read after a
         # resume jumped past it (tests/yield.sh)
-        if: matrix.cc == 'gcc'
+        if: matrix.cc == 'gcc-14'
         run: tests/yield.sh
       - name: Closures in the stack frame
         # every closure and cell on the heap gives the same output (tests/stack.sh)
-        if: matrix.cc == 'gcc'
+        if: matrix.cc == 'gcc-14'
         run: tests/stack.sh
 
   portable:
