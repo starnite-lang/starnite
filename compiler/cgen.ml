@@ -434,7 +434,7 @@ let stmt_loc : Syntax.loc option ref = ref None
    this point, which are not written into themselves. [inl_lazy] are parameters of such a
    function that stand for a call written the same way where the function loops over them, and
    [known_code] those that are a closure written at the call, by the name of its code. *)
-type inl = { ibrk : string; iyield : texpr -> unit }
+type inl = { ibrk : string; iyield : texpr -> unit; ibody : texpr; iouter : inl option }
 let inl_ctx : inl option ref = ref None
 let inl_stack : string list ref = ref []
 (* every function written in place around this point, the bodies of their loops included: the
@@ -3505,8 +3505,9 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
         | _ -> None
       in
       let emit_loop ?(advance = "") () =
-        if (fc.checked_ranges <> [] && advance = "") || fc.unchecked_pops <> [] then
-          line fc "#pragma GCC unroll 2";
+        let by = if (fc.checked_ranges <> [] && advance = "") || fc.unchecked_pops <> [] then 2 else 1 in
+        let by = match indexed_body with Some b when advance = "" -> max by (unroll_by b) | _ -> by in
+        if by > 1 then line fc "#pragma GCC unroll %d" by;
         line fc "for (%s %s = %s; %s < %s; %s++%s) {" (ct fc it) i lo i hi i advance;
         fc.ind <- fc.ind + 1;
         push fc FLoop;
@@ -3765,7 +3766,10 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
         (ct fc et) data (ct fc et) av len av;
       before ();
       Option.iter (fun k -> k (Printf.sprintf "(uint64_t)%s" len)) count;
-      if indexed_body <> None && not (needs_rc st et) then line fc "#pragma GCC unroll 2";
+      (match indexed_body with
+       | Some b when not (needs_rc st et) -> line fc "#pragma GCC unroll %d" (max 2 (unroll_by b))
+       | Some b when unroll_by b > 1 -> line fc "#pragma GCC unroll %d" (unroll_by b)
+       | _ -> ());
       line fc "for (int64_t %s = 0; %s < %s; %s++) {" i i len i;
       fc.ind <- fc.ind + 1;
       push fc FLoop;
@@ -3853,6 +3857,30 @@ and walk_texpr (fe : texpr -> unit) (fs : tstmt -> unit) (e : texpr) =
   | XMatch (s, arms) -> we s; List.iter (fun a -> Option.iter we a.guard; we a.body) arms
   | XLambda lam -> we lam.lbody
   | XComp (b, cs) -> we b; List.iter (fun cp -> wit cp.csrc; Option.iter we cp.ccond) cs
+
+(* How many times over the C compiler is asked to write a loop with this body, as Rust's compiler
+   does by itself: a loop of a few instructions is otherwise held up by its own test and jump.
+   Four times for a body without a test, which then runs out of order across the copies; twice for
+   one with a test, whose copies the branch predictor must tell apart; not at all for a body with
+   a loop of its own, or one in a function that yields, whose yields jump into it. A yield of a
+   function written in place stands for the body of the loop it was written for. *)
+and unroll_by ?(ctx = !inl_ctx) (body : texpr) : int =
+  let loops = ref false and tests = ref false and yields = ref false in
+  walk_texpr (fun (x : texpr) -> match x.e with
+      | XIf _ | XMatch _ | XTry _ | XFail _ -> tests := true
+      | XComp _ | XLambda _ -> loops := true
+      | _ -> ())
+    (fun (s : tstmt) -> match s.st with
+       | SWhile _ | SFor _ | SLocalFn _ -> loops := true
+       | SBreak | SContinue | SReturn _ | SAssert _ | SCheck _ -> tests := true
+       | SYield _ -> yields := true
+       | _ -> ()) body;
+  if !loops then 1
+  else if !yields then
+    (match ctx with
+     | Some i -> let k = unroll_by ~ctx:i.iouter i.ibody in if k <= 1 then k else if !tests then 2 else k
+     | None -> 1)
+  else if !tests then 2 else 4
 
 (* The function instances a call runs, in a function compiled with the type arguments [sub]: the
    function it names, or the method of the impl that a trait call is resolved to, as when the call
@@ -5033,7 +5061,7 @@ and fuse_loop ?(held = false) ?(convs = []) fc (g : lazy_gen) (p : tpat) (body :
   inl_stack := g.lu :: saved_stack;
   let saved_open = !inl_open in
   inl_open := g.lu :: saved_open;
-  inl_ctx := Some { ibrk = id; iyield = (fun (e : texpr) ->
+  inl_ctx := Some { ibrk = id; ibody = body; iouter = saved_ctx; iyield = (fun (e : texpr) ->
       (* at the yield: the value, bound as the loop binds it, and the body of the loop *)
       let cur = fg in
       let x = expr cur e in
@@ -5445,10 +5473,22 @@ and stmt_at fc (s : tstmt) =
            line fc "continue;")
    | SWhile (c, body) ->
        with_hoisted fc [ c; body ] @@ fun () ->
+       let start = Buffer.length fc.b in
        line fc "for (;;) {";
+       let head = Buffer.length fc.b in
        fc.ind <- fc.ind + 1;
        push fc FLoop;
        let cv = cond fc c in
+       (* a test that is one C expression is written as the loop's own, which the loop may then be
+          unrolled by (see unroll_by) *)
+       let by = unroll_by body in
+       if Buffer.length fc.b = head && by > 1 then begin
+         Buffer.truncate fc.b start;
+         fc.ind <- fc.ind - 1;
+         line fc "#pragma GCC unroll %d" by;
+         line fc "while (%s) {" cv;
+         fc.ind <- fc.ind + 1
+       end else
        line fc "if (!%s) break;" cv;
        push fc FScope;
        discard fc body;
