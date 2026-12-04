@@ -997,7 +997,8 @@ void stn_array_hand_over(StnArray** from, StnArray** into, int64_t cut) {
    what the prelude's order_of gives, for Int keys. When the span of the keys and the number of
    positions fit in 63 bits together, each key less the least is put above its position in one
    Int, and those are sorted by the radix sort above, which leaves equal keys in the order of their
-   positions; otherwise the positions are merge sorted by their keys. */
+   positions; when the keys take fewer values than there are positions, the positions are counted
+   into place instead, in one pass; otherwise the positions are merge sorted by their keys. */
 StnArray* stn_array_order_i64(const StnArray* keys, const StnElemOps* ops) {
     size_t n = (size_t)keys->len;
     StnArray* out = stn_array_new(ops, n > 0 ? (int64_t)n : 1);
@@ -1008,6 +1009,18 @@ StnArray* stn_array_order_i64(const StnArray* keys, const StnElemOps* ops) {
     int64_t lo = k[0], hi = k[0];
     for (size_t i = 1; i < n; i++) { if (k[i] < lo) lo = k[i]; if (k[i] > hi) hi = k[i]; }
     uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    if (span < n && span < ((uint64_t)1 << 20)) {
+        /* as few values as positions: counted, and each position put straight where it goes */
+        size_t vals = (size_t)span + 1;
+        int64_t* at = calloc(vals, sizeof *at);
+        if (!at) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate sort buffer");
+        for (size_t i = 0; i < n; i++) at[(uint64_t)k[i] - (uint64_t)lo]++;
+        int64_t sum = 0;
+        for (size_t v = 0; v < vals; v++) { int64_t c = at[v]; at[v] = sum; sum += c; }
+        for (size_t i = 0; i < n; i++) o[at[(uint64_t)k[i] - (uint64_t)lo]++] = (int64_t)i;
+        free(at);
+        return out;
+    }
     unsigned kbits = span ? 64 - (unsigned)__builtin_clzll(span) : 0;
     unsigned ibits = n > 1 ? 64 - (unsigned)__builtin_clzll((uint64_t)(n - 1)) : 0;
     if (kbits + ibits <= 63) {
