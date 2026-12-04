@@ -590,31 +590,20 @@ typedef struct StnIter {
     struct StnIter* active;
     struct StnIter* parent;
     struct StnIter* delegate;
-    uint8_t failed;       /* a value was asked for and the function failed: it has no more */
 } StnIter;
 
 
-/* the next value of an iterator: 1 with it in *out, or 0 when there are no more */
+/* what is left of stn_iter_next once the one asked has not simply given a value */
+uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out);
+
+/* the next value of an iterator: 1 with it in *out, or 0 when there are no more. An iterator that
+   failed has its resume replaced by one that answers 0, so the usual way through is one call and
+   one test. */
 static inline uint8_t stn_iter_next(StnIter* root, void* out) {
-    if (__builtin_expect(root->failed, 0)) return 0;
-    for (;;) {
-        StnIter* a = root->active ? root->active : root;
-        uint8_t r = a->resume(a, out);
-        if (r == 1) return 1;
-        /* a failure anywhere down the line is the failure of the one that was asked, and ends it;
-           those in between stay as they stopped, and are released with it */
-        if (__builtin_expect(r == 3, 0)) { root->failed = 1; return 3; }
-        if (r == 0) {
-            if (a == root) return 0;
-            root->active = a->parent == root ? NULL : a->parent;
-            continue;
-        }
-        /* a handed on to another: the innermost one that one was itself waiting on, if any */
-        StnIter* c = a->delegate;
-        c->parent = a;
-        while (c->active) { StnIter* inner = c->active; c->active = NULL; c = inner; }
-        root->active = c;
-    }
+    StnIter* a = root->active ? root->active : root;
+    uint8_t r = a->resume(a, out);
+    if (__builtin_expect(r == 1, 1)) return 1;
+    return stn_iter_next_slow(root, a, r, out);
 }
 
 /* an iterator that was moved out of its variable leaves an odd pointer there, which is not read */

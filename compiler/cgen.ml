@@ -444,6 +444,11 @@ type lazy_gen = { lu : string; ltys : ty list; largs : lazy_arg list }
 and lazy_arg = LVal of string * ty | LCode of string * string * ty | LGen of lazy_gen
 let inl_lazy : (int, lazy_gen) Hashtbl.t = Hashtbl.create 8
 let known_code : (int, string) Hashtbl.t = Hashtbl.create 8
+(* An instance written for closures given at the call (see call_instance): by the instance, the
+   parameters that are such a closure, each with the name of its code *)
+let spec_codes : (string, (int * string) list) Hashtbl.t = Hashtbl.create 16
+(* the instance the last call written called *)
+let last_instance = ref ""
 (* The parameters of the function being compiled that are closures, by their C name: the code of
    each is read once, where the function starts, into a local of that name with _code after it. A
    closure does not change, and a call that reads the code from the block each time cannot be
@@ -2001,7 +2006,7 @@ and u_argument ?soft fc (a : texpr) (what : string) : string =
     c
   end
 
-and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
+and args_c ?(codes : (int * string) list ref = ref []) ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
   (* Arguments are evaluated left to right (section 4.4). A read-only argument is a C expression
      that is read when the call is made, after the arguments that follow it have run; when it
      names something they can change, a variable declared with var or a place inside one, and
@@ -2030,7 +2035,8 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
     (List.map2
        (fun (need, soft) (((m, pt), ta), later) ->
          incr position;
-         match m with
+         (match ta.a.e with XLambda _ -> last_closure := "" | _ -> ());
+         let r = match m with
          | MMut when need && not (match u_base ta.a with Some r -> Hashtbl.mem u_vars r.vid | None -> false) ->
              raise (Syntax.Error ("E0607", ta.a.l, Printf.sprintf
                "%s is 'mut ...: unique', and this may be shared: it must be a variable, or a place in one, whose value nothing else holds" what))
@@ -2058,7 +2064,10 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
                  own_in fc held ta.a.ty;
                  `Arg held
                end else `Arg (tmp fc ta.a.ty x.c)
-             end else `Arg (borrow fc x ta.a.ty))
+             end else `Arg (borrow fc x ta.a.ty) in
+         (* a closure written here: the code it runs is known, by name *)
+         (match ta.a.e with XLambda _ when !last_closure <> "" -> codes := (!position, !last_closure) :: !codes | _ -> ());
+         r)
        (List.combine needs soft)
        (with_later (List.combine params targs))) in
   List.iter (disown fc) !taken;
@@ -2249,15 +2258,15 @@ and any_call fc (e : texpr) tr ta m (self : ty) (targs : targ list) convs : r =
 and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
   let st = fc.st in
   let t = ts fc e.ty in
-  let name = !request_instance st uname tys in
   (* main is not compiled hot (see emit_fn), and a function that loops, inlined into it, would lose
      that; main calls it through an entry that is hot and never inlined, where it is inlined *)
-  let name =
+  let entry name =
     let is_main = match st.prog.main with Some m -> m = uname | None -> false in
     if !(st.in_main) && sg.slend = None && not (List.mem "yield" sg.smods) && not is_main && loops st uname then begin
       if not (Hashtbl.mem st.entries name) then Hashtbl.replace st.entries name ("", "");
       entry_name name
     end else name in
+  let name = lazy (entry (!request_instance st uname tys)) in
   let s = List.combine (List.map fst sg.stparams) tys in
   let ps = List.mapi (fun i (m, _, pt, _) -> ((if Hashtbl.mem st.demoted (uname, i) then MBorrow else m), subst s pt)) sg.sparams in
   if sg.slend <> None then begin
@@ -2277,10 +2286,11 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
            ps targs)
     in
     let p = fresh st "_lp" in
-    line fc "%s* %s = %s(%s);" (ct fc t) p name (String.concat ", " avs);
+    line fc "%s* %s = %s(%s);" (ct fc t) p (Lazy.force name) (String.concat ", " avs);
     { c = "(*" ^ p ^ ")"; owned = false }
   end else
-  let avs = args_c ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
+  let codes = ref [] in
+  let avs = args_c ~codes ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
   (* sort_by with a comparison whose code is known here, a closure written at the call or a local
      function: the sort is written here, with a helper for that comparison, which it calls by name
      (see sortby_helper); any other comparison goes through the instance, by its pointer *)
@@ -2317,6 +2327,10 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
       line fc "}";
       { c = "0"; owned = false }
   | None ->
+  let name = match spec_instance st uname tys targs !codes with
+    | Some cname -> entry cname
+    | None -> Lazy.force name in
+  last_instance := name;
   if sig_can_fail sg then begin
     let res = fresh st "_r" and ev = fresh st "_e" in
     line fc "%s %s; StnError %s;" (ct fc t) res ev;
@@ -2329,6 +2343,45 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
     { c = res; owned = true }
   end else
     { c = tmp fc t (Printf.sprintf "%s(%s)" name (String.concat ", " avs)); owned = true }
+
+(* A call that gives a closure whose code is known here, written at the call or a name for one,
+   to a parameter that the function calls: the call is made to an instance of its own, in which a
+   call of that parameter calls the code by name, so that the C compiler can write it in place,
+   as Rust does with a closure, which has a type of its own. A parameter that is a cell, or that
+   is mut, may be another closure by the time it is called, and is left alone. *)
+and spec_instance st uname tys (targs : targ list) (codes : (int * string) list) : string option =
+  if env_on "STN_NO_SPECIALIZE" then None else
+  let tf = Hashtbl.find st.prog.fns uname in
+  if List.length tf.fparams <> List.length targs then None else
+  let known = List.concat (List.mapi (fun i ((pv : var), (ta : targ)) ->
+      let code = match ta.a.e with
+        | XLambda _ -> List.assoc_opt i codes
+        | XVar v -> Hashtbl.find_opt known_code v.vid
+        | _ -> None in
+      match code with
+      | Some c when not pv.vcell && not pv.vmut && ta.amode <> MMut && calls_param tf pv -> [ (i, c) ]
+      | _ -> []) (List.combine tf.fparams targs)) in
+  if known = [] then None else begin
+    let base = inst_name uname tys in
+    let strip c = if Filename.check_suffix c "_code" then Filename.chop_suffix c "_code" else c in
+    let cname = base ^ "__k" ^ String.concat "_" (List.map (fun (_, c) -> strip c) known) in
+    if not (Hashtbl.mem st.instances cname) then begin
+      Hashtbl.replace st.instances cname ();
+      Hashtbl.replace spec_codes cname known;
+      let size = List.fold_left (fun n t -> n + type_size t) 0 tys in
+      Hashtbl.replace st.asked_by cname (uname, size, !(st.compiling));
+      Queue.add (cname, uname, tys) st.queue
+    end;
+    Some cname
+  end
+
+(* whether the body of [tf] calls its parameter [pv] *)
+and calls_param (tf : tfn) (pv : var) : bool =
+  let found = ref false in
+  walk_texpr (fun (x : texpr) -> match x.e with
+      | XCall (CClosure { e = XVar v; _ }, _, _) when v.vid = pv.vid -> found := true
+      | _ -> ()) (fun _ -> ()) tf.fbody;
+  !found
 
 (* a named function used as a value: a constant closure block (section 13.1) *)
 and fn_closure fc uname tys : string =
@@ -5045,6 +5098,7 @@ and stmt fc (s : tstmt) =
           && (match Hashtbl.find_opt fc.st.prog.fns u with Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody) | None -> false) ->
        Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_step")
    | _ -> ());
+  last_instance := "";
   let saved = !(fc.st.cur) in
   (match s.st with
    | SLet (p, _) -> List.iter (fun (v : var) -> Hashtbl.remove u_vars v.vid; Hashtbl.remove u_views v.vid) (u_pat_vars p)
@@ -5055,6 +5109,11 @@ and stmt fc (s : tstmt) =
   if looping then incr u_depth;
   stmt_at fc s;
   if looping then decr u_depth;
+  (* the iterator may be of an instance written for the closures it was given (see spec_instance) *)
+  (match s.st with
+   | SVar (v, { e = XCall (CFn _, _, _); _ }) when Hashtbl.mem gen_known v.vid && !last_instance <> "" ->
+       Hashtbl.replace gen_known v.vid (!last_instance ^ "_step")
+   | _ -> ());
   (* what follows the statement is not the statement's: releases at the end of a block, say *)
   note fc saved
 
@@ -6045,7 +6104,17 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   | _ -> unsupported e.l "built-in %s is not implemented in the C backend" name
 
 (* ---------- function instances ---------- *)
-let compile_instance st cname uname tys =
+let rec compile_instance st cname uname tys =
+  match Hashtbl.find_opt spec_codes cname with
+  | Some known ->
+      (* the parameters given a closure with known code call that code by name *)
+      let tf = Hashtbl.find st.prog.fns uname in
+      let vids = List.map (fun (i, c) -> let v = (List.nth tf.fparams i).vid in Hashtbl.replace known_code v c; v) known in
+      Fun.protect ~finally:(fun () -> List.iter (Hashtbl.remove known_code) vids)
+        (fun () -> compile_instance_of st cname uname tys)
+  | None -> compile_instance_of st cname uname tys
+
+and compile_instance_of st cname uname tys =
   st.compiling := cname;
   let tf = Hashtbl.find st.prog.fns uname in
   let sg = tf.fsig in
@@ -6227,7 +6296,7 @@ let compile_instance st cname uname tys =
       lent;
     List.iter (fun nme -> pr b "#undef %s\n" nme) names;
     (* the function the program calls only makes the frame *)
-    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL; _f->h.failed = 0;\n" header frame frame frame cname cname;
+    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL;\n" header frame frame frame cname cname;
     List.iter (fun (v, m, t) ->
         let nme = var_name v in
         pr b "  _f->%s = %s;\n" nme (if m = MBorrow then dup_expr st t nme else nme)) params;

@@ -3001,3 +3001,28 @@ StnStr stn_vs_str_concat_n(int n, StnStr* parts) {
     s.w1 = (uint64_t)total | STN_STR_HEAP_BIT | STN_STR_VIEW_BIT;
     return s;
 }
+
+/* ---- iterators that hand on (section 10.6) ---- */
+
+static uint8_t stn_iter_spent(StnIter* it, void* out) { (void)it; (void)out; return 0; }
+
+uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out) {
+    for (;;) {
+        if (r == 1) return 1;
+        /* a failure anywhere down the line is the failure of the one that was asked, and ends it;
+           those in between stay as they stopped, and are released with it by their states */
+        if (__builtin_expect(r == 3, 0)) { root->active = NULL; root->resume = stn_iter_spent; return 3; }
+        if (r == 0) {
+            if (a == root) return 0;
+            root->active = a->parent == root ? NULL : a->parent;
+        } else {
+            /* a handed on to another: the innermost one that one was itself waiting on, if any */
+            StnIter* c = a->delegate;
+            c->parent = a;
+            while (c->active) { StnIter* inner = c->active; c->active = NULL; c = inner; }
+            root->active = c;
+        }
+        a = root->active ? root->active : root;
+        r = a->resume(a, out);
+    }
+}
