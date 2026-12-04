@@ -437,6 +437,8 @@ let stmt_loc : Syntax.loc option ref = ref None
 type inl = { ibrk : string; iyield : texpr -> unit; ibody : texpr; iouter : inl option }
 let inl_ctx : inl option ref = ref None
 let inl_stack : string list ref = ref []
+(* The functions of the program being generated, for what looks into the bodies a loop calls. *)
+let unroll_fns : (string, tfn) Hashtbl.t ref = ref (Hashtbl.create 1)
 (* every function written in place around this point, the bodies of their loops included: the
    variables of a function are named once, so it is not written inside itself there either *)
 let inl_open : string list ref = ref []
@@ -3968,12 +3970,28 @@ and unroll_by ?(ctx = !inl_ctx) (body : texpr) : int =
        | SBreak | SContinue | SReturn _ | SAssert _ | SCheck _ -> tests := true
        | SYield _ -> yields := true
        | _ -> ()) body;
+  (* Integer arithmetic that traps on overflow is a way out of the loop too, counted here in the
+     body and in the functions it calls by name. Clang unrolls a loop with many such ways out
+     badly four times over (each copy waits on the tests of the last), well twice. *)
+  let traps = ref 0 in
+  let count_traps =
+    walk_texpr (fun (x : texpr) -> match x.e, x.ty with
+        | XBin ((Add | Sub | Mul), _, _), TInt _ -> incr traps
+        | _ -> ())
+      (fun _ -> ()) in
+  count_traps body;
+  walk_texpr (fun (x : texpr) -> match x.e with
+      | XCall (CFn (u, _), _, _) ->
+          (match Hashtbl.find_opt !unroll_fns u with Some f -> count_traps f.fbody | None -> ())
+      | _ -> ())
+    (fun _ -> ()) body;
+  let many_traps = !traps >= 3 in
   if !loops then 1
   else if !yields then
     (match ctx with
      | Some i -> let k = unroll_by ~ctx:i.iouter i.ibody in if k <= 1 then k else if !tests then 2 else k
      | None -> 1)
-  else if !tests then 2 else 4
+  else if !tests || many_traps then 2 else 4
 
 (* The function instances a call runs, in a function compiled with the type arguments [sub]: the
    function it names, or the method of the impl that a trait call is resolved to, as when the call
@@ -6528,8 +6546,55 @@ and compile_instance_of st cname uname tys =
   pr b "}\n\n";
   st.in_main := false;
   record ();
-  Buffer.add_buffer st.funcs b
+  Buffer.add_buffer st.funcs b;
+  if not (is_main || st.debug) then self_copies st cname header (Buffer.contents b)
   end
+
+(* A small function that calls itself, other than as its last act, is written out four times, each
+   calling the next and the last the first. GCC writes such a function into itself a few levels
+   deep, which saves most of the calls; Clang never writes a function into itself, but it does
+   write in the next of the copies, which comes to the same. GCC is given the one function, which
+   it runs a little faster than the copies. *)
+and self_copies st cname header text =
+  let n = String.length text and k = String.length cname in
+  let ident c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' in
+  (* where the name is a call: not part of a longer name, and followed by its arguments *)
+  let calls =
+    let rec go i acc =
+      if i + k + 1 > n then List.rev acc
+      else if String.sub text i k = cname && text.[i + k] = '(' && (i = 0 || not (ident text.[i - 1])) then go (i + k) (i :: acc)
+      else go (i + 1) acc in
+    go 0 [] in
+  let has s = let m = String.length s in
+    let rec go i = i + m <= n && (String.sub text i m = s || go (i + 1)) in go 0 in
+  match calls with
+  | _ :: (_ :: _ as inner) when n <= 1600 && List.length inner <= 2 && not (has "\n  static ") ->
+      let copies = 4 in
+      let name j = if j = 0 then cname else Printf.sprintf "%s_r%d" cname j in
+      let rename_in s with_ = (* the header's name only *)
+        let i = (let rec go i = if String.sub s i k = cname && s.[i + k] = '(' then i else go (i + 1) in go 0) in
+        String.sub s 0 i ^ with_ ^ String.sub s (i + k) (String.length s - i - k) in
+      pr st.protos "#if defined(__clang__)\n";
+      for j = 1 to copies - 1 do pr st.protos "%s;\n" (rename_in header (name j)) done;
+      pr st.protos "#endif\n";
+      let copy j =
+        (* the header keeps its own name, every call names the next copy *)
+        let b = Buffer.create n in
+        let header_at = List.hd calls in
+        let last = List.fold_left (fun pos i ->
+            Buffer.add_string b (String.sub text pos (i - pos));
+            Buffer.add_string b (if i = header_at then name j else name ((j + 1) mod copies));
+            i + k) 0 calls in
+        Buffer.add_string b (String.sub text last (n - last));
+        Buffer.contents b in
+      (* the function written already calls itself: it is replaced by the first copy *)
+      Buffer.truncate st.funcs (Buffer.length st.funcs - n);
+      Buffer.add_string st.funcs "#if defined(__clang__)\n";
+      for j = 0 to copies - 1 do Buffer.add_string st.funcs (copy j) done;
+      Buffer.add_string st.funcs "#else\n";
+      Buffer.add_string st.funcs text;
+      Buffer.add_string st.funcs "#endif\n"
+  | _ -> ()
 
 let () =
   request_instance :=
@@ -6741,6 +6806,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
       end in
     Fun.protect ~finally:(fun () -> u_inferring := false) (fun () -> pass 12)
   end;
+  unroll_fns := prog.fns;
   let st = {
     prog; fwd = Buffer.create 1024; typedefs = Buffer.create 4096; boxed_bodies = Buffer.create 1024;
     protos = Buffer.create 4096; helpers = Buffer.create 4096; funcs = Buffer.create 16384;
