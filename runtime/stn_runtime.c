@@ -1285,6 +1285,268 @@ int64_t stn_clock_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+/* ---- the system (module io, section 20.1) ---- */
+#include <dirent.h>
+#include <fcntl.h>
+static int stn_argc;
+static char** stn_argv;
+static int64_t stn_io_last_kind, stn_io_last_code;
+static char stn_io_last_reason[96];
+
+void stn_set_args(int argc, char** argv) { stn_argc = argc; stn_argv = argv; }
+
+/* the arguments after the program's own name; bytes that are not UTF-8 are replaced */
+StnArray* stn_args(const StnElemOps* ops) {
+    StnArray* a = stn_array_new(ops, stn_argc > 1 ? stn_argc - 1 : 1);
+    for (int i = 1; i < stn_argc; i++) {
+        StnStr s = stn_str_from_bytes(stn_argv[i], (int64_t)strlen(stn_argv[i]));
+        STN_PUSH(&a, StnStr, s);
+    }
+    return a;
+}
+
+/* a failure of the system, by its errno */
+static int stn_io_fail(int code) {
+    int64_t kind;
+    switch (code) {
+    case ENOENT: kind = 1; break;
+    case EEXIST: kind = 2; break;
+    case ENOTDIR: kind = 3; break;
+    case EISDIR: kind = 4; break;
+    case EACCES: case EPERM: kind = 5; break;
+    case ENOSPC:
+#ifdef EDQUOT
+    case EDQUOT:
+#endif
+        kind = 7; break;
+    default: kind = 8; break;
+    }
+    stn_io_last_kind = kind; stn_io_last_code = code; stn_io_last_reason[0] = 0;
+    return 1;
+}
+
+/* data that is not what was asked for, with the reason */
+static int stn_io_invalid(const char* reason) {
+    stn_io_last_kind = 6; stn_io_last_code = 0;
+    snprintf(stn_io_last_reason, sizeof stn_io_last_reason, "%s", reason);
+    return 1;
+}
+
+int64_t stn_io_kind(void) { return stn_io_last_kind; }
+int64_t stn_io_code(void) { return stn_io_last_code; }
+StnStr stn_io_message(void) {
+    const char* m = stn_io_last_kind == 6 ? stn_io_last_reason : strerror((int)stn_io_last_code);
+    return stn_str_from_bytes(m, (int64_t)strlen(m));
+}
+
+/* a path as the system takes it, ended by a zero byte, or NULL for one that holds a zero byte */
+static char* stn_path(const StnStr* path) {
+    int64_t n;
+    const char* d = stn_str_span(path, &n);
+    if (memchr(d, 0, (size_t)n)) { stn_io_invalid("a path with a zero byte"); return NULL; }
+    char* p = malloc((size_t)n + 1);
+    if (!p) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate a path");
+    memcpy(p, d, (size_t)n);
+    p[n] = 0;
+    return p;
+}
+
+int stn_env_var(const StnStr* name, StnStr* out) {
+    int64_t n;
+    const char* d = stn_str_span(name, &n);
+    if (n == 0 || memchr(d, 0, (size_t)n) || memchr(d, '=', (size_t)n)) return 0;
+    char* c = stn_path(name);
+    const char* v = c ? getenv(c) : NULL;
+    free(c);
+    if (!v) return 0;
+    *out = stn_str_from_bytes(v, (int64_t)strlen(v));
+    return 1;
+}
+
+/* the whole of a file as text; text that is not UTF-8 is invalid data */
+/* Each of these first writes out what the program has printed, as the interpreter does: a path
+   can name a standard stream (/dev/stdout, /dev/stdin), and output written before the call must
+   come before what the call writes, or before the call waits for input. */
+int stn_sys_read_file(const StnStr* path, StnStr* out) {
+    stn_flush();
+    char* p = stn_path(path);
+    if (!p) return 1;
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    free(p);
+    if (fd < 0) return stn_io_fail(errno);
+    struct stat info;
+    if (fstat(fd, &info) != 0) { int e = errno; close(fd); return stn_io_fail(e); }
+    if (S_ISDIR(info.st_mode)) { close(fd); return stn_io_fail(EISDIR); }
+    size_t cap = S_ISREG(info.st_mode) && info.st_size > 0 ? (size_t)info.st_size + 1 : 4096;
+    if ((uint64_t)cap > (uint64_t)STN_MAX_ALLOC) { close(fd); stn_too_large("<runtime>", 0, 0); }
+    char* buf = malloc(cap);
+    if (!buf) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate a file's text");
+    size_t len = 0;
+    for (;;) {
+        if (len == cap) {
+            if ((uint64_t)cap > (uint64_t)STN_MAX_ALLOC / 2) { free(buf); close(fd); stn_too_large("<runtime>", 0, 0); }
+            cap *= 2;
+            char* grown = realloc(buf, cap);
+            if (!grown) stn_trap("out of memory", "<runtime>", 0, 0, "could not grow a file's text");
+            buf = grown;
+        }
+        ssize_t got = read(fd, buf + len, cap - len);
+        if (got < 0) { if (errno == EINTR) continue; int e = errno; free(buf); close(fd); return stn_io_fail(e); }
+        if (got == 0) break;
+        len += (size_t)got;
+    }
+    close(fd);
+    if (len > (size_t)STN_STR_LIMIT) { free(buf); stn_too_large("<runtime>", 0, 0); }
+    if (!stn_utf8_valid(buf, len)) { free(buf); return stn_io_invalid("the file is not UTF-8 text"); }
+    *out = stn_str_new(buf, (int64_t)len);
+    free(buf);
+    return 0;
+}
+
+int stn_sys_write_file(const StnStr* path, const StnStr* text, int append) {
+    stn_flush();
+    char* p = stn_path(path);
+    if (!p) return 1;
+    int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC), 0666);
+    free(p);
+    if (fd < 0) return stn_io_fail(errno);
+    int64_t n;
+    const char* d = stn_str_span(text, &n);
+    size_t done = 0;
+    while (done < (size_t)n) {
+        ssize_t put = write(fd, d + done, (size_t)n - done);
+        if (put < 0) { if (errno == EINTR) continue; int e = errno; close(fd); return stn_io_fail(e); }
+        done += (size_t)put;
+    }
+    if (close(fd) != 0) return stn_io_fail(errno);
+    return 0;
+}
+
+int stn_sys_remove(const StnStr* path, int dir) {
+    stn_flush();
+    char* p = stn_path(path);
+    if (!p) return 1;
+    int r = dir ? rmdir(p) : unlink(p);
+    int e = errno;
+    free(p);
+    return r != 0 ? stn_io_fail(e) : 0;
+}
+
+int stn_sys_make_dir(const StnStr* path) {
+    stn_flush();
+    char* p = stn_path(path);
+    if (!p) return 1;
+    int r = mkdir(p, 0777);
+    int e = errno;
+    free(p);
+    return r != 0 ? stn_io_fail(e) : 0;
+}
+
+int stn_sys_rename(const StnStr* from, const StnStr* to) {
+    stn_flush();
+    char* a = stn_path(from);
+    if (!a) return 1;
+    char* b = stn_path(to);
+    if (!b) { free(a); return 1; }
+    int r = rename(a, b);
+    int e = errno;
+    free(a); free(b);
+    return r != 0 ? stn_io_fail(e) : 0;
+}
+
+static int stn_str_cmp_ptr(const void* x, const void* y) {
+    int64_t m, n;
+    const char* a = stn_str_span((const StnStr*)x, &m);
+    const char* b = stn_str_span((const StnStr*)y, &n);
+    int c = memcmp(a, b, (size_t)(m < n ? m : n));
+    return c ? c : (m > n) - (m < n);
+}
+
+/* the names in a directory, without . and .., in the order of their bytes */
+int stn_sys_list_dir(const StnStr* path, const StnElemOps* ops, StnArray** out) {
+    stn_flush();
+    char* p = stn_path(path);
+    if (!p) return 1;
+    DIR* dir = opendir(p);
+    int e = errno;
+    free(p);
+    if (!dir) return stn_io_fail(e);
+    StnArray* a = stn_array_new(ops, 8);
+    struct dirent* ent;
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) break;
+        const char* n = ent->d_name;
+        if (n[0] == '.' && (n[1] == 0 || (n[1] == '.' && n[2] == 0))) continue;
+        StnStr s = stn_str_from_bytes(n, (int64_t)strlen(n));
+        STN_PUSH(&a, StnStr, s);
+    }
+    e = errno;
+    closedir(dir);
+    if (e != 0) { stn_drop(a, stn_array_release); return stn_io_fail(e); }
+    qsort(a->data, (size_t)a->len, sizeof(StnStr), stn_str_cmp_ptr);
+    *out = a;
+    return 0;
+}
+
+/* 0 when nothing is there, 1 a file, 2 a directory, 3 something else; a link is followed */
+int64_t stn_sys_kind_of(const StnStr* path) {
+    char* p = stn_path(path);
+    if (!p) return 0;
+    struct stat info;
+    int r = stat(p, &info);
+    free(p);
+    if (r != 0) return 0;
+    return S_ISREG(info.st_mode) ? 1 : S_ISDIR(info.st_mode) ? 2 : 3;
+}
+
+int64_t stn_wall_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+void stn_sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+    stn_flush();
+    struct timespec ts = { (time_t)(ns / 1000000000LL), (long)(ns % 1000000000LL) };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+/* 64 bits from the system's source of randomness */
+int64_t stn_os_random(void) {
+    uint64_t v = 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        size_t got = 0;
+        while (got < sizeof v) {
+            ssize_t r = read(fd, (char*)&v + got, sizeof v - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(fd);
+        if (got == sizeof v) return (int64_t)v;
+    }
+    stn_trap("io error", "<runtime>", 0, 0, "the system gave no randomness");
+}
+
+void stn_eprint(const StnStr* s) {
+    stn_flush();
+    int64_t n;
+    const char* d = stn_str_span(s, &n);
+    fwrite(d, 1, (size_t)n, stderr);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+/* the program ends at once with the status given; what it holds is not dropped */
+void stn_exit(int64_t status) {
+    stn_flush();
+    exit((int)(status & 255));
+}
+
 /* ---- bench blocks (section 20.3) ---- */
 static int stn_bench_on, stn_bench_failed, stn_bench_reached;
 static int64_t stn_bench_start_ns, stn_bench_iters, stn_bench_target;

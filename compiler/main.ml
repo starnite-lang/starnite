@@ -7,7 +7,8 @@ let usage =
   {|usage: starnite <command> [options] <file.stn>
 
 commands:
-  run <file>      compile and run (add --interp to use the reference interpreter)
+  run <file> [-- <args>]  compile and run (add --interp to use the reference interpreter),
+                  giving the program the arguments after --
   build <file>    compile to an executable next to the source (or -o <path>)
   check <file>    check without generating code
   test <file>     run the test blocks of a file, and check the budgets of its bench blocks
@@ -425,6 +426,7 @@ let () =
         if int_of_string n <= 0 || int_of_string n > 1_000_000 then (prerr_endline "error: --cases takes a number from 1 to 1000000"; exit 2);
         cases := int_of_string n; parse_opts acc rest
     | "--seed" :: n :: rest when int_of_string_opt n <> None -> seed := int_of_string_opt n; parse_opts acc rest
+    | "--" :: rest -> Interp.program_args := rest; List.rev acc
     | "-o" :: p :: rest -> out := Some p; parse_opts acc rest
     | "--cc" :: p :: rest -> cc := Some p; parse_opts acc rest
     | x :: rest -> parse_opts (x :: acc) rest
@@ -505,8 +507,8 @@ let () =
              (* a run prints the list before the program's own output *)
              if !explain <> None then begin
                Cgen.check ?explain:!explain prog; explained ();
-               exit (Backend.run { opts with explain = None } prog file)
-             end else exit (Backend.run opts prog file))
+               exit (Backend.run ~args:!Interp.program_args { opts with explain = None } prog file)
+             end else exit (Backend.run ~args:!Interp.program_args opts prog file))
     | c -> Printf.eprintf "unknown command '%s'\n%s" c usage; exit 2
   with
   | Error (code, l, msg) -> report code l msg; exit 1

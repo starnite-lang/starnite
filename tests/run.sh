@@ -111,6 +111,14 @@ text=$("$starnite" check "$deep" 2>&1 | head -1)
 if [ "$got" = E0100 ] && [ "$text" = 'error[E0100]: the program is nested too deeply to be compiled' ]; then pass=$((pass + 1))
 else note "FAIL a program nested too deeply: json code '$got', text '$text'"; fail=$((fail + 1)); fi
 
+# Output written before a file operation on a standard stream comes first (the C runtime writes out
+# its buffer, as the interpreter does): stdout is a pipe here, which the corpus cannot give.
+for mode in --interp "" --release; do
+    got=$(cd "$root" && "$starnite" run $mode tests/stdio/stream_order.stn < /dev/null 2>&1 | cat)
+    if [ "$got" = "first second third" ]; then pass=$((pass + 1))
+    else note "FAIL stdio/stream_order ${mode:-debug}: got '$got'"; fail=$((fail + 1)); fi
+done
+
 # The checks of noalloc and inplace functions (section 9.6, compiler/verify.ml) take any name in
 # generated C that they do not know to allocate. STN_VERIFY_NAMES lists such names: there must be
 # none in the code of the corpus, or a function would be refused for an allocation it does not make.

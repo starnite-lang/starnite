@@ -609,6 +609,36 @@ void    stn_write(const StnStr* s);   /* the same without the newline */
 int     stn_read_line(StnStr* out);
 StnStr  stn_read_all(const char* file, int line, int col);
 int64_t stn_clock_ns(void);
+/* The system (module io, section 20.1). A call that can fail returns nonzero, and the kind of the
+   failure (stn_io_kind: 1 not found, 2 already exists, 3 not a directory, 4 a directory, 5
+   permission denied, 6 invalid data, 7 storage full, 8 another error of the system), the system's
+   own code for it and its message are kept until the next call. */
+void      stn_set_args(int argc, char** argv);
+StnArray* stn_args(const StnElemOps* ops);
+int       stn_env_var(const StnStr* name, StnStr* out);
+int       stn_sys_read_file(const StnStr* path, StnStr* out);
+int       stn_sys_write_file(const StnStr* path, const StnStr* text, int append);
+int       stn_sys_remove(const StnStr* path, int dir);
+int       stn_sys_make_dir(const StnStr* path);
+int       stn_sys_rename(const StnStr* from, const StnStr* to);
+int       stn_sys_list_dir(const StnStr* path, const StnElemOps* ops, StnArray** out);
+int64_t   stn_sys_kind_of(const StnStr* path);
+int64_t   stn_io_kind(void);
+int64_t   stn_io_code(void);
+StnStr    stn_io_message(void);
+int64_t   stn_wall_ns(void);
+void      stn_sleep_ns(int64_t ns);
+int64_t   stn_os_random(void);
+void      stn_eprint(const StnStr* s);
+void      stn_exit(int64_t status);
+/* SplitMix64: the next state, and the number of a state (63 bits) */
+static inline int64_t stn_rng_advance(int64_t s) { return (int64_t)((uint64_t)s + UINT64_C(0x9E3779B97F4A7C15)); }
+static inline int64_t stn_rng_output(int64_t s) {
+    uint64_t z = (uint64_t)s;
+    z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+    return (int64_t)((z ^ (z >> 31)) >> 1);
+}
 /* A `measure` block (section 20.3) is `stn_bench_begin(...)` and then `while (stn_bench_running())`.
    stn_bench_begin is given the bench and its budgets ("allocs<= copies==", their limits in a to
    d), and starts the counters or the clock. stn_bench_running says whether the block should run:

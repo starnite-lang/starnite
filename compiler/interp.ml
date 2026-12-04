@@ -251,6 +251,31 @@ let too_large loc = trap "allocation too large" loc "the requested size is too l
 
 (* The same rule as stn_str_from_bytes in the runtime: bytes that do not start a
    well-formed UTF-8 sequence become U+FFFD. *)
+(* ---------- the system (module io, section 20.1) ---------- *)
+
+(* the program's arguments, after its own name *)
+let program_args : string list ref = ref []
+
+(* An error of the system as the runtime gives it: the kind of the failure (1 not found, 2 already
+   exists, 3 not a directory, 4 a directory, 5 permission denied, 6 invalid data, 7 storage full,
+   8 another), the system's code for it and its message. OCaml names the errors and not their
+   numbers, so the numbers are Linux's, which is where the C runtime's come from too. *)
+let sys_error (e : Unix.error) : int * int * string =
+  let open Unix in
+  let code = match e with
+    | EPERM -> 1 | ENOENT -> 2 | ESRCH -> 3 | EINTR -> 4 | EIO -> 5 | ENXIO -> 6 | E2BIG -> 7 | ENOEXEC -> 8
+    | EBADF -> 9 | ECHILD -> 10 | EAGAIN -> 11 | ENOMEM -> 12 | EACCES -> 13 | EFAULT -> 14 | EBUSY -> 16
+    | EEXIST -> 17 | EXDEV -> 18 | ENODEV -> 19 | ENOTDIR -> 20 | EISDIR -> 21 | EINVAL -> 22 | ENFILE -> 23
+    | EMFILE -> 24 | ENOTTY -> 25 | EFBIG -> 27 | ENOSPC -> 28 | ESPIPE -> 29 | EROFS -> 30 | EMLINK -> 31
+    | EPIPE -> 32 | EDOM -> 33 | ERANGE -> 34 | EDEADLK -> 35 | ENAMETOOLONG -> 36 | ENOLCK -> 37 | ENOSYS -> 38
+    | ENOTEMPTY -> 39 | ELOOP -> 40 | EUNKNOWNERR n -> n | _ -> 0 in
+  let kind = match e with
+    | ENOENT -> 1 | EEXIST -> 2 | ENOTDIR -> 3 | EISDIR -> 4 | EACCES | EPERM -> 5 | ENOSPC -> 7
+    | EUNKNOWNERR 122 -> 7 | _ -> 8 in
+  (kind, code, Unix.error_message e)
+
+let path_ok (p : string) = not (String.contains p '\000')
+
 let sanitize_utf8 (s : string) : string =
   let n = String.length s in
   let b = Buffer.create n in
@@ -1034,6 +1059,73 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
   | "bench_begin@Str", _ -> bench_turn := false; pure VUnit
   | "bench_running@", [] -> bench_turn := not !bench_turn; pure (VBool !bench_turn)
   | "clock_ns@", [] -> pure (VInt (Int64.of_float (Unix.gettimeofday () *. 1e9)))
+  | ("sys_read_file@Str" | "sys_write_file@Str" | "sys_remove@Str" | "sys_make_dir@Str" | "sys_rename@Str" | "sys_list_dir@Str"), _ ->
+      let fail_sys (kind, code, msg) =
+        raise (Failed (TNamed ("SysError", []), VVariant (0, [| VInt (Int64.of_int kind); VInt (Int64.of_int code); VStr msg |]))) in
+      let invalid r = fail_sys (6, 0, r) in
+      let paths = List.filter_map (function VStr p -> Some p | _ -> None) (match name, vals with "sys_rename@Str", _ -> vals | _, v :: _ -> [ v ] | _ -> []) in
+      if List.exists (fun p -> not (path_ok p)) paths then invalid "a path with a zero byte";
+      flush_out ();
+      (try
+         match name, vals with
+         | "sys_read_file@Str", [ VStr p ] ->
+             if (Unix.stat p).Unix.st_kind = Unix.S_DIR then raise (Unix.Unix_error (Unix.EISDIR, "read", p));
+             let text = In_channel.with_open_bin p In_channel.input_all in
+             if Lexer.first_invalid_utf8 text <> None then invalid "the file is not UTF-8 text";
+             pure (VStr text)
+         | "sys_write_file@Str", [ VStr p; VStr text; VBool append ] ->
+             let flags = Unix.[ O_WRONLY; O_CREAT; O_CLOEXEC; (if append then O_APPEND else O_TRUNC) ] in
+             let fd = Unix.openfile p flags 0o666 in
+             Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+                 let b = Bytes.unsafe_of_string text in
+                 let n = Bytes.length b in
+                 let rec go o = if o < n then go (o + Unix.write fd b o (n - o)) in
+                 go 0);
+             pure VUnit
+         | "sys_remove@Str", [ VStr p; VBool dir ] -> (if dir then Unix.rmdir p else Unix.unlink p); pure VUnit
+         | "sys_make_dir@Str", [ VStr p ] -> Unix.mkdir p 0o777; pure VUnit
+         | "sys_rename@Str", [ VStr a; VStr b ] -> Unix.rename a b; pure VUnit
+         | "sys_list_dir@Str", [ VStr p ] ->
+             let d = Unix.opendir p in
+             let names = ref [] in
+             Fun.protect ~finally:(fun () -> Unix.closedir d) (fun () ->
+                 try
+                   while true do
+                     let n = Unix.readdir d in
+                     if n <> "." && n <> ".." then names := sanitize_utf8 n :: !names
+                   done
+                 with End_of_file -> ());
+             pure (VArr (Array.of_list (List.map (fun n -> VStr n) (List.sort compare !names))))
+         | _ -> failwith ("bad call of " ^ name)
+       with
+       | Unix.Unix_error (e, _, _) -> fail_sys (sys_error e)
+       | Sys_error _ -> (
+           (* In_channel reports the error as text: the stat or open again, for its kind *)
+           match vals with
+           | VStr p :: _ -> (try Unix.close (Unix.openfile p [ Unix.O_RDONLY ] 0); fail_sys (8, 5, "Input/output error") with Unix.Unix_error (e, _, _) -> fail_sys (sys_error e))
+           | _ -> fail_sys (8, 5, "Input/output error")))
+  | "sys_kind_of@Str", [ VStr p ] ->
+      pure (VInt (if not (path_ok p) then 0L
+                  else match (Unix.stat p).Unix.st_kind with
+                    | Unix.S_REG -> 1L | Unix.S_DIR -> 2L | _ -> 3L
+                    | exception Unix.Unix_error _ -> 0L))
+  | "args@", [] -> pure (VArr (Array.of_list (List.map (fun a -> VStr (sanitize_utf8 a)) !program_args)))
+  | "env_var@Str", [ VStr n ] ->
+      pure (if n = "" || not (path_ok n) || String.contains n '=' then VVariant (0, [||])
+            else match Sys.getenv_opt n with Some v -> VVariant (1, [| VStr (sanitize_utf8 v) |]) | None -> VVariant (0, [||]))
+  | "wall_ns@", [] -> pure (VInt (Int64.of_float (Unix.gettimeofday () *. 1e9)))
+  | "sleep_ns@Int", [ VInt n ] -> flush_out (); if n > 0L then Unix.sleepf (Int64.to_float n /. 1e9); pure VUnit
+  | "eprint@Str", [ VStr s ] -> flush_out (); prerr_string s; prerr_char '\n'; flush stderr; pure VUnit
+  | "exit@Int", [ VInt n ] -> flush_out (); exit (Int64.to_int (Int64.logand n 255L))
+  | "random_seed@", [] ->
+      let ic = open_in_bin "/dev/urandom" in
+      let b = Fun.protect ~finally:(fun () -> close_in ic) (fun () -> really_input_string ic 8) in
+      pure (VInt (String.get_int64_le b 0))
+  | "rng_advance@Int", [ VInt s ] -> pure (VInt (Int64.add s 0x9E3779B97F4A7C15L))
+  | "rng_output@Int", [ VInt s ] ->
+      let z = Int64.mul (Int64.logxor s (Int64.shift_right_logical s 30)) 0xBF58476D1CE4E5B9L in
+      let z = Int64.mul (Int64.logxor z (Int64.shift_right_logical z 27)) 0x94D049BB133111EBL in
+      pure (VInt (Int64.shift_right_logical (Int64.logxor z (Int64.shift_right_logical z 31)) 1))
   | "next@Iter", [ VIter { hg = g } ] ->
       ((match gen_next g with Some v -> VVariant (1, [| v |]) | None -> VVariant (0, [||])), vals)
   | "len@Array", [ VArr a ] -> pure (VInt (Int64.of_int (Array.length a)))

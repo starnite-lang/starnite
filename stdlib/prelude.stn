@@ -1067,3 +1067,259 @@ fn balance[T](mut from: Array[T], mut into: Array[T]):
 
 # built in: each element moved leaves one array and enters the other, so no count changes
 fn hand_over[T](mut from: Array[T], mut into: Array[T], cut: Int)
+
+# ---- the system (module io, section 20.1) ----
+# The error of every I/O operation. It is open (section 5.5): a match on it outside the standard
+# library needs a `_` arm. An error of the system with no variant of its own arrives as Os. The
+# variants that name an Addr come with the module net.
+open type IoError* =
+    NotFound(path: Str)
+  | AlreadyExists(path: Str)
+  | NotADirectory(path: Str)
+  | IsADirectory(path: Str)
+  | PermissionDenied(path: Str)
+  | Denied(op: Str, target: Str)
+  | HostNotFound(host: Str)
+  | ConnectionReset
+  | TimedOut
+  | UnexpectedEof
+  | InvalidData(reason: Str)
+  | StorageFull
+  | Unsupported(op: Str)
+  | Os(code: Int, message: Str)
+
+impl Show for IoError:
+    fn show(e: IoError) -> Str:
+        match e:
+            NotFound(p) -> f"not found: {p}"
+            AlreadyExists(p) -> f"already exists: {p}"
+            NotADirectory(p) -> f"not a directory: {p}"
+            IsADirectory(p) -> f"is a directory: {p}"
+            PermissionDenied(p) -> f"permission denied: {p}"
+            Denied(op, target) -> f"denied: {op} {target}"
+            HostNotFound(h) -> f"host not found: {h}"
+            ConnectionReset -> "connection reset"
+            TimedOut -> "timed out"
+            UnexpectedEof -> "unexpected end of input"
+            InvalidData(r) -> f"invalid data: {r}"
+            StorageFull -> "storage full"
+            Unsupported(op) -> f"unsupported: {op}"
+            Os(code, m) -> f"system error {code}: {m}"
+
+# What the built-ins below fail with: the kind of the failure (as stn_io_kind in the runtime), the
+# system's own code for it and its message. The functions of the module make an IoError of it,
+# with the path that the operation was given.
+type SysError = SysError(kind: Int, code: Int, message: Str)
+
+fn sys_read_file(path: Str) -> Str ! io, SysError
+fn sys_write_file(path: Str, text: Str, append: Bool) ! io, SysError
+fn sys_remove(path: Str, dir: Bool) ! io, SysError
+fn sys_make_dir(path: Str) ! io, SysError
+fn sys_rename(from: Str, to: Str) ! io, SysError
+fn sys_list_dir(path: Str) -> Array[Str] ! io, SysError
+# 0 when nothing is there, 1 a file, 2 a directory, 3 something else
+fn sys_kind_of(path: Str) -> Int ! io
+
+fn io_error(e: SysError, path: Str) -> IoError:
+    match e:
+        SysError(kind, code, message) ->
+            if kind == 1: NotFound(path)
+            elif kind == 2: AlreadyExists(path)
+            elif kind == 3: NotADirectory(path)
+            elif kind == 4: IsADirectory(path)
+            elif kind == 5: PermissionDenied(path)
+            elif kind == 6: InvalidData(message)
+            elif kind == 7: StorageFull
+            else: Os(code, message)
+
+# the whole of a file, which must be UTF-8 text (InvalidData otherwise)
+fn read_file*(path: Str) -> Str ! io, IoError:
+    match try sys_read_file(path):
+        Ok(text) -> text
+        Err(e) -> fail(io_error(e, path))
+
+# the file made to hold `text` and nothing else, made first when it is not there
+fn write_file*(path: Str, text: Str) ! io, IoError:
+    match try sys_write_file(path, text, false):
+        Ok(_) -> ()
+        Err(e) -> fail(io_error(e, path))
+
+# `text` added at the end of the file, made first when it is not there
+fn append_file*(path: Str, text: Str) ! io, IoError:
+    match try sys_write_file(path, text, true):
+        Ok(_) -> ()
+        Err(e) -> fail(io_error(e, path))
+
+fn remove_file*(path: Str) ! io, IoError:
+    match try sys_remove(path, false):
+        Ok(_) -> ()
+        Err(e) -> fail(io_error(e, path))
+
+# a directory, which must be empty
+fn remove_dir*(path: Str) ! io, IoError:
+    match try sys_remove(path, true):
+        Ok(_) -> ()
+        Err(e) -> fail(io_error(e, path))
+
+# a directory, whose parent must be there
+fn make_dir*(path: Str) ! io, IoError:
+    match try sys_make_dir(path):
+        Ok(_) -> ()
+        Err(e) -> fail(io_error(e, path))
+
+# a directory and those above it that are not there yet; one that is there already is no error
+fn make_dirs*(path: Str) ! io, IoError:
+    if path == "" or is_dir(path):
+        return
+    let up = dir_name(path)
+    if up != path and up != "":
+        make_dirs(up)
+    match try sys_make_dir(path):
+        Ok(_) -> ()
+        Err(e) ->
+            if not is_dir(path):
+                fail(io_error(e, path))
+
+fn rename*(from: Str, to: Str) ! io, IoError:
+    match try sys_rename(from, to):
+        Ok(_) -> ()
+        Err(e) -> fail(io_error(e, from))
+
+# the names in a directory, without . and .., in the order of their bytes
+fn list_dir*(path: Str) -> Array[Str] ! io, IoError:
+    match try sys_list_dir(path):
+        Ok(names) -> names
+        Err(e) -> fail(io_error(e, path))
+
+# whether anything is at the path, a file, a directory; a link is followed
+fn exists*(path: Str) -> Bool ! io:
+    sys_kind_of(path) != 0
+
+fn is_file*(path: Str) -> Bool ! io:
+    sys_kind_of(path) == 1
+
+fn is_dir*(path: Str) -> Bool ! io:
+    sys_kind_of(path) == 2
+
+# Paths, as text: the parts are separated by "/". These only read the text, and do not ask the
+# system what is there.
+fn join_path*(a: Str, b: Str) -> Str:
+    if a == "" or starts_with(b, "/"):
+        b
+    elif b == "":
+        a
+    elif ends_with(a, "/"):
+        a + b
+    else:
+        a + "/" + b
+
+# the last part of a path, after its last "/" (trailing ones left out)
+fn base_name*(path: Str) -> Str:
+    let p = trim_slashes(path)
+    if p == "" and starts_with(path, "/"):
+        return "/"
+    let at = last_slash(p)
+    if at < 0: p else: p[at + 1..len(p)]
+
+# the path without its last part: "." when it has only one, "/" for one under the root
+fn dir_name*(path: Str) -> Str:
+    let p = trim_slashes(path)
+    if p == "":
+        return if starts_with(path, "/"): "/" else: "."
+    let at = last_slash(p)
+    if at < 0:
+        return "."
+    let up = trim_slashes(p[0..at])
+    if up == "": "/" else: up
+
+# what follows the last "." of the last part, when that part has one that does not start it
+fn extension*(path: Str) -> Str?:
+    let name = base_name(path)
+    var i = len(name) - 1
+    while i > 0:
+        if byte_at_or_end(name, i) == 46:
+            return Some(name[i + 1..len(name)])
+        i -= 1
+    None
+
+fn trim_slashes(p: Str) -> Str:
+    var n = len(p)
+    while n > 1 and byte_at_or_end(p, n - 1) == 47:
+        n -= 1
+    if n == 1 and byte_at_or_end(p, 0) == 47: "" else: p[0..n]
+
+fn last_slash(p: Str) -> Int:
+    var i = len(p) - 1
+    while i >= 0:
+        if byte_at_or_end(p, i) == 47:
+            return i
+        i -= 1
+    return -1
+
+# the program's arguments, after its own name
+fn args*() -> Array[Str] ! io
+# the value of a variable of the environment, or None when it is not set
+fn env_var*(name: Str) -> Str? ! io
+# the time of the wall clock, in nanoseconds since 1970 began (UTC); clock_ns is the one for
+# measuring, which never goes back
+fn wall_ns*() -> Int ! io
+fn sleep_ns*(ns: Int) ! io
+# a line on standard error, after what was printed so far
+fn eprint*(s: Str) ! io
+# the program ends at once with the status given; nothing it holds is dropped
+fn exit*(status: Int) ! io
+
+# 64 bits from the system's source of randomness, for a seed
+fn random_seed*() -> Int ! io
+# A generator of numbers that look random (SplitMix64): the same seed gives the same numbers, on
+# every target and in both backends. Not for secrets.
+type Rng* = struct(state: Int)
+fn rng_advance(state: Int) -> Int
+fn rng_output(state: Int) -> Int
+
+fn rng*(seed: Int) -> Rng:
+    Rng(seed)
+
+# a number from 0 to 2^63 - 1
+fn next_bits*(mut r: Rng) -> Int:
+    r.state = rng_advance(r.state)
+    rng_output(r.state)
+
+# any Int, each as likely as the others: 63 bits, and one more for the sign
+fn any_int(mut r: Rng) -> Int:
+    let low = next_bits(mut r)
+    if next_bits(mut r) < 4611686018427387904:
+        return low
+    low - 9223372036854775807 - 1
+
+# a number from lo up to but not including hi, each as likely as the others
+fn random_int*(mut r: Rng, lo: Int, hi: Int) -> Int:
+    if hi <= lo:
+        return unreachable(f"random_int from {lo} to {hi}: an empty range")
+    if lo < 0 and hi > 9223372036854775807 + lo:
+        # more numbers than a non-negative Int counts, so hi - lo would overflow: draw from every
+        # Int and keep one in the range, which more than half of them are
+        var w = any_int(mut r)
+        while w < lo or w >= hi:
+            w = any_int(mut r)
+        return w
+    let span = hi - lo
+    let top = 9223372036854775807 - (9223372036854775807 % span + 1) % span
+    var x = next_bits(mut r)
+    while x > top:
+        x = next_bits(mut r)
+    lo + x % span
+
+# a number from 0.0 up to but not including 1.0
+fn random_float*(mut r: Rng) -> Float:
+    Float(next_bits(mut r) / 1024) / 9007199254740992.0
+
+# the elements in an order each of whose orders is as likely (Fisher-Yates)
+fn shuffle*[T](mut r: Rng, mut xs: Array[T]):
+    var i = len(xs) - 1
+    while i > 0:
+        let j = random_int(mut r, 0, i + 1)
+        let t = xs[i]
+        xs[i] = xs[j]
+        xs[j] = t
+        i -= 1

@@ -1,0 +1,22 @@
+# expect: E0205 5:5
+# IoError is open (section 20.1): a match on it outside the standard library needs a `_` arm,
+# even naming every variant it has now
+fn kind(e: IoError) -> Str:
+    match e:
+        NotFound(_) -> "not found"
+        AlreadyExists(_) -> "already exists"
+        NotADirectory(_) -> "not a directory"
+        IsADirectory(_) -> "is a directory"
+        PermissionDenied(_) -> "permission denied"
+        Denied(_, _) -> "denied"
+        HostNotFound(_) -> "host not found"
+        ConnectionReset -> "reset"
+        TimedOut -> "timed out"
+        UnexpectedEof -> "eof"
+        InvalidData(_) -> "invalid"
+        StorageFull -> "full"
+        Unsupported(_) -> "unsupported"
+        Os(_, _) -> "os"
+
+fn main() ! io:
+    print(kind(NotFound("x")))
