@@ -1,0 +1,4 @@
+error Bad(7)
+error Bad(text)
+ok 2.5
+exit 0

@@ -1,0 +1,16 @@
+# A literal argument takes the type of the parameter it is given (section 5.2), also where the
+# prelude has functions of the same name (section 20.1): 4 is an I32 for the program's count and
+# 2.5 an F32 for its scale, and a negative literal too.
+fn count(n: I32, s: Str) -> Int:
+    Int(n) + len(s)
+
+fn max_of(x: F32, y: F32) -> F32:
+    if x > y: x else: y
+
+fn first(n: I32) -> I32:
+    n * I32(2)
+
+fn main() ! io:
+    print(f"{count(4, "abc")} {count(-4, "abc")} {max_of(2.5, -1.5)} {first(-21)}")
+    # the prelude's, where the program's cannot take the call
+    print(f"{count("banana", "an")} {max_of([3, 9, 4])} {first([7, 8])}")

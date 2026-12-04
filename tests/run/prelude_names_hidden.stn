@@ -1,0 +1,31 @@
+# A function of the program hides the prelude's of the same name wherever it can take the call
+# (section 20.1): a program can define count, first or map for itself, with other parameters or
+# for the same types, and still extend len to a type of its own beside the prelude's.
+type Bag = struct(items: Array[Int])
+
+fn count() -> Int:
+    3
+
+fn first[T](x: T, n: Int) -> Str:
+    f"first {n}"
+
+fn map(xs: Array[Int], f: fn(Int) -> Int) -> Str:
+    "the program's map"
+
+fn len(b: Bag) -> Int:
+    100 + len(b.items)
+
+# a closure as the first argument takes its parameter types from the function chosen, which is
+# chosen first by how many arguments it takes, then by the program's being preferred
+fn apply_once(f: fn(Int) -> Int) -> Int:
+    f(1)
+
+fn twice[T](f: fn(T) -> T, x: T) -> T:
+    f(f(x))
+
+fn main() ! io:
+    print(f"{count()} {first(Bag([1]), 2)} {map([1, 2], fn(x): x)}")
+    # the prelude's, where the program's cannot take the call
+    print(f"{count("banana", "a")} {first([7, 8])} {map(Some(2), fn(x): x * 5)}")
+    print(f"{len(Bag([1, 2]))} {len([1, 2, 3])} {len("four")}")
+    print(f"{apply_once(fn(x): x + 1)} {twice[Int](fn(x): x * 3, 2)}")

@@ -1,0 +1,12 @@
+# Choosing between functions of one name tries the arguments against each and may reject one part
+# of the way (section 20.1): nothing the rejected one bound stays bound. Here the program's count is
+# rejected on Bool against Int after the element type of the empty array was matched to Str; the
+# prelude's count is taken, and the annotation after settles the element type as Int.
+fn count(xs: Array[(Array[Str], Bool)], n: Int) -> Int:
+    n
+
+fn main() ! io:
+    let xs = [([], 1)]
+    let n = count(xs, fn(x): true)
+    let ys: Array[(Array[Int], Int)] = xs
+    print(f"{n} {len(ys)}")

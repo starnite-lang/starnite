@@ -319,6 +319,9 @@ and call_fn env (name : string) (targs : ty list) (args : value list) loc : valu
 (* A call of a user function with mut parameters: run it, then read back the
    final values of the mut parameters. *)
 and invoke env (tf : tfn) sub (vals : value list) : value * value list =
+  match tf.fsig.smodule, tf.fsig.sdisplay, vals with
+  | "core", "sort_by", [ VArr a; f ] -> sort_by_as_built env a f
+  | _ ->
   let env' = { env with vars = Hashtbl.create 16; sub } in
   List.iter2 (fun v a -> bind env' v a) tf.fparams vals;
   let outs () = List.map (fun (v : var) -> !(get_var env' v)) tf.fparams in
@@ -328,6 +331,92 @@ and invoke env (tf : tfn) sub (vals : value list) : value * value list =
   | r -> (r, outs ())
   | exception Return r -> (r, outs ())
   | exception (Failed _ as e) -> raise (Partial (outs (), e))
+
+(* The prelude's sort_by as the C backend builds it (cgen's sortby_helper), step for step, so that a
+   function `before` that prints, counts or fails sees the same calls in the same order: a stable
+   quicksort around the median of three, partitioning out of place; the elements equal to a pivot
+   not after its ancestor's put aside at once; insertion for sixteen or fewer; and a merge sort,
+   with half the length put aside, past a depth of twice the bits of the length. When `before`
+   fails, the array holds each of its elements once. *)
+and sort_by_as_built env (a : value array) (f : value) : value * value list =
+  let a = Array.copy a in
+  let n = Array.length a in
+  let sc = Array.make (max 1 n) VUnit in
+  let before x y =
+    let r = match f with
+      | VClosure (lam, caps, sub) -> fst (invoke_closure env lam caps sub [ x; y ])
+      | VFn (name, tys) ->
+          let tf = Hashtbl.find env.prog.fns name in
+          fst (invoke env tf (List.combine (List.map fst tf.fsig.stparams) tys) [ x; y ])
+      | _ -> failwith "interp: sort_by of a non-function" in
+    match r with VBool b -> b | _ -> failwith "interp: sort_by: before gave no Bool" in
+  let failed e = raise (Partial ([ VArr a; f ], (match e with Partial (_, inner) -> inner | e -> e))) in
+  let cmp ?(undo = fun () -> ()) x y = try before x y with e -> undo (); failed e in
+  let ins lo n =
+    for i = 1 to n - 1 do
+      let x = a.(lo + i) in
+      let j = ref i in
+      (try
+         while !j > 0 do
+           if not (cmp ~undo:(fun () -> a.(lo + !j) <- x) x a.(lo + !j - 1)) then raise Exit;
+           a.(lo + !j) <- a.(lo + !j - 1);
+           decr j
+         done
+       with Exit -> ());
+      a.(lo + !j) <- x
+    done in
+  let rec merge lo n =
+    if n <= 16 then ins lo n
+    else begin
+      let mid = n / 2 in
+      merge lo mid;
+      merge (lo + mid) (n - mid);
+      if cmp a.(lo + mid) a.(lo + mid - 1) then begin
+        Array.blit a lo sc 0 mid;
+        let i = ref 0 and j = ref mid and k = ref 0 in
+        while !i < mid && !j < n do
+          let r = cmp ~undo:(fun () -> Array.blit sc !i a (lo + !k) (mid - !i)) a.(lo + !j) sc.(!i) in
+          if r then (a.(lo + !k) <- a.(lo + !j); incr j) else (a.(lo + !k) <- sc.(!i); incr i);
+          incr k
+        done;
+        Array.blit sc !i a (lo + !k) (mid - !i)
+      end
+    end in
+  (* the elements of [lo, lo + n) that go left (x not after pv when le, else x before pv) first, in
+     order, then the others, in order; how many went left *)
+  let part lo n pv le =
+    let left = ref [] and right = ref [] in
+    for i = 0 to n - 1 do
+      let x = a.(lo + i) in
+      let b = if le then not (cmp pv x) else cmp x pv in
+      if b then left := x :: !left else right := x :: !right
+    done;
+    let l = List.length !left in
+    List.iteri (fun i x -> a.(lo + i) <- x) (List.rev !left);
+    List.iteri (fun i x -> a.(lo + l + i) <- x) (List.rev !right);
+    l in
+  let rec qs lo n anc depth =
+    if n <= 16 then ins lo n
+    else if depth = 0 then merge lo n
+    else begin
+      let depth = depth - 1 in
+      let x = a.(lo + n / 4) and y = a.(lo + n / 2) and z = a.(lo + 3 * n / 4) in
+      let pv =
+        if cmp y x then (if cmp z y then y else if cmp z x then z else x)
+        else (if cmp z x then x else if cmp z y then z else y) in
+      let equal = match anc with Some an -> not (cmp an pv) | None -> false in
+      if equal then begin
+        let l = part lo n pv true in
+        qs (lo + l) (n - l) None depth
+      end else begin
+        let l = part lo n pv false in
+        qs lo l anc depth;
+        qs (lo + l) (n - l) (Some pv) depth
+      end
+    end in
+  let bits n = let rec go k v = if v = 0 then k else go (k + 1) (v lsr 1) in go 0 (n lor 1) in
+  if n > 1 then qs 0 n None (2 * bits n);
+  (VUnit, [ VArr a; f ])
 
 and invoke_closure env (lam : lambda) caps sub (vals : value list) : value * value list =
   let env' = { env with vars = Hashtbl.create 16; sub } in
@@ -963,6 +1052,20 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       let i = Int64.to_int i in
       (a.(i), [ VArr (Array.append (Array.sub a 0 i) (Array.sub a (i + 1) (n - i - 1))); VInt (Int64.of_int i) ])
   | "clear@Array", [ VArr _ ] -> (VUnit, [ VArr [||] ])
+  | "hand_over@Array", [ VArr from; VArr into; VInt cut ] ->
+      let n = Array.length from and cut = Int64.to_int cut in
+      if cut <= 0 || cut > n then trap "invalid argument" loc "a hand-over of more than there is";
+      let moved = Array.init cut (fun i -> from.(cut - 1 - i)) in
+      (VUnit, [ VArr (Array.sub from cut (n - cut)); VArr (Array.append into moved); VInt (Int64.of_int cut) ])
+  | "apply_order@Array", [ VArr a; VArr order ] ->
+      let n = Array.length a in
+      if Array.length order <> n then trap "invalid argument" loc "an order of another length";
+      let seen = Array.make n false in
+      let out = Array.map (fun v -> match v with
+          | VInt i when Int64.compare i 0L >= 0 && Int64.compare i (Int64.of_int n) < 0 && not seen.(Int64.to_int i) ->
+              seen.(Int64.to_int i) <- true; a.(Int64.to_int i)
+          | _ -> trap "invalid argument" loc "an order that is not one of the positions") order in
+      (VUnit, [ VArr out; VArr order ])
   | "extend@Array", [ VArr a; VArr b ] -> (VUnit, [ VArr (Array.append a b); VArr b ])
   | "filled@Int", [ VInt n; x ] ->
       if Int64.compare n 0L < 0 then trap "index out of range" loc "negative length";
@@ -1044,6 +1147,18 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       pure (VArr (Array.of_list (List.rev_map (fun p -> VStr p) !parts)))
   | "join@Array", [ VArr xs; VStr sep ] -> pure (VStr (String.concat sep (List.map as_str (Array.to_list xs))))
   | "trim@Str", [ VStr s ] -> pure (VStr (String.trim s))
+  | "count_in@Str", [ VStr s; VStr sub ] ->
+      let n = String.length s and m = String.length sub in
+      let rec go i c = if m = 0 || i + m > n then c else if String.sub s i m = sub then go (i + m) (c + 1) else go (i + 1) c in
+      pure (VInt (Int64.of_int (go 0 0)))
+  | "replace_in@Str", [ VStr s; VStr from; VStr to_ ] ->
+      let n = String.length s and m = String.length from in
+      let b = Buffer.create n in
+      let rec go i = if i >= n then () else if m > 0 && i + m <= n && String.sub s i m = from then (Buffer.add_string b to_; go (i + m)) else (Buffer.add_char b s.[i]; go (i + 1)) in
+      go 0;
+      pure (VStr (Buffer.contents b))
+  | "to_upper@Str", [ VStr s ] -> pure (VStr (String.uppercase_ascii s))
+  | "to_lower@Str", [ VStr s ] -> pure (VStr (String.lowercase_ascii s))
   | "find_or_end@Str", [ VStr s; VStr sub; VInt from ] ->
       let n = String.length s and m = String.length sub in
       if from < 0L || from > Int64.of_int n then pure (VInt (-1L))
@@ -1063,6 +1178,46 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       let b = Buffer.create (String.length s * Int64.to_int n) in
       for _ = 1 to Int64.to_int n do Buffer.add_string b s done;
       pure (VStr (Buffer.contents b))
+  | "to_radix_in@Int", [ VInt n; VInt r ] ->
+      let digits = "0123456789abcdefghijklmnopqrstuvwxyz" in
+      let b = Buffer.create 24 in
+      let m = ref (if n < 0L then n else Int64.neg n) in
+      let ds = ref [] in
+      (match () with
+       | () ->
+           let continue = ref true in
+           while !continue do
+             ds := digits.[Int64.to_int (Int64.neg (Int64.rem !m r))] :: !ds;
+             m := Int64.div !m r;
+             if !m = 0L then continue := false
+           done);
+      if n < 0L then Buffer.add_char b '-';
+      List.iter (Buffer.add_char b) !ds;
+      pure (VStr (Buffer.contents b))
+  | "fixed_text@Int", [ VInt r; VInt d; VBool neg ] ->
+      let s = Printf.sprintf "%Lu" r in
+      let d = Int64.to_int d in
+      let s = if String.length s <= d then String.make (d + 1 - String.length s) '0' ^ s else s in
+      let k = String.length s in
+      let body = if d = 0 then s else String.sub s 0 (k - d) ^ "." ^ String.sub s (k - d) d in
+      pure (VStr ((if neg then "-" else "") ^ body))
+  | "parse_radix_in@Str", [ VStr s; VInt radix ] -> (
+      let n = String.length s in
+      let neg = n > 0 && s.[0] = '-' in
+      let i0 = if n > 0 && (s.[0] = '-' || s.[0] = '+') then 1 else 0 in
+      let fail k = raise (Failed (TNamed ("ParseError", []), VVariant (k, [| VStr s |]))) in
+      if i0 = n then fail 0;
+      let m = ref 0L in
+      for i = i0 to n - 1 do
+        let c = s.[i] in
+        let d = if c >= '0' && c <= '9' then Char.code c - 48 else if c >= 'a' && c <= 'z' then Char.code c - 87 else if c >= 'A' && c <= 'Z' then Char.code c - 55 else 99 in
+        let d = Int64.of_int d in
+        if d >= radix then fail 0;
+        if !m < Int64.div (Int64.add Int64.min_int d) radix then fail 1;
+        m := Int64.sub (Int64.mul !m radix) d
+      done;
+      if (not neg) && !m = Int64.min_int then fail 1;
+      pure (VInt (if neg then !m else Int64.neg !m)))
   | "parse_int@Str", [ VStr s ] -> (
       match (try Values.parse_int_text s with Exit -> raise (Failed (TNamed ("ParseError", []), VVariant (1, [| VStr s |])))) with
       | Some v -> pure (VInt v)

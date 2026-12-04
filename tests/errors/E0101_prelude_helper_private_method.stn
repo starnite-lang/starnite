@@ -1,0 +1,4 @@
+# expect: E0101 4:12
+# nor is it a method of the program's values
+fn main() ! io:
+    print(1.fixed_text(100, false))

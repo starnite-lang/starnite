@@ -1,0 +1,10 @@
+# Choosing between functions of one name (section 20.1) matches the arguments to each function's
+# parameters, by position and by name, and asks of each the argument its own first parameter is
+# given: named arguments in another order choose the program's count, and the prelude's count of
+# an array by a test, named in either order, is still found.
+fn count(n: Int, s: Str) -> Int:
+    n + len(s)
+
+fn main() ! io:
+    print(f"{count(s="abc", n=4)} {count(4, "abc")} {count(n=4, s="abc")}")
+    print(f"{count(f=fn(x): x > 0, xs=[1, -1, 2])} {count(xs=[1, -1, 2], f=fn(x): x > 0)} {count("banana", "an")}")

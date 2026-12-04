@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The library functions of the prelude written in Starnite (run.sh), each case named on standard
+# input. A case prints a checksum, which stdlib.rs, the same work in Rust, prints too; then the
+# nanoseconds the work took, not counting the making of its input; then how many units of work
+# that was: bytes of text, elements sorted, lookups, operations on the queue, numbers, calls.
+type Person = struct(name: Str, age: Int)
+
+fn next_seed(s: Int) -> Int:
+    (s * 1103515245 + 12345) % 2147483648
+
+fn text(n: Int) -> Str:
+    repeat("Hello, World of words ", n / 22)
+
+fn people(n: Int) -> Array[Person]:
+    var out: Array[Person] = []
+    var seed = 7
+    var i = 0
+    while i < n:
+        seed = next_seed(seed)
+        out.push(Person(f"p{i}", seed % 100))
+        i += 1
+    out
+
+fn hex(s: Str) -> Int:
+    match try parse_radix(s, 16):
+        Ok(n) -> n
+        Err(_) -> 0
+
+fn main() ! io:
+    let case = read_line().or("")
+    var acc = 0
+    var t0 = 0
+    var spent = 0
+    var units = 0
+    match case:
+        "upper" ->
+            let s = text(1000000)
+            units = 200 * len(s)
+            t0 = clock_ns()
+            var r = 0
+            while r < 200:
+                let u = to_upper(s)
+                acc += len(u) + byte_at_or_end(u, r)
+                r += 1
+            spent = clock_ns() - t0
+        "replace" ->
+            let s = text(1000000)
+            units = 100 * len(s)
+            t0 = clock_ns()
+            var r = 0
+            while r < 100:
+                let u = replace(s, "World", "Starnite")
+                acc += len(u)
+                r += 1
+            spent = clock_ns() - t0
+        "count" ->
+            let s = text(1000000)
+            units = 100 * len(s)
+            t0 = clock_ns()
+            var r = 0
+            while r < 100:
+                acc += count(s, "o")
+                r += 1
+            spent = clock_ns() - t0
+        "sort_by_key" ->
+            var ps = people(1000000)
+            units = len(ps)
+            t0 = clock_ns()
+            sort_by_key(mut ps, fn(p): p.age)
+            spent = clock_ns() - t0
+            var i = 0
+            for p in ps:
+                acc = (acc * 31 + p.age + len(p.name) + i) % 1000000007
+                i += 1
+        "sort_by" ->
+            var ps = people(1000000)
+            units = len(ps)
+            t0 = clock_ns()
+            sort_by(mut ps, fn(a, b): a.age > b.age)
+            spent = clock_ns() - t0
+            for p in ps:
+                acc = (acc * 31 + p.age + len(p.name)) % 1000000007
+        "binary_search" ->
+            var xs: Array[Int] = []
+            var i = 0
+            while i < 1000000:
+                xs.push(i * 3)
+                i += 1
+            units = 4000000
+            t0 = clock_ns()
+            var seed = 11
+            i = 0
+            while i < units:
+                seed = next_seed(seed)
+                match binary_search(xs, seed % 3000000):
+                    Some(at) -> acc += at
+                    None -> acc += 1
+                i += 1
+            spent = clock_ns() - t0
+        "deque" ->
+            var q: Deque[Int] = deque()
+            units = 20000000
+            t0 = clock_ns()
+            var i = 0
+            while i < 1000:
+                push_back(mut q, i)
+                i += 1
+            while i < units:
+                push_back(mut q, i)
+                acc += pop_front(mut q).or(0)
+                i += 1
+            spent = clock_ns() - t0
+        "radix" ->
+            units = 2000000
+            t0 = clock_ns()
+            var i = 0
+            while i < units:
+                let s = to_radix(i * 7919, 16)
+                acc += len(s) + hex(s) % 1000
+                i += 1
+            spent = clock_ns() - t0
+        "fixed" ->
+            units = 2000000
+            t0 = clock_ns()
+            var i = 0
+            while i < units:
+                let s = fixed(Float(i) / 8.0, 3)
+                acc += len(s) + byte_at_or_end(s, len(s) - 1)
+                i += 1
+            spent = clock_ns() - t0
+        _ -> print(f"unknown case {case}")
+    print(f"{acc} {spent} {units}")

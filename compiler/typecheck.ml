@@ -136,7 +136,8 @@ let visible_fns tb n =
       match import_of tb alias with
       | Some m -> List.filter (fun u -> (sg u).smodule = m && (sg u).sexport) (all x)
       | None -> [])
-  | None -> List.filter (fun u -> (sg u).smodule = tb.cur || (sg u).smodule = "core") (all n)
+  (* a function of the prelude that is not exported is its own helper, seen only inside it *)
+  | None -> List.filter (fun u -> (sg u).smodule = tb.cur || ((sg u).smodule = "core" && (sg u).sexport)) (all n)
 
 (* The module that defines a type, for the lookup of a method (section 4.7); built-in types
    belong to the prelude. *)
@@ -163,7 +164,7 @@ let method_fns tb self m =
   let home = module_of_type tb self in
   let sg u = Hashtbl.find tb.fns u in
   List.filter
-    (fun u -> (sg u).smodule = tb.cur || (sg u).smodule = "core" || ((sg u).smodule = home && (sg u).sexport))
+    (fun u -> (sg u).smodule = tb.cur || ((sg u).smodule = "core" && (sg u).sexport) || ((sg u).smodule = home && (sg u).sexport))
     (try Hashtbl.find tb.by_name m with Not_found -> [])
 
 (* Of the functions a method call can mean, those of the module that defines the type of the
@@ -627,6 +628,31 @@ let restore c s =
   c.ret <- s.sn_ret; c.errs <- s.sn_errs; c.io <- s.sn_io; c.in_try <- s.sn_in_try; c.loops <- s.sn_loops;
   c.obligations <- s.sn_obligations; c.unsolved <- s.sn_unsolved; c.moved <- s.sn_moved; c.lent <- s.sn_lent;
   c.tb.lambdas <- s.sn_lambdas
+
+(* How many speculative checks of overloaded calls are open around this point. Each tries a call's
+   arguments again, and a nested call does the same inside; past a small depth a call is decided
+   without trying, so that nesting costs as many checks as calls rather than a power of them. *)
+let overload_depth = ref 0
+(* The type of each argument of a call by name of several functions, typed alone, by the place of
+   the argument, while one function is checked. It is a guess at which function is meant, which the
+   call's own check then confirms; kept, an argument inside nested calls is typed alone once, not
+   again at each level of the calls around it, so nesting costs as many checks as calls. *)
+let probe_cache : (Syntax.loc * int, (texpr option * exn option)) Hashtbl.t = Hashtbl.create 64
+(* The typing context a probe was made in. One expression is typed again in another context where
+   its names have other types: a default of a generic function at each call, with that call's type
+   arguments, and the body of a closure. Each of those is a scope of its own, and a probe is reused
+   only in the scope it was made in. *)
+let probe_scope = ref 0
+let probe_scopes = ref 0
+let in_probe_scope f =
+  let saved = !probe_scope in
+  incr probe_scopes;
+  probe_scope := !probe_scopes;
+  Fun.protect ~finally:(fun () -> probe_scope := saved) f
+let overload_depth_limit = 2
+let deeper f =
+  incr overload_depth;
+  Fun.protect ~finally:(fun () -> decr overload_depth) f
 
 (* Run an attempt. If it fails with a compile error, everything it did is undone and the
    error is returned; the caller can try another way. *)
@@ -1596,6 +1622,7 @@ and args_check c l (st : args_state) (slots : int list) : targ list =
                 (* a type parameter of the function the default belongs to means what this call made of it *)
                 c.tb.tenv <- st.a_tenv;
                 let te =
+                  in_probe_scope @@ fun () ->
                   Fun.protect
                     ~finally:(fun () -> c.frames <- caller_frames; c.tnames <- caller_tnames; c.self_ty <- caller_self; c.tb.tenv <- caller_tenv)
                     (fun () -> in_module c.tb dm (fun () -> check c d t))
@@ -1837,7 +1864,232 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
   mk (XCall (callee, targs, convs)) ret l
 
 (* Pick an overload by the head of the first argument's type. *)
-and pick_overload c l name (cands : string list) (first : texpr option) : string =
+(* The function a call by name means, of those with that name. Those whose parameters the arguments
+   cannot be matched to, by position and by name as match_args does it, are left out first, so that
+   a function of the program with a closure for its first parameter is not made to wait on the type
+   of that closure. When more than one is left, each is asked of the argument its own first
+   parameter is given, written first or named later, and one that takes it from its default says
+   nothing; an argument that cannot be typed alone, a closure whose parameters only its expected
+   type says, decides nothing either. Of those that fit, the program's are taken before the
+   prelude's (pick_overload). When the choice still cannot be made, the error is the one the
+   argument gave. *)
+(* What [f] gives, with everything it did to the context and to type variables undone, whether it
+   succeeds or fails (as probe_type does): the choice of an overload tries arguments against
+   candidates it may then reject, and a variable bound on the way would stay bound otherwise. A
+   type in what is kept is resolved before the undoing. *)
+and tentatively : 'a. fctx -> (unit -> 'a) -> ('a, exn) result =
+  fun c f ->
+  let snap = snapshot c in
+  let mark = open_speculation () in
+  let r = (try Ok (f ()) with Syntax.Error _ as e -> Error e) in
+  undo_speculation mark;
+  close_speculation ();
+  restore c snap;
+  r
+
+(* A call by name of one of several functions. The one the shapes of the arguments choose is
+   checked as the call for real, in a speculation that is kept when it succeeds: that check is the
+   call's own, not done a second time, and when it fails it is undone and the others are tried. *)
+and call_overloaded c l n cands (args : Syntax.arg list) exp (explicit : ty list) : texpr =
+  let checked = ref None in
+  let accept u =
+    match deeper (fun () -> speculate c (fun () -> call_sig c l u ~receiver:None ~explicit args exp)) with
+    | Ok te -> checked := Some (u, te); true
+    | Error _ -> false in
+  let u = choose_overload ~explicit ?exp ~accept c l n cands args in
+  match !checked with
+  | Some (u', te) when u' = u -> te
+  | _ -> call_sig c l u ~receiver:None ~explicit args exp
+
+and choose_overload ?(explicit : ty list = []) ?exp ?(accept = fun (_ : string) -> true) c l n (cands : string list) (args : Syntax.arg list) : string =
+  let k = List.length args in
+  let quiet f = try Some (f ()) with Error _ -> None in
+  let bound u =
+    let sg = Hashtbl.find c.tb.fns u in
+    quiet (fun () -> match match_args c l sg.sparams args with
+        | ((_, _, t, a, _) :: _) as all -> ((t, a), List.map (fun (_, _, t, a, _) -> (t, a)) all)
+        | [] -> raise (Error ("E0203", l, ""))) in
+  let viable = List.filter_map (fun u -> match bound u with Some b -> Some (u, b) | None ->
+      (* a function of no parameters is matched by a call of none *)
+      if args = [] && (Hashtbl.find c.tb.fns u).sparams = [] then Some (u, ((TUnit, None), [])) else None) cands in
+  (* each candidate with the first parameter and its argument, and all of them *)
+  let all_of = List.map (fun (u, (_, all)) -> (u, all)) viable in
+  let viable = List.map (fun (u, (first, _)) -> (u, first)) viable in
+  (* the choice as it was made before: by the type of the argument written first, alone *)
+  (* the type of an argument alone, resolved, and nothing it did kept *)
+  let alone (a : Syntax.arg) =
+    match Hashtbl.find_opt probe_cache (a.aloc, !probe_scope) with
+    | Some (Some te, _) -> Ok te
+    | Some (None, Some e) -> Error e
+    | _ ->
+        let r = tentatively c (fun () -> let te = infer c a.aexpr in { te with ty = zonk te.ty }) in
+        Hashtbl.replace probe_cache (a.aloc, !probe_scope) (match r with Ok te -> (Some te, None) | Error e -> (None, Some e));
+        r in
+  let by_first pool =
+    match args with
+    | [] -> pick_overload ~nargs:k c l n pool None
+    | a :: _ -> (
+        match alone a with
+        | Ok te -> pick_overload ~nargs:k c l n pool (Some te)
+        | Error e -> (try pick_overload ~nargs:k c l n pool None with Error _ -> raise e)) in
+  match viable with
+  (* no function can take these arguments: the one meant is chosen as before, and the call then
+     says what is wrong with them (a missing argument, one too many) *)
+  | [] -> by_first cands
+  | [ (u, _) ] -> u
+  | _ ->
+      (* An argument fits a candidate when it checks against the type the candidate gives its
+         parameter, as the call would check it: the candidate's type parameters are the type
+         arguments written, in order, and fresh variables for the rest, and all of it is undone
+         after. It fits exactly when its own type is that type (a literal 4 an I32, a closure a
+         function type); it fits by a conversion when the call would have to lift it, as 4 to an
+         Int?. A conversion fits anything to an option, so the candidates it fits exactly are
+         taken first, and the others only when there are none. *)
+      (* A candidate fits when the call itself, written with it, checks (call_sig, with the type
+         arguments written and the type expected), all of it undone after: what the call would
+         take, it takes, a literal 4 for an I32, a closure for a function type, a value for an
+         option of it. Of those that fit, the ones whose first parameter has the shape of the
+         argument's own type (or is a type parameter) are taken first; the others need a
+         conversion, as a literal narrowed or a value lifted into an option is, and are taken
+         only when no candidate fits without one. *)
+      let probe (a : Syntax.arg) = match alone a with Ok te -> (Some te, None) | Error e -> (None, Some e) in
+      let fits (u, (pt, a)) : [ `Exact | `Lifted | `No ] =
+        match deeper (fun () -> tentatively c (fun () -> ignore (call_sig c l u ~receiver:None ~explicit args exp))) with
+        | Error _ -> `No
+        | Ok () -> (
+            match a with
+            | None -> `Exact
+            | Some a -> (
+                match fst (probe a) with
+                | None -> `Exact
+                | Some te -> (match repr pt, repr te.ty with
+                    | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> `Exact
+                    | _ -> if head pt = head te.ty then `Exact else `Lifted))) in
+      (* First the cheap way: the argument's own type against each one's first parameter. When
+         that leaves exactly one of the program's, or else exactly one of the prelude's, it is
+         taken; only when it decides nothing is each candidate tried as the whole call, which
+         types the arguments again for each and, nested, would cost the more the deeper. *)
+      (* each argument against its parameter, by the shape of its own type: true, false, or
+         nothing said when an argument cannot be typed alone *)
+      (* Each argument against its parameter, by the shape of its own type: it fits as it is; it
+         fits through a conversion of the call, a value lifted into an option of a type it fits, or
+         a literal narrowed to the number type of the parameter; no conversion could make it fit;
+         or nothing is said, when the argument cannot be typed alone. Shapes only: a guess, which
+         the call then checks (accept below). *)
+      let rec literal (e : Syntax.expr) = match e.d with
+        | Lit (LInt _ | LFloat _) -> true
+        | Unop ("-", x) -> literal x
+        | _ -> false in
+      let rec shape p t =
+        match repr p, repr t with
+        | (TParam _ | TAny _ | TVar _), _ | _, (TVar _ | TNever) -> true
+        | p, t -> head p = head t in
+      (* a value is lifted into an option as many times over as the option is deep (coerce does it
+         layer by layer): it fits when what one of the layers holds fits it *)
+      let rec lifts_into p fits_inner =
+        match repr p with
+        | TNamed ("Option", [ inner ]) -> fits_inner inner || lifts_into inner fits_inner
+        | _ -> false in
+      let shape_fits (pt, a) : [ `Exact | `Lifted | `Out | `Unknown ] =
+        match a with
+        | None -> `Exact
+        (* a closure is a function, which a function type or a type parameter takes; its own
+           types need the parameter's, so it is not typed alone *)
+        | Some ({ aexpr = { d = Lambda _; _ }; _ } : Syntax.arg) -> (
+            match repr pt with
+            | TFn _ | TParam _ | TVar _ | TAny _ -> `Exact
+            (* and an option of one, the closure lifted into it, as any value is into an option of
+               its type *)
+            | _ when lifts_into pt (fun i -> match repr i with TFn _ | TParam _ | TVar _ | TAny _ -> true | _ -> false) -> `Lifted
+            | _ -> `Out)
+        | Some (a : Syntax.arg) -> (
+            match fst (probe a) with
+            | None -> `Unknown
+            | Some te -> (
+                if shape pt te.ty then `Exact
+                else match repr pt, repr te.ty with
+                  | _ when lifts_into pt (fun i -> shape i te.ty) -> `Lifted
+                  | (TInt _ | TFloat | TF32), (TInt _ | TFloat | TF32) when literal a.aexpr -> `Lifted
+                  | _ -> `Out)) in
+      let cheap (u, _) =
+        let rs = List.map shape_fits (List.assoc u all_of) in
+        if List.mem `Out rs then `No
+        else if List.mem `Unknown rs then `Unknown
+        else if List.mem `Lifted rs then `Lifted
+        else `Exact in
+      let verdicts = List.map (fun v -> (v, cheap v)) viable in
+      let own u = (Hashtbl.find c.tb.fns u).smodule <> "core" in
+      (* the program's before the prelude's, and of each those that fit as they are before those
+         that need a conversion: the first of these four groups that has one function gives it;
+         a group of more than one decides nothing *)
+      let by_groups () =
+        let group o v = List.filter_map (fun ((u, f), r) -> if own u = o && r = v then Some (u, f) else None) verdicts in
+        let rec go = function
+          | [] -> None
+          | g :: rest -> (match g with [ (u, _) ] -> Some u | [] -> go rest | _ -> None) in
+        go [ group true `Exact; group true `Lifted; group false `Exact; group false `Lifted ] in
+      (* past the depth bound an argument that could not be typed alone counts as fitting through a
+         conversion: the groups then always decide, and the call's own check says the rest *)
+      let verdicts_deep = List.map (fun (v, r) -> (v, if r = `Unknown then `Lifted else r)) verdicts in
+      let by_groups_deep () =
+        let group o v = List.filter_map (fun ((u, f), r) -> if own u = o && r = v then Some (u, f) else None) verdicts_deep in
+        let first_of gs = List.find_map (function [ (u, _) ] -> Some (Some u) | [] -> None | _ -> Some None) gs in
+        match first_of [ group true `Exact; group true `Lifted; group false `Exact; group false `Lifted ] with
+        | Some (Some u) -> Some u
+        | _ -> (match List.find_opt (fun (_, r) -> r <> `No) verdicts_deep with Some ((u, _), _) -> Some u | None -> None) in
+      let any_unknown = List.exists (fun (_, r) -> r = `Unknown) verdicts in
+      (* deep inside other speculative checks, the groups decide whatever an argument says *)
+      match (if !overload_depth >= overload_depth_limit then by_groups_deep () else None) with
+      | Some u -> u
+      | None ->
+      let cheap_choice = if any_unknown then None else by_groups () in
+      (* the shapes are a guess, not a proof: the one they choose is taken only if the call checks
+         with it (accept), and otherwise every candidate is tried *)
+      match cheap_choice with
+      | Some u when accept u -> u
+      | _ ->
+      let judged = List.map (fun v -> (v, fits v)) viable in
+      let fit = match List.filter (fun (_, j) -> j = `Exact) judged with
+        | [] -> List.filter_map (fun (v, j) -> if j = `Lifted then Some v else None) judged
+        | some -> List.map fst some in
+      let core u = (Hashtbl.find c.tb.fns u).smodule = "core" in
+      let chosen = match List.partition (fun (u, _) -> not (core u)) fit with
+        | (own, _) when own <> [] -> own
+        | (_, prel) -> prel in
+      match chosen with
+      | [ (u, _) ] -> u
+      | _ ->
+          (* none fits, or more than one: decided, or refused with its message, as before, by the
+             argument written first; one that could not be typed alone gives its own error *)
+          by_first (List.map fst (if chosen = [] then viable else chosen))
+
+and pick_overload ?nargs c l name (cands : string list) (first : texpr option) : string =
+  (* A function of the program hides the prelude's of its name wherever it can take the call: the
+     number of arguments is one it takes, and its first parameter is of the type of the first
+     argument, or a type parameter or a trait value, which take many. Only where none of the
+     program's can do the prelude's take part, so that a program may define count or first for
+     itself and still extend len to a type of its own. *)
+  let fits u =
+    let sg = Hashtbl.find c.tb.fns u in
+    let arity_ok =
+      match nargs with
+      | None -> true
+      | Some k -> k <= List.length sg.sparams && k >= List.length (List.filter (fun (_, _, _, d) -> d = None) sg.sparams) in
+    arity_ok
+    && (match first, sg.sparams with
+        | None, _ -> true
+        | Some _, [] -> false
+        | Some te, (_, _, t, _) :: _ ->
+            (match repr t, repr te.ty with
+             | (TParam _ | TAny _), _ | _, TVar _ -> true
+             | _ -> head t = head te.ty)) in
+  let own, core = List.partition (fun u -> (Hashtbl.find c.tb.fns u).smodule <> "core") cands in
+  let cands =
+    if own = [] || core = [] then cands
+    else
+      match List.filter fits own with
+      | [] -> (match List.filter fits core with [] -> cands | fit -> fit)
+      | fit -> fit in
   match cands with
   | [ u ] -> u
   | _ -> (
@@ -1917,16 +2169,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let _, (tn, idx) = Option.get (found_opt (find_variant c.tb n)) in
       construct_variant c l tn idx n args exp
   | Name n when lookup c n = None && lookup_fns c n <> [] ->
-      let cands = lookup_fns c n in
-      let first =
-        if List.length cands > 1 then
-          match args with
-          | a :: _ -> let snap = snapshot c in let te = infer c a.aexpr in restore c snap; Some te
-          | [] -> None
-        else None
-      in
-      let u = pick_overload c l n cands first in
-      call_sig c l u ~receiver:None args exp
+      call_overloaded c l n (lookup_fns c n) args exp []
   | Bracket (b, bargs) when (match (norm_qual c b).d with Name n -> lookup c n = None && lookup_fns c n <> [] | _ -> false) ->
       (* a generic function with its type arguments written: first[Int](xs) *)
       let n = match (norm_qual c b).d with Name n -> n | _ -> assert false in
@@ -1935,13 +2178,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let cands =
         match List.filter (fun u -> List.length (Hashtbl.find c.tb.fns u).stparams >= List.length tys) cands with [] -> cands | fit -> fit
       in
-      let first =
-        if List.length cands > 1 then
-          (match args with a :: _ -> let snap = snapshot c in let te = infer c a.aexpr in restore c snap; Some te | [] -> None)
-        else None
-      in
-      let u = pick_overload c l n cands first in
-      call_sig c l u ~receiver:None ~explicit:tys args exp
+      call_overloaded c l n cands args exp tys
   | Bracket (b, bargs)
     when (match (norm_qual c b).d with
           | Name n -> lookup c n = None && found_opt (find_decl c.tb n) <> None
@@ -2320,7 +2557,9 @@ and index_call c l ~mut_ (base : texpr) (key : Syntax.expr) : texpr =
          err "E0204" l "%s cannot be indexed%s; it does not implement %s" (show_ty t) (if mut_ then " as a place" else "") tn);
   trait_call c l tn [] m sg base.ty (Some base) [ ({ aname = None; amode = None; aexpr = key; aloc = key.loc } : Syntax.arg) ] None
 
-and infer_lambda c l ps body exp : texpr =
+and infer_lambda c l ps body exp : texpr = in_probe_scope (fun () -> infer_lambda_in c l ps body exp)
+
+and infer_lambda_in c l ps body exp : texpr =
   let expected_fn = match exp with Some (TFn f) -> Some f | _ -> None in
   (match expected_fn with
    | Some f when List.length f.fps <> List.length ps ->
@@ -3614,6 +3853,7 @@ let check_lend_paths (sg : fsig) (body : Syntax.block) =
   ends body sg.sloc
 
 let check_fn tb uname : tfn =
+  Hashtbl.reset probe_cache;
   let sg = Hashtbl.find tb.fns uname in
   in_module tb sg.smodule @@ fun () ->
   let fd, selfb = Hashtbl.find tb.bodies uname in

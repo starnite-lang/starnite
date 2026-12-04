@@ -650,6 +650,8 @@ void stn_array_reserve(StnArray** pa, int64_t extra) {
     }
 }
 
+void stn_array_push_slow8(StnArray** pa, uint64_t word) { stn_array_push_slow(pa, &word); }
+
 void stn_array_push_slow(StnArray** pa, const void* elem) {
     StnArray* a = *pa;
     if (!stn_unique(a) || a->len == a->cap) { stn_array_reserve(pa, 1); a = *pa; }
@@ -795,6 +797,26 @@ static int stn_contains_i64_avx2(const int64_t* elements, int64_t length, int64_
 }
 #endif
 
+/* binary_search of the prelude for an array of Int, halved the same way, so that of several equal
+   elements the same one is found: the range is halved a fixed number of times with no branch, and
+   the element the next turn will read is asked of memory now, on both sides, so that the wait for
+   it overlaps this turn's. -1 when `x` is not there. */
+int64_t stn_array_bsearch_i64(const StnArray* a, int64_t x) {
+    size_t size = (size_t)a->len;
+    if (size == 0) return -1;
+    const int64_t* d = (const int64_t*)a->data;
+    const int64_t* base = d;
+    while (size > 1) {
+        size_t half = size / 2;
+        size_t next = (size - half) / 2;
+        __builtin_prefetch(base + next);
+        __builtin_prefetch(base + half + next);
+        base = x < base[half] ? base : base + half;
+        size -= half;
+    }
+    return *base == x ? (int64_t)(base - d) : -1;
+}
+
 int stn_array_contains_i64(const StnArray* a, int64_t value) {
     const int64_t* elements = (const int64_t*)a->data;
 #if defined(__x86_64__) && defined(__SSE2__)
@@ -866,11 +888,17 @@ int64_t stn_array_sum_popped_i64(StnArray* a, int64_t count, int64_t sum,
     return sum;
 }
 
+static void stn_sort_i64s(int64_t* elements, size_t n);
+
 void stn_array_sort_i64(StnArray** pa) {
     size_t n = (size_t)(*pa)->len;
     if (n < 2) return;
     stn_array_make_unique(pa);
-    int64_t* elements = (int64_t*)(*pa)->data;
+    stn_sort_i64s((int64_t*)(*pa)->data, n);
+}
+
+static void stn_sort_i64s(int64_t* elements, size_t n) {
+    if (n < 2) return;
     if (n <= 32) {
         for (size_t i = 1; i < n; i++) {
             int64_t value = elements[i];
@@ -921,6 +949,141 @@ void stn_array_sort_i64(StnArray** pa) {
     }
     if (src != elements) memcpy(elements, src, n * sizeof *elements);
     free(scratch);
+}
+
+/* the buffer a generated sort puts elements aside in, and its release */
+void* stn_sort_buffer(size_t count, size_t size) {
+    void* p = malloc((count ? count : 1) * size);
+    if (!p) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate sort buffer");
+    return p;
+}
+void stn_sort_buffer_free(void* p) { free(p); }
+
+/* Half of one array of a Deque handed to the other, which is empty: the `cut` elements at the
+   start of `from` go to the end of `into` in the other order, since the two arrays run in opposite
+   directions, and the rest of `from` moves down to its start. Each element leaves one array and
+   enters the other, so no count changes. */
+void stn_array_hand_over(StnArray** from, StnArray** into, int64_t cut) {
+    int64_t n = (*from)->len;
+    if (cut <= 0 || cut > n) stn_trap("invalid argument", "<runtime>", 0, 0, "a hand-over of more than there is");
+    stn_array_make_unique(from);
+    stn_array_reserve(into, cut);
+    StnArray* f = *from;
+    StnArray* t = *into;
+    size_t size = f->ops->size;
+    char* dst = t->data + (size_t)t->len * size;
+    /* an element of a size the compiler knows is copied with loads and stores, not a call */
+#define STN_HAND(N)                                                                     \
+    case N: {                                                                           \
+        for (int64_t i = cut - 1; i >= 0; i--, dst += N)                                \
+            memcpy(dst, f->data + (size_t)i * N, N);                                    \
+        break;                                                                          \
+    }
+    switch (size) {
+        STN_HAND(1) STN_HAND(2) STN_HAND(4) STN_HAND(8) STN_HAND(16) STN_HAND(24) STN_HAND(32)
+        default:
+            for (int64_t i = cut - 1; i >= 0; i--) {
+                memcpy(dst, f->data + (size_t)i * size, size);
+                dst += size;
+            }
+    }
+#undef STN_HAND
+    t->len += cut;
+    memmove(f->data, f->data + (size_t)cut * size, (size_t)(n - cut) * size);
+    f->len = n - cut;
+}
+
+/* The positions of `keys` in the order that sorts them, those of equal keys in the order they had:
+   what the prelude's order_of gives, for Int keys. When the span of the keys and the number of
+   positions fit in 63 bits together, each key less the least is put above its position in one
+   Int, and those are sorted by the radix sort above, which leaves equal keys in the order of their
+   positions; otherwise the positions are merge sorted by their keys. */
+StnArray* stn_array_order_i64(const StnArray* keys, const StnElemOps* ops) {
+    size_t n = (size_t)keys->len;
+    StnArray* out = stn_array_new(ops, n > 0 ? (int64_t)n : 1);
+    out->len = (int64_t)n;
+    if (n == 0) return out;
+    int64_t* o = (int64_t*)out->data;
+    const int64_t* k = (const int64_t*)keys->data;
+    int64_t lo = k[0], hi = k[0];
+    for (size_t i = 1; i < n; i++) { if (k[i] < lo) lo = k[i]; if (k[i] > hi) hi = k[i]; }
+    uint64_t span = (uint64_t)hi - (uint64_t)lo;
+    unsigned kbits = span ? 64 - (unsigned)__builtin_clzll(span) : 0;
+    unsigned ibits = n > 1 ? 64 - (unsigned)__builtin_clzll((uint64_t)(n - 1)) : 0;
+    if (kbits + ibits <= 63) {
+        for (size_t i = 0; i < n; i++) o[i] = (int64_t)((((uint64_t)k[i] - (uint64_t)lo) << ibits) | (uint64_t)i);
+        stn_sort_i64s(o, n);
+        uint64_t mask = ibits ? ((uint64_t)1 << ibits) - 1 : 0;
+        for (size_t i = 0; i < n; i++) o[i] = (int64_t)((uint64_t)o[i] & mask);
+        return out;
+    }
+    int64_t* t = malloc(n * sizeof *t);
+    if (!t) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate sort buffer");
+    for (size_t i = 0; i < n; i++) o[i] = (int64_t)i;
+    /* bottom up, from runs of one; a position of the right run goes first only when its key is less */
+    int64_t* src = o; int64_t* dst = t;
+    for (size_t width = 1; width < n; width *= 2) {
+        for (size_t lo2 = 0; lo2 < n; lo2 += 2 * width) {
+            size_t mid = lo2 + width < n ? lo2 + width : n, end = lo2 + 2 * width < n ? lo2 + 2 * width : n;
+            size_t i = lo2, j = mid, d = lo2;
+            while (i < mid && j < end) dst[d++] = k[src[j]] < k[src[i]] ? src[j++] : src[i++];
+            while (i < mid) dst[d++] = src[i++];
+            while (j < end) dst[d++] = src[j++];
+        }
+        int64_t* sw = src; src = dst; dst = sw;
+    }
+    if (src != o) memcpy(o, src, n * sizeof *o);
+    free(t);
+    return out;
+}
+
+/* The elements of an array put in the order given: `order[i]` is the position the element that
+   goes to i is at now. They are gathered, as they are, into a new block in that order, the element
+   a few places ahead asked of memory early, and the new block takes the old one's place, which is
+   freed without its elements being dropped: they are all in the new one, once each, so no count
+   changes. (Following the cycles of the order instead needs no second block, but waits on memory
+   at every element, and costs three times as long on a large array.) The order is the caller's to
+   give up. One that is not an order of the positions is a fault of the caller. */
+void stn_array_apply_order(StnArray** pa, StnArray* order, size_t size) {
+    size_t n = (size_t)(*pa)->len;
+    if ((size_t)order->len != n) stn_trap("invalid argument", "<runtime>", 0, 0, "an order of another length");
+    const int64_t* at = (const int64_t*)order->data;
+    if (n > 1) {
+        StnArray* old = *pa;
+        /* every position named once: checked before anything moves */
+        uint8_t* seen = calloc(n, 1);
+        if (!seen) stn_trap("out of memory", "<runtime>", 0, 0, "could not allocate a sort buffer");
+        for (size_t i = 0; i < n; i++) {
+            int64_t from = at[i];
+            if (from < 0 || (size_t)from >= n || seen[from]) stn_trap("invalid argument", "<runtime>", 0, 0, "an order that is not one of the positions");
+            seen[from] = 1;
+        }
+        free(seen);
+        if (!stn_unique(old)) {
+            /* shared: the elements are copied, with their counts, into the new block */
+            StnArray* fresh = stn_array_new(old->ops, (int64_t)n);
+            for (size_t i = 0; i < n; i++) {
+                memcpy(fresh->data + i * size, old->data + (size_t)at[i] * size, size);
+                if (old->ops->dup) old->ops->dup(fresh->data + i * size);
+            }
+            fresh->len = (int64_t)n;
+            *pa = fresh;
+            stn_drop(old, stn_array_release);
+        } else {
+            StnArray* fresh = stn_array_new(old->ops, (int64_t)n);
+            const char* src = old->data;
+            char* dst = fresh->data;
+            for (size_t i = 0; i < n; i++) {
+                if (i + 16 < n) __builtin_prefetch(src + (size_t)at[i + 16] * size);
+                memcpy(dst + i * size, src + (size_t)at[i] * size, size);
+            }
+            fresh->len = (int64_t)n;
+            *pa = fresh;
+            old->len = 0;   /* its elements moved: nothing is dropped with it */
+            stn_drop(old, stn_array_release);
+        }
+    }
+    stn_drop(order, stn_array_release);
 }
 
 StnArray* stn_array_filled(const StnElemOps* ops, int64_t n, const void* elem, const char* file, int line, int col) {
@@ -1939,6 +2102,199 @@ StnStr stn_str_trim(const StnStr* s) {
     return stn_str_new(d + lo, hi - lo);
 }
 
+/* The ASCII letters of eight bytes from `lo` to `lo + 25` in the other case, the rest as they are.
+   Each byte is cut to seven bits before anything is added to it, so no sum carries into the next
+   byte: the eighth bit of a byte then says whether it is at least `lo`, or at least `lo + 26`, and
+   a byte of a character outside ASCII, whose own eighth bit is set, is left out. The same in any
+   byte order, since nothing crosses from one byte to another. */
+static inline uint64_t stn_case8(uint64_t x, unsigned lo) {
+    const uint64_t ones = 0x0101010101010101ULL, high = 0x8080808080808080ULL;
+    uint64_t seven = x & ~high;
+    uint64_t from_lo = seven + (0x80 - lo) * ones;
+    uint64_t past_hi = seven + (0x80 - (lo + 26)) * ones;
+    uint64_t letter = from_lo & ~past_hi & ~x & high;
+    return x ^ (letter >> 2);
+}
+
+/* the string with its ASCII letters in one case; other bytes, those of every other character among
+   them, are copied as they are. A string with nothing to change is kept, not copied. */
+StnStr stn_str_case(const StnStr* s, int upper) {
+    int64_t n;
+    const char* d = stn_str_span(s, &n);
+    const unsigned lo = upper ? 'a' : 'A';
+    int64_t i = 0;
+    while (i < n && (unsigned char)((unsigned char)d[i] - lo) >= 26) i++;
+    if (i == n) return stn_str_dup(*s);
+    StnStr r;
+    char* o = stn_str_start(&r, n);
+    memcpy(o, d, (size_t)i);
+#if defined(__SSE2__)
+    /* sixteen at a time: shifted by 128 - lo, a letter is a byte below -128 + 26 as a signed one, and
+       a byte of a character outside ASCII never is */
+    {
+        const __m128i shift = _mm_set1_epi8((char)(128 - lo)), bound = _mm_set1_epi8((char)(-128 + 26));
+        const __m128i flip = _mm_set1_epi8(0x20);
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i_u*)(d + i));
+            __m128i is = _mm_cmplt_epi8(_mm_add_epi8(v, shift), bound);
+            _mm_storeu_si128((__m128i_u*)(o + i), _mm_xor_si128(v, _mm_and_si128(is, flip)));
+        }
+    }
+#endif
+    for (; i + 8 <= n; i += 8) {
+        uint64_t x;
+        memcpy(&x, d + i, 8);
+        x = stn_case8(x, lo);
+        memcpy(o + i, &x, 8);
+    }
+    for (; i < n; i++) {
+        unsigned char c = (unsigned char)d[i];
+        o[i] = (char)((unsigned char)(c - lo) < 26 ? c ^ 32 : c);
+    }
+    return r;
+}
+
+/* Every place `x` (of `m` bytes, 2 or more) stands in `d` (of `n`), left to right and not
+   overlapping, each given to EMIT as `pos`. Sixteen places are tried at once where the processor
+   can, by their first and last bytes, and every one found in those sixteen is taken before the next
+   sixteen are read, rather than the search starting again after each. */
+/* whether the bytes between the first and the last of `m` agree: those two are known to; short
+   ones are compared here, which is cheaper than a call */
+static inline int stn_same_inner(const char* a, const char* b, size_t m) {
+    if (m > 10) return memcmp(a + 1, b + 1, m - 2) == 0;
+    for (size_t k = 1; k + 1 < m; k++)
+        if (a[k] != b[k]) return 0;
+    return 1;
+}
+
+#if defined(__SSE2__)
+#define STN_SCAN(d, n, x, m, EMIT)                                                                   \
+    do {                                                                                             \
+        size_t cand_ = (size_t)(n) - (size_t)(m) + 1, i_ = 0, next_ = 0;                             \
+        if ((m) <= 16) {                                                                             \
+            const __m128i f_ = _mm_set1_epi8((x)[0]), l_ = _mm_set1_epi8((x)[(m) - 1]);              \
+            for (; i_ + 16 <= cand_; i_ += 16) {                                                     \
+                __m128i a_ = _mm_loadu_si128((const __m128i_u*)((d) + i_));                          \
+                __m128i b_ = _mm_loadu_si128((const __m128i_u*)((d) + i_ + (m) - 1));                \
+                unsigned h_ = (unsigned)_mm_movemask_epi8(_mm_and_si128(_mm_cmpeq_epi8(a_, f_),      \
+                                                                        _mm_cmpeq_epi8(b_, l_)));    \
+                while (h_) {                                                                         \
+                    size_t pos = i_ + (size_t)__builtin_ctz(h_);                                     \
+                    h_ &= h_ - 1;                                                                    \
+                    if (pos >= next_ && stn_same_inner((d) + pos, (x), (size_t)(m))) {              \
+                        EMIT;                                                                        \
+                        next_ = pos + (size_t)(m);                                                   \
+                    }                                                                                \
+                }                                                                                    \
+            }                                                                                        \
+        }                                                                                            \
+        if (i_ < next_) i_ = next_;                                                                  \
+        while (i_ < cand_) {                                                                         \
+            const char* hit_ = stn_find_bytes((d) + i_, (size_t)(n) - i_, (x), (size_t)(m));         \
+            if (!hit_) break;                                                                        \
+            size_t pos = (size_t)(hit_ - (d));                                                       \
+            EMIT;                                                                                    \
+            i_ = pos + (size_t)(m);                                                                  \
+        }                                                                                            \
+    } while (0)
+#else
+#define STN_SCAN(d, n, x, m, EMIT)                                                                   \
+    do {                                                                                             \
+        size_t i_ = 0;                                                                               \
+        while (i_ + (size_t)(m) <= (size_t)(n)) {                                                    \
+            const char* hit_ = stn_find_bytes((d) + i_, (size_t)(n) - i_, (x), (size_t)(m));         \
+            if (!hit_) break;                                                                        \
+            size_t pos = (size_t)(hit_ - (d));                                                       \
+            EMIT;                                                                                    \
+            i_ = pos + (size_t)(m);                                                                  \
+        }                                                                                            \
+    } while (0)
+#endif
+
+/* How many times `sub` stands in `s`, not overlapping; `sub` is not empty (the prelude traps
+   before). One byte is counted sixteen at a time where the processor can. */
+int64_t stn_str_count(const StnStr* s, const StnStr* sub) {
+    int64_t n, m;
+    const char* d = stn_str_span(s, &n);
+    const char* x = stn_str_span(sub, &m);
+    if (m <= 0 || m > n) return 0;
+    int64_t c = 0;
+    if (m == 1) {
+        int64_t i = 0;
+#if defined(__SSE2__)
+        const __m128i want = _mm_set1_epi8(x[0]);
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i_u*)(d + i));
+            c += __builtin_popcount((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, want)));
+        }
+#endif
+        for (; i < n; i++) c += d[i] == x[0];
+        return c;
+    }
+    STN_SCAN(d, n, x, m, c++);
+    return c;
+}
+
+/* Every `from` in `s`, left to right and not overlapping, given as `to`; `from` is not empty. The
+   places are counted first, so that the result is made once, at the length it will have. */
+StnStr stn_str_replace(const StnStr* s, const StnStr* from, const StnStr* to) {
+    int64_t n, fm, tm;
+    const char* d = stn_str_span(s, &n);
+    const char* f = stn_str_span(from, &fm);
+    const char* t = stn_str_span(to, &tm);
+    int64_t c = stn_str_count(s, from);
+    if (c == 0) return stn_str_dup(*s);
+    if (tm > fm && (tm - fm) > (int64_t)STN_STR_LIMIT / c) stn_too_large("<runtime>", 0, 0);
+    int64_t len = n + c * (tm - fm);
+    StnStr r;
+    char* o = stn_str_start(&r, len);
+    char* const o_end = o + len;
+    const char* const d_end = d + n;
+    size_t last = 0;
+#if defined(__SSE2__)
+    /* `to`, when short, in a register: pieces of up to sixteen bytes are then copied with one load and
+       one store, kept inside both strings, where a call of memcpy for each would cost more */
+    char tbuf[16] = {0};
+    if (tm <= 16) memcpy(tbuf, t, (size_t)tm);
+    const __m128i tv = _mm_loadu_si128((const __m128i_u*)tbuf);
+#define STN_PUT(dst, src, k, src_end)                                                                \
+    do {                                                                                             \
+        size_t k_ = (k);                                                                             \
+        if (k_ <= 16 && (size_t)((src_end) - (src)) >= 16 && (size_t)(o_end - (dst)) >= 16)          \
+            _mm_storeu_si128((__m128i_u*)(dst), _mm_loadu_si128((const __m128i_u*)(src)));           \
+        else memcpy((dst), (src), k_);                                                               \
+        (dst) += k_;                                                                                 \
+    } while (0)
+#define STN_PUT_TO(dst)                                                                              \
+    do {                                                                                             \
+        if (tm <= 16 && (size_t)(o_end - (dst)) >= 16) _mm_storeu_si128((__m128i_u*)(dst), tv);      \
+        else memcpy((dst), t, (size_t)tm);                                                           \
+        (dst) += tm;                                                                                 \
+    } while (0)
+#else
+#define STN_PUT(dst, src, k, src_end) do { memcpy((dst), (src), (k)); (dst) += (k); } while (0)
+#define STN_PUT_TO(dst) do { memcpy((dst), t, (size_t)tm); (dst) += tm; } while (0)
+#endif
+    if (fm == 1) {
+        for (int64_t i = 0; i < n; i++)
+            if (d[i] == f[0]) {
+                STN_PUT(o, d + last, (size_t)i - last, d_end);
+                STN_PUT_TO(o);
+                last = (size_t)i + 1;
+            }
+    } else {
+        STN_SCAN(d, n, f, fm, {
+            STN_PUT(o, d + last, pos - last, d_end);
+            STN_PUT_TO(o);
+            last = pos + (size_t)fm;
+        });
+    }
+#undef STN_PUT
+#undef STN_PUT_TO
+    memcpy(o, d + last, (size_t)n - last);
+    return r;
+}
+
 uint8_t stn_str_contains_slow(const StnStr* s, const StnStr* sub) {
     int64_t m, n;
     const char* sub_data = stn_str_span(sub, &m);
@@ -1963,6 +2319,79 @@ StnStr stn_str_repeat(const StnStr* s, int64_t n, const char* file, int line, in
     char* d = stn_str_start(&r, k * n);
     for (int64_t i = 0; i < n; i++) memcpy(d + i * k, src, (size_t)k);
     return r;
+}
+
+/* `n` in the given radix, 2 to 36, with lower-case letters for 10 and up. A division by a number
+   known only when the program runs costs tens of cycles, so a power of two is taken apart with
+   shifts, ten is divided by as a constant, which the compiler turns into a multiplication, and any
+   other radix with 32-bit divisions once the number fits in 32 bits. */
+StnStr stn_int_to_radix(int64_t n, int64_t radix) {
+    static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    if (radix < 2 || radix > 36) stn_trap("invalid argument", "<runtime>", 0, 0, "a radix is from 2 to 36");
+    char buf[72];
+    char* p = buf + sizeof buf;
+    uint64_t u = n < 0 ? 0 - (uint64_t)n : (uint64_t)n;
+    if ((radix & (radix - 1)) == 0) {
+        unsigned shift = (unsigned)__builtin_ctzll((uint64_t)radix);
+        uint64_t mask = (uint64_t)radix - 1;
+        do { *--p = digits[u & mask]; u >>= shift; } while (u != 0);
+    } else if (radix == 10) {
+        do { *--p = (char)('0' + u % 10); u /= 10; } while (u != 0);
+    } else {
+        uint64_t r = (uint64_t)radix;
+        while (u > UINT32_MAX) { *--p = digits[u % r]; u /= r; }
+        uint32_t v = (uint32_t)u, r32 = (uint32_t)radix;
+        do { *--p = digits[v % r32]; v /= r32; } while (v != 0);
+    }
+    if (n < 0) *--p = '-';
+    return stn_str_new(p, (int64_t)(buf + sizeof buf - p));
+}
+
+/* The number `s` writes in the given radix, 2 to 36, with an optional sign: 0, or 1 when a byte is
+   not a digit of the radix or there is none, or 2 when the number is too large, whichever is met
+   first from the left. Gathered on the negative side, as the prelude's description says. */
+int stn_parse_radix(const StnStr* s, int64_t radix, int64_t* out) {
+    int64_t n, i = 0;
+    if (radix < 2 || radix > 36) stn_trap("invalid argument", "<runtime>", 0, 0, "a radix is from 2 to 36");
+    const char* t = stn_str_span(s, &n);
+    int neg = 0;
+    if (n > 0 && t[0] == '-') { neg = 1; i = 1; }
+    else if (n > 0 && t[0] == '+') i = 1;
+    if (i == n) return 1;
+    int64_t m = 0;
+    for (; i < n; i++) {
+        unsigned c = (unsigned char)t[i], d;
+        if (c - '0' < 10) d = c - '0';
+        else if (c - 'a' < 26) d = c - 'a' + 10;
+        else if (c - 'A' < 26) d = c - 'A' + 10;
+        else return 1;
+        if ((int64_t)d >= radix) return 1;
+        /* m * radix - d below the smallest Int, without a division */
+        int64_t t;
+        if (__builtin_mul_overflow(m, radix, &t) || __builtin_sub_overflow(t, (int64_t)d, &m)) return 2;
+    }
+    if (!neg && m == INT64_MIN) return 2;
+    *out = neg ? m : -m;
+    return 0;
+}
+
+/* `r`, a count of units of 10^-digits, written with the point `digits` places from the right, a
+   minus sign before it when `negative` */
+StnStr stn_fixed_text(int64_t r, int64_t digits, uint8_t negative) {
+    char buf[48];
+    /* at most 18 places and a count that is not negative: the text then fits the buffer */
+    if (digits < 0 || digits > 18 || r < 0) stn_trap("invalid argument", "<runtime>", 0, 0, "fixed takes from 0 to 18 digits of a count that is not negative");
+    char* p = buf + sizeof buf;
+    uint64_t v = (uint64_t)r;
+    int64_t k = 0;
+    do {
+        if (k == digits && digits > 0) *--p = '.';
+        *--p = (char)('0' + v % 10);
+        v /= 10;
+        k++;
+    } while (v != 0 || k <= digits);
+    if (negative) *--p = '-';
+    return stn_str_new(p, (int64_t)(buf + sizeof buf - p));
 }
 
 int stn_parse_int(const StnStr* s, int64_t* out) {

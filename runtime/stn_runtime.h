@@ -22,6 +22,9 @@ typedef struct stn_header {
     uint8_t  flags;       /* STN_NOCOUNT | STN_ATOMIC */
     uint8_t  size_class;  /* allocator class, for reuse and free */
 } stn_header;
+/* stn_unique reads the count and the flags as one word, and its mask says where they are */
+_Static_assert(sizeof(stn_header) == 8 && offsetof(stn_header, rc) == 0 && offsetof(stn_header, flags) == 6,
+               "stn_unique's mask assumes this layout of the header");
 
 #define STN_NOCOUNT 1
 #define STN_ATOMIC  2
@@ -143,8 +146,19 @@ static inline void stn_drop(void* p, void (*release)(void*)) {
         release(p);
 }
 
+/* A count of one and no flags, read as one word: the tag and the size class are masked out. The
+   mask depends on where the fields fall in the word, so on the byte order; with none known the
+   fields are read one by one. */
 static inline int stn_unique(void* p) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint64_t w; memcpy(&w, p, sizeof w);
+    return (w & UINT64_C(0x00FF0000FFFFFFFF)) == 1;
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    uint64_t w; memcpy(&w, p, sizeof w);
+    return (w & UINT64_C(0xFFFFFFFF0000FF00)) == (UINT64_C(1) << 32);
+#else
     return ((stn_header*)p)->flags == 0 && ((stn_header*)p)->rc == 1;
+#endif
 }
 
 /* ---- traps (section 11.5) ---- */
@@ -424,13 +438,20 @@ static inline void stn_array_make_unique(StnArray** a) {
     if (__builtin_expect(!stn_unique(*a), 0)) stn_array_copy_for_write(a);
 }
 void      stn_array_push_slow(StnArray** a, const void* elem);
+void      stn_array_push_slow8(StnArray** a, uint64_t word);
 /* A push with the element type known, so the store is a typed assignment rather
    than a memcpy of a size read at run time. Evaluates v once. */
+/* An element of eight bytes goes to the slow path in a register: a local whose address is taken
+   would have the function that pushes instrumented against stack overflows (the default of some
+   compilers), at a cost on every push, and too large to be written into its callers. */
 #define STN_PUSH(pa, T, v) do {                                                       \
         StnArray* stn_pa_ = *(pa);                                                    \
         if (__builtin_expect(stn_unique(stn_pa_) && stn_pa_->len < stn_pa_->cap, 1)) \
             ((T*)stn_pa_->data)[stn_pa_->len++] = (v);                                \
-        else { T stn_pv_ = (v); stn_array_push_slow((pa), &stn_pv_); }               \
+        else { T stn_pv_ = (v);                                                       \
+            if (sizeof(T) == 8) { uint64_t stn_w_; memcpy(&stn_w_, &stn_pv_, 8);      \
+                                  stn_array_push_slow8((pa), stn_w_); }               \
+            else stn_array_push_slow((pa), &stn_pv_); }                               \
     } while (0)
 
 /* Used only while the compiler's loop guard proves exclusive ownership. */
@@ -469,6 +490,12 @@ void      stn_array_clear(StnArray** a);
 void      stn_array_sort_i64(StnArray** a);
 void      stn_array_reverse_i64(StnArray** a);
 int       stn_array_contains_i64(const StnArray* a, int64_t value);
+int64_t   stn_array_bsearch_i64(const StnArray* a, int64_t x);
+StnArray* stn_array_order_i64(const StnArray* keys, const StnElemOps* ops);
+void      stn_array_apply_order(StnArray** pa, StnArray* order, size_t size);
+void      stn_array_hand_over(StnArray** from, StnArray** into, int64_t cut);
+void*     stn_sort_buffer(size_t count, size_t size);
+void      stn_sort_buffer_free(void* p);
 int64_t   stn_array_count_true(const StnArray* a);
 int64_t   stn_array_sum_popped_i64(StnArray* a, int64_t count, int64_t sum,
                                   const char* file, int line, int col);
@@ -597,6 +624,9 @@ StnArray* stn_str_split(const StnStr* s, const StnStr* sep, const StnElemOps* st
 StnStr  stn_str_join_parts(const StnStr* parts, int64_t n, StnStr sep);
 StnStr  stn_str_join(StnArray* xs, StnStr sep);
 StnStr  stn_str_trim(const StnStr* s);
+StnStr  stn_str_case(const StnStr* s, int upper);
+int64_t stn_str_count(const StnStr* s, const StnStr* sub);
+StnStr  stn_str_replace(const StnStr* s, const StnStr* from, const StnStr* to);
 uint8_t stn_str_contains_slow(const StnStr* s, const StnStr* sub);
 /* the offset of the first sub in s at or after from; -1 for none, or for a from outside s */
 int64_t stn_str_find(const StnStr* s, const StnStr* sub, int64_t from);
@@ -685,7 +715,10 @@ static inline uint8_t stn_str_ends_with(const StnStr* s, const StnStr* p) {
     return n <= m && memcmp(stn_str_ptr(s) + (m - n), stn_str_ptr(p), (size_t)n) == 0;
 }
 StnStr  stn_str_repeat(const StnStr* s, int64_t n, const char* file, int line, int col);
-int     stn_parse_int(const StnStr* s, int64_t* out);   /* 0 ok, 1 invalid, 2 out of range */
+int     stn_parse_int(const StnStr* s, int64_t* out);
+int     stn_parse_radix(const StnStr* s, int64_t radix, int64_t* out);
+StnStr  stn_int_to_radix(int64_t n, int64_t radix);
+StnStr  stn_fixed_text(int64_t r, int64_t digits, uint8_t negative);   /* 0 ok, 1 invalid, 2 out of range */
 int     stn_parse_float(const StnStr* s, double* out);  /* 0 ok, 1 invalid */
 void    stn_check_char(int64_t c, const char* file, int line, int col);
 /* The character that starts at byte *i of the n bytes at p, with *i moved past it: what

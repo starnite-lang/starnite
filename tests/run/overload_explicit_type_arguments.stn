@@ -1,0 +1,12 @@
+# Choosing between functions of one name gives each candidate the type arguments written (section
+# 20.1), and tries the argument as the call would: 4 becomes Some(4) for the program's
+# count[Int](x: Int?, s), the T -> T? of section 5.3, beside the prelude's count[T].
+fn count[T](x: T?, s: Str) -> Int:
+    match x:
+        Some(_) -> len(s)
+        None -> 0
+
+fn main() ! io:
+    print(f"{count[Int](4, "abc")} {count[Int](None, "abc")} {count(4, "abc")}")
+    # the prelude's, where the program's cannot take the call
+    print(f"{count[Int]([1, -1, 2], fn(x): x > 0)} {count("banana", "an")}")

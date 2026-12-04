@@ -1,0 +1,19 @@
+# A match on try f() inside a generic function, where the error the call can fail with is a type of
+# the function's own type parameter (section 5.4): each form of the function matches the error as
+# its own type has it.
+type Problem[T] = Bad(value: T)
+
+fn stage[T](x: T, ok: Bool) -> T ! Problem[T]:
+    if not ok:
+        fail(Bad(x))
+    x
+
+fn demo[T: Show](x: T, ok: Bool) ! io:
+    match try stage(x, ok):
+        Ok(v) -> print(f"ok {v}")
+        Err(e) -> print(f"error {e}")
+
+fn main() ! io:
+    demo(7, false)
+    demo("text", false)
+    demo(2.5, true)

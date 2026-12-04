@@ -1,0 +1,10 @@
+# A default of a generic function is checked at each call with that call's type arguments (section
+# 4.3): the map in it is chosen again for each, the map over options for an option and the map over
+# arrays for an array, not from what an earlier call made of it.
+fn demo[T](x: T, f: fn(T) -> Str = fn(y: T): f"{map(y, fn(z): 1)}") -> Str:
+    f(x)
+
+fn main() ! io:
+    print(demo(Some(2)))
+    print(demo([2]))
+    print(f"{demo([2, 3])} {demo(Some("x"))}")

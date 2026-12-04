@@ -1,0 +1,15 @@
+# Calls of a name the prelude and the program both have, nested thirty deep (section 20.1): each
+# argument is typed alone once, to guess which function is meant, and not again at every level
+# of the calls around it, so this is checked in time that grows with the depth, not as a power
+# of it. The program's len, of a Bag?, could take an array only if it were a Bag; the prelude's is
+# meant at every level.
+type Bag = struct(items: Array[Int])
+
+fn len(b: Bag?) -> Int:
+    match b:
+        Some(x) -> 100 + len(x.items)
+        None -> 99
+
+fn main() ! io:
+    print(f"{len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([len([1])])])])])])])])])])])])])])])])])])])])])])])])])])])])])])])} {len(Bag([1, 2]))} {len(None)}")
+    print(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper(to_upper("ab")))))))))))))))))))))))))))))))
