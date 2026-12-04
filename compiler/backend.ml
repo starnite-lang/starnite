@@ -28,6 +28,27 @@ let cc_cmd o =
   | Some c -> c
   | None -> (match Sys.getenv_opt "CC" with Some c when c <> "" -> c | _ -> "cc")
 
+(* Whether the C compiler is clang, asked once of the compiler itself. *)
+let is_clang =
+  let memo = Hashtbl.create 2 in
+  fun o ->
+    let cc = cc_cmd o in
+    match Hashtbl.find_opt memo cc with
+    | Some b -> b
+    | None ->
+        let b =
+          try
+            let ic = Unix.open_process_in (Printf.sprintf "%s --version 2>/dev/null" cc) in
+            let text = In_channel.input_all ic in
+            ignore (Unix.close_process_in ic);
+            let n = String.length text in
+            let rec has i = i + 5 <= n && (String.sub text i 5 = "clang" || has (i + 1)) in
+            has 0
+          with _ -> false
+        in
+        Hashtbl.replace memo cc b;
+        b
+
 (* The runtime as the C compiler is to see it: its source, or, when STN_RUNTIME_CACHE names a
    directory, an object compiled from it once for this source, compiler and set of flags and kept
    there. The runtime is most of what a small program compiles (1.3 s of 1.5 at -O2), so a test
@@ -66,6 +87,10 @@ let build o (prog : Types.tprog) (exe : string) =
      a loop depends on where the code before it happens to end: moving unchanged code by sixteen
      bytes changed single benchmarks by up to 80%. It costs about 5% of the size of the code. *)
   let flags = if o.release then "-O2 -fno-strict-aliasing -falign-functions=64 -falign-loops=64" else "-O0 -g -DSTN_DEBUG" in
+  (* Clang unrolls a loop with more than one way out (every overflow check is one) only by testing
+     the count after each copy of the body; with this it unrolls such a loop as GCC does, with the
+     leftover iterations in a loop of their own. *)
+  let flags = if o.release && is_clang o then flags ^ " -mllvm -unroll-runtime-multi-exit=true" else flags in
   (* the runtime counts copies only when it is compiled to *)
   let flags = if o.profile then flags ^ " -DSTN_PROFILE_COPIES" else flags in
   let flags = if o.counters then flags ^ " -DSTN_COUNTERS" else flags in

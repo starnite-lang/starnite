@@ -26,6 +26,60 @@ typedef struct stn_header {
 _Static_assert(sizeof(stn_header) == 8 && offsetof(stn_header, rc) == 0 && offsetof(stn_header, flags) == 6,
                "stn_unique's mask assumes this layout of the header");
 
+/* A test whose outcome follows no pattern, to be computed without a branch: clang otherwise turns
+   a choice inside a loop into a branch, guessed wrong half the time (GCC keeps the choice). */
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_unpredictable)
+#    define STN_UNPREDICTABLE(c) __builtin_unpredictable(c)
+#  endif
+#endif
+#ifndef STN_UNPREDICTABLE
+#  define STN_UNPREDICTABLE(c) (c)
+#endif
+
+/* whether x is a multiple of a divisor the compiler made p, a, k and q for (cgen's divisibility) */
+static inline int stn_divides(uint64_t x, uint64_t p, uint64_t a, unsigned k, uint64_t q) {
+    uint64_t t = x * p + a;
+    return ((t >> k) | (t << ((64 - k) & 63))) <= q;
+}
+
+/* the same for a value known to fit in 32 bits and not to be negative, d being the divisor: GCC
+   makes the multiply of a remainder of this kind itself, and arranges the loop around it better
+   when it is left to */
+static inline int stn_divides32(uint32_t x, uint32_t d, uint32_t p, unsigned k, uint32_t q) {
+#if defined(__clang__)
+    uint32_t t = x * p;
+    (void)d;
+    return ((t >> k) | (t << ((32 - k) & 31))) <= q;
+#else
+    (void)p; (void)k; (void)q;
+    return x % d == 0;
+#endif
+}
+
+/* x / d and x % d for a literal d >= 3 that is not a power of two, m, s and add being the
+   multiplier cgen made for it (cgen's signed_magic). GCC is left to divide; clang, given a value it
+   knows not to be negative, divides it as unsigned, by a longer sequence for divisors such as 7. */
+static inline int64_t stn_div_magic(int64_t x, int64_t d, int64_t m, int s, int add) {
+#if defined(__clang__) && defined(__SIZEOF_INT128__)
+    int64_t q = (int64_t)(((__int128)x * m) >> 64);
+    if (add) q += x;
+    (void)d;
+    return (q >> s) - (x >> 63);
+#else
+    (void)m; (void)s; (void)add;
+    return x / d;
+#endif
+}
+static inline int64_t stn_rem_magic(int64_t x, int64_t d, int64_t m, int s, int add) {
+#if defined(__clang__) && defined(__SIZEOF_INT128__)
+    return x - stn_div_magic(x, d, m, s, add) * d;
+#else
+    (void)m; (void)s; (void)add;
+    return x % d;
+#endif
+}
+
 #define STN_NOCOUNT 1
 #define STN_ATOMIC  2
 

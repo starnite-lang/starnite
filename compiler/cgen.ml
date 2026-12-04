@@ -2695,7 +2695,94 @@ and cmp_call fc t a b : string =
       | Some (f, ftys) -> Printf.sprintf "%s(%s, %s)" (!request_instance st f ftys) a b
       | None -> "0")
 
+(* The multiplier, shift and correction that divide a signed 64-bit integer by d >= 3, d not a
+   power of two, with a multiply (Hacker's Delight, section 10-4): q is the high half of x * m,
+   plus x when [add], shifted right by s, plus one when x is negative. Clang, knowing a value is not
+   negative, divides it as unsigned, which for divisors such as 7 takes a longer sequence, so the
+   runtime does it this way when compiled by clang (stn_div_magic). *)
+and signed_magic (d : int64) : (int64 * int * bool) option =
+  if Int64.compare d 3L < 0 || Int64.logand d (Int64.sub d 1L) = 0L then None
+  else begin
+    let ( <. ) a b = Int64.unsigned_compare a b < 0 and ( >=. ) a b = Int64.unsigned_compare a b >= 0 in
+    let two63 = Int64.min_int in
+    let anc = Int64.sub (Int64.sub two63 1L) (Int64.unsigned_rem two63 d) in
+    let q1 = ref (Int64.unsigned_div two63 anc) in
+    let r1 = ref (Int64.sub two63 (Int64.mul !q1 anc)) in
+    let q2 = ref (Int64.unsigned_div two63 d) in
+    let r2 = ref (Int64.sub two63 (Int64.mul !q2 d)) in
+    let p = ref 63 in
+    let continue = ref true in
+    while !continue do
+      incr p;
+      q1 := Int64.mul 2L !q1; r1 := Int64.mul 2L !r1;
+      if !r1 >=. anc then begin q1 := Int64.add !q1 1L; r1 := Int64.sub !r1 anc end;
+      q2 := Int64.mul 2L !q2; r2 := Int64.mul 2L !r2;
+      if !r2 >=. d then begin q2 := Int64.add !q2 1L; r2 := Int64.sub !r2 d end;
+      let delta = Int64.sub d !r2 in
+      continue := !q1 <. delta || (!q1 = delta && !r1 = 0L)
+    done;
+    let m = Int64.add !q2 1L in
+    Some (m, !p - 64, Int64.compare m 0L < 0)
+  end
+
+(* x % d == 0 (or != 0) for an Int x and a literal d that is not a power of two, as a multiply
+   and a compare (Granlund and Montgomery; Lemire, Kaser and Kurz for the signed form): d is
+   d0 * 2^k with d0 odd, P the inverse of d0 modulo 2^64, and x is a multiple of d when
+   rotr(x * P + A, k) <= Q. GCC finds this itself outside loops; inside one both compilers lose
+   it to their rewriting of the counter, and clang then divides in full. For a value known not to
+   be negative A is 0 and Q is floor((2^64 - 1) / d); otherwise A = floor((2^63 - 1) / d0) with its
+   low k bits cleared, and Q = 2A / 2^k. *)
+and divisibility fc op (a : texpr) (b : texpr) : r option =
+  let lit (e : texpr) = match e.e with XLit (LInt l) -> Some (Values.parse_int_lit l) | _ -> None in
+  let modulus (e : texpr) =
+    match e.e with
+    | XBin (Mod, x, d) -> (
+        match repr (ts fc x.ty), lit d with
+        | TInt (IInt | I64), Some d when Int64.compare d 2L >= 0 -> Some (x, d)
+        | _ -> None)
+    | _ -> None
+  in
+  let case = match op with
+    | Eq | Ne -> (
+        match modulus a, lit b, lit a, modulus b with
+        | Some m, Some 0L, _, _ | _, _, Some 0L, Some m -> Some m
+        | _ -> None)
+    | _ -> None
+  in
+  match case with
+  | None -> None
+  | Some (x, d) ->
+      let k = ref 0 and d0 = ref d in
+      while Int64.logand !d0 1L = 0L do d0 := Int64.shift_right_logical !d0 1; incr k done;
+      if !d0 = 1L then None
+      else begin
+        let p = ref !d0 in
+        for _ = 1 to 6 do p := Int64.mul !p (Int64.sub 2L (Int64.mul !d0 !p)) done;
+        let bound = natural_bound fc x in
+        let xv = borrow fc (expr fc x) x.ty in
+        let c =
+          match bound with
+          | Some n when Int64.compare n 0xffff_ffffL <= 0 && Int64.compare d 0xffff_ffffL <= 0 ->
+              (* in 32 bits, as the remainder of such a value was before: a smaller multiply *)
+              let mask = 0xffff_ffffL in
+              Printf.sprintf "stn_divides32((uint32_t)(%s), UINT32_C(%Lu), UINT32_C(%Lu), %d, UINT32_C(%Lu))" xv d (Int64.logand !p mask) !k
+                (Int64.div mask d)
+          | _ ->
+              let a, q =
+                if bound <> None then (0L, Int64.unsigned_div (-1L) d)
+                else
+                  let a = Int64.logand (Int64.div Int64.max_int !d0) (Int64.neg (Int64.shift_left 1L !k)) in
+                  (a, Int64.shift_right_logical (Int64.mul 2L a) !k)
+              in
+              Printf.sprintf "stn_divides((uint64_t)(%s), UINT64_C(%Lu), UINT64_C(%Lu), %d, UINT64_C(%Lu))" xv !p a !k q
+        in
+        Some { c = (if op = Eq then c else "(!" ^ c ^ ")"); owned = false }
+      end
+
 and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
+  match divisibility fc op a b with
+  | Some r -> r
+  | None ->
   let st = fc.st in
   let at = ts fc a.ty in
   let xa = expr fc a in
@@ -2764,8 +2851,14 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
          quotient, so the division is plain C, which the C compiler turns into shifts and multiplies *)
       (* both operands are converted to the type first: a literal such as INT64_C(-9223372036854775808)
          can be unsigned in C, which would make the division unsigned *)
+      let d = match b.e with XLit (LInt lit) -> Values.parse_int_lit lit | _ -> 0L in
+      (match k, signed_magic d with
+       | (IInt | I64), Some (m, sh, add) ->
+           { c = Printf.sprintf "stn_%s_magic(%s, INT64_C(%Ld), (int64_t)UINT64_C(%Lu), %d, %d)" (if op = Div then "div" else "rem")
+                   ab d m sh (if add then 1 else 0); owned = false }
+       | _ ->
       let ct = cty fc.st (TInt k) in
-      { c = Printf.sprintf "((%s)((%s)(%s) %s (%s)(%s)))" ct ct ab (if op = Div then "/" else "%") ct bb; owned = false }
+      { c = Printf.sprintf "((%s)((%s)(%s) %s (%s)(%s)))" ct ct ab (if op = Div then "/" else "%") ct bb; owned = false })
   | (Add | Sub | Mul | Div | Mod), (TInt k) ->
       let f = match op with Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | _ -> "rem" in
       { c = Printf.sprintf "stn_%s_%s(%s, %s, %s)" f (kname k) ab bb la; owned = false }

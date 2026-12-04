@@ -813,7 +813,7 @@ int64_t stn_array_bsearch_i64(const StnArray* a, int64_t x) {
         size_t next = (size - half) / 2;
         __builtin_prefetch(base + next);
         __builtin_prefetch(base + half + next);
-        base = x < base[half] ? base : base + half;
+        base = STN_UNPREDICTABLE(x < base[half]) ? base : base + half;
         size -= half;
     }
     return *base == x ? (int64_t)(base - d) : -1;
