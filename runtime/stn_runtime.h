@@ -57,25 +57,45 @@ static inline int stn_divides32(uint32_t x, uint32_t d, uint32_t p, unsigned k, 
 #endif
 }
 
-/* x / d and x % d for a literal d >= 3 that is not a power of two, m, s and add being the
-   multiplier cgen made for it (cgen's signed_magic). GCC is left to divide; clang, given a value it
-   knows not to be negative, divides it as unsigned, by a longer sequence for divisors such as 7. */
-static inline int64_t stn_div_magic(int64_t x, int64_t d, int64_t m, int s, int add) {
+/* The next of the residues i * stride % m that a loop storing through them steps along: r + step
+   or r - cutoff (cutoff = m - step), whichever is smaller unsigned. GCC selects with cmovbe between
+   the two candidates; clang turns the same selection into cmovb, which in a loop of scattered
+   stores measured about a third slower here (bench/priority, array_index_write), so clang on x86-64
+   is given gcc's instruction. */
+static inline uint64_t stn_residue_next(uint64_t r, uint64_t step, uint64_t cutoff) {
+#if defined(__clang__) && defined(__x86_64__)
+    uint64_t up = r + step, down = r - cutoff;
+    __asm__("cmpq %[down], %[up]\n\tcmovbeq %[up], %[down]" : [down] "+r"(down) : [up] "r"(up) : "cc");
+    return down;
+#else
+    return r - cutoff < r + step ? r - cutoff : r + step;
+#endif
+}
+
+/* x / d and x % d for a literal d >= 3 that is not a power of two, m, s and add being the signed
+   multiplier cgen made for it (cgen's signed_magic) and um, us the unsigned one for dividends below
+   2^63 (cgen's unsigned_magic). GCC is left to divide. Clang, given a value it knows not to be
+   negative, divides it as unsigned, by a longer sequence for divisors such as 7, and for a signed
+   value reassociates the correction into a longer chain; a non-negative x, the usual case, takes
+   the unsigned multiplier, which needs no correction. */
+static inline int64_t stn_div_magic(int64_t x, int64_t d, int64_t m, int s, int add, uint64_t um, int us) {
 #if defined(__clang__) && defined(__SIZEOF_INT128__)
+    (void)d;
+    if (__builtin_expect(x >= 0, 1))
+        return (int64_t)((uint64_t)(((unsigned __int128)(uint64_t)x * um) >> 64) >> us);
     int64_t q = (int64_t)(((__int128)x * m) >> 64);
     if (add) q += x;
-    (void)d;
     return (q >> s) - (x >> 63);
 #else
-    (void)m; (void)s; (void)add;
+    (void)m; (void)s; (void)add; (void)um; (void)us;
     return x / d;
 #endif
 }
-static inline int64_t stn_rem_magic(int64_t x, int64_t d, int64_t m, int s, int add) {
+static inline int64_t stn_rem_magic(int64_t x, int64_t d, int64_t m, int s, int add, uint64_t um, int us) {
 #if defined(__clang__) && defined(__SIZEOF_INT128__)
-    return x - stn_div_magic(x, d, m, s, add) * d;
+    return (int64_t)((uint64_t)x - (uint64_t)stn_div_magic(x, d, m, s, add, um, us) * (uint64_t)d);
 #else
-    (void)m; (void)s; (void)add;
+    (void)m; (void)s; (void)add; (void)um; (void)us;
     return x % d;
 #endif
 }
@@ -1102,6 +1122,15 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
 #  define STN_HOT __attribute__((hot))
 #else
 #  define STN_HOT
+#endif
+/* The code of a small function that yields, which a loop that knows the function calls by name:
+   clang leaves it out of line when the loop is in main, so that each value costs a call besides
+   the one through the pointer of the iterator it reads from (bench/iter, unfused iter3). GCC
+   inlines it of its own accord. */
+#if defined(__clang__) && defined(__OPTIMIZE__) && !defined(STN_DEBUG)
+#  define STN_STEP_INLINE __attribute__((always_inline))
+#else
+#  define STN_STEP_INLINE
 #endif
 /* An entry through which main calls a function that loops: never inlined into main, which is not
    compiled hot, so the loop is compiled as hot code where the function is inlined into the entry. */

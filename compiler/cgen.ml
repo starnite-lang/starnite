@@ -2727,6 +2727,24 @@ and signed_magic (d : int64) : (int64 * int * bool) option =
     Some (m, !p - 64, Int64.compare m 0L < 0)
   end
 
+(* The multiplier and shift that divide 0 <= x < 2^63 by d >= 3, d not a power of two, as
+   (x * m) >> (64 + s) taken unsigned with no correction: s is ceil(log2 d) - 1 and m is
+   ceil(2^(64 + s) / d), which is below 2^64, and whose error m * d - 2^(64 + s) is below
+   d <= 2^(s + 1), small enough for every x below 2^63 (Hacker's Delight, section 10-9). *)
+and unsigned_magic (d : int64) : int64 * int =
+  let ( >=. ) a b = Int64.unsigned_compare a b >= 0 in
+  let l = ref 0 in
+  while Int64.unsigned_compare (Int64.shift_left 1L !l) d < 0 do incr l done;
+  let s = !l - 1 in
+  (* floor(2^(64 + s) / d) by long division; d < 2^63, so 2r + 1 does not overflow *)
+  let q = ref 0L and r = ref 0L in
+  for i = 64 + s downto 0 do
+    r := Int64.add (Int64.mul 2L !r) (if i = 64 + s then 1L else 0L);
+    q := Int64.mul 2L !q;
+    if !r >=. d then begin q := Int64.add !q 1L; r := Int64.sub !r d end
+  done;
+  (Int64.add !q 1L, s)
+
 (* x % d == 0 (or != 0) for an Int x and a literal d that is not a power of two, as a multiply
    and a compare (Granlund and Montgomery; Lemire, Kaser and Kurz for the signed form): d is
    d0 * 2^k with d0 odd, P the inverse of d0 modulo 2^64, and x is a multiple of d when
@@ -2856,8 +2874,9 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
       let d = match b.e with XLit (LInt lit) -> Values.parse_int_lit lit | _ -> 0L in
       (match k, signed_magic d with
        | (IInt | I64), Some (m, sh, add) ->
-           { c = Printf.sprintf "stn_%s_magic(%s, INT64_C(%Ld), (int64_t)UINT64_C(%Lu), %d, %d)" (if op = Div then "div" else "rem")
-                   ab d m sh (if add then 1 else 0); owned = false }
+           let um, us = unsigned_magic d in
+           { c = Printf.sprintf "stn_%s_magic(%s, INT64_C(%Ld), (int64_t)UINT64_C(%Lu), %d, %d, UINT64_C(%Lu), %d)" (if op = Div then "div" else "rem")
+                   ab d m sh (if add then 1 else 0) um us; owned = false }
        | _ ->
       let ct = cty fc.st (TInt k) in
       { c = Printf.sprintf "((%s)((%s)(%s) %s (%s)(%s)))" ct ct ab (if op = Div then "/" else "%") ct bb; owned = false })
@@ -3731,8 +3750,8 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
                    | _ -> false
                  in
                  if stores then
-                   Printf.sprintf ", %s = (%s - UINT64_C(%Ld) < %s + UINT64_C(%Ld)) ? %s - UINT64_C(%Ld) : %s + UINT64_C(%Ld)"
-                     residue residue cutoff residue step residue cutoff residue step
+                   Printf.sprintf ", %s = stn_residue_next(%s, UINT64_C(%Ld), UINT64_C(%Ld))"
+                     residue residue step cutoff
                  else
                  Printf.sprintf ", %s = %s >= UINT64_C(%Ld) ? %s - UINT64_C(%Ld) : %s + UINT64_C(%Ld)"
                    residue residue cutoff residue cutoff residue step
@@ -6432,7 +6451,9 @@ and compile_instance_of st cname uname tys =
        compiler can write it into the loop; _resume is the same behind a pointer *)
     pr st.protos "static inline uint8_t %s_step(StnIter* _it, void* _outv);\nstatic uint8_t %s_resume(StnIter* _it, void* _outv);\nstatic void %s_release(void* _p);\n" cname cname cname;
     List.iter (fun nme -> pr b "#define %s (_f->%s)\n" nme nme) names;
-    pr b "STN_HOT static inline uint8_t %s_step(StnIter* _it, void* _outv) {\n" cname;
+    (* a small body is written into each loop that calls it by name, whatever clang judges *)
+    pr b "STN_HOT %sstatic inline uint8_t %s_step(StnIter* _it, void* _outv) {\n"
+      (if String.length body <= 4000 then "STN_STEP_INLINE " else "") cname;
     pr b "  struct %s* _f = (struct %s*)_it; %s* _out = (%s*)_outv; (void)_out;\n" frame frame (cty st item) (cty st item);
     pr b "  switch (_f->h.state) { case 0: break;%s default: return 0; }\n"
       (String.concat "" (List.init g.gstates (fun i -> Printf.sprintf " case %d: goto _y%d;" (i + 1) (i + 1))));

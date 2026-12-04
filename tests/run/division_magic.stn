@@ -1,0 +1,24 @@
+# Division and remainder by literals that are not powers of two, over values of both signs and
+# every size: clang builds divide these by a multiply, unsigned for values that are not negative.
+fn main():
+    var v: Int = 88172645463325252
+    var acc: Int = 0
+    var i: Int = 0
+    var p: Int = 1
+    while i < 4000:
+        v = v *% 6364136223846793005 +% 1442695040888963407
+        let x: Int = v / p
+        p = if p >= 4611686018427387904: 1 else: p * 2
+        acc = acc *% 31 +% x / 3 +% x % 3 +% x / 7 +% x % 7 +% x / 10 +% x % 10
+        acc = acc *% 31 +% x / 641 +% x % 641 +% x / 2147483647 +% x % 2147483647
+        acc = acc *% 31 +% x / 1000000007 +% x % 1000000007 +% x / -12345 +% x % -12345
+        acc = acc *% 31 +% x / 4611686018427387905 +% x % 4611686018427387905
+        acc = acc *% 31 +% x / 9223372036854775807 +% x % 9223372036854775807
+        acc = acc *% 31 +% x / 6148914691236517205 +% x % 6148914691236517205
+        i = i + 1
+    print(f"{acc}")
+    let e: Int = 9223372036854775807
+    let n: Int = -9223372036854775807 - 1
+    print(f"{e / 7} {e % 7} {e / 2147483647} {e % 2147483647} {e / 9223372036854775807} {e % 6148914691236517205}")
+    print(f"{n / 7} {n % 7} {n / 2147483647} {n % 2147483647} {n / 9223372036854775807} {n % 6148914691236517205}")
+    print(f"{(e - 1) / 3} {(e - 1) % 3} {2147483646 % 2147483647} {2147483647 % 2147483647} {0 / 7} {0 % 7}")
