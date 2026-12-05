@@ -93,17 +93,23 @@ let fns : (string, tfn) Hashtbl.t ref = ref (Hashtbl.create 1)
 let decls : (string, tdecl) Hashtbl.t ref = ref (Hashtbl.create 1)
 
 (* Can a value of the type hold an array? A type parameter, a function and a trait value can,
-   and so can a type that is not known here. *)
+   and so can a type that is not known here. Each instance of a generic type is looked at on its
+   own (Box[Int] holds none, Box[Array[Int]] does); one reached again inside itself adds nothing
+   to what its first visit finds, and one nested past any depth a program writes counts as
+   holding one, so that a type that grows its arguments as it recurses is not followed forever. *)
 let may_hold_array (t : ty) : bool =
   let seen = Hashtbl.create 8 in
-  let rec go t =
+  let rec go depth t =
+    let go = go (depth + 1) in
     match repr t with
     | TArray _ | TParam _ | TVar _ | TFn _ | TAny _ -> true
     | TTuple ts | TErr ts -> List.exists go ts
-    | TNamed (n, args) ->
-        if Hashtbl.mem seen n then false
+    | TNamed (n, args) as t ->
+        let key = show_ty t in
+        if depth > 64 then true
+        else if Hashtbl.mem seen key then false
         else begin
-          Hashtbl.replace seen n ();
+          Hashtbl.replace seen key ();
           match Hashtbl.find_opt !decls n with
           | None -> true
           | Some d ->
@@ -116,7 +122,7 @@ let may_hold_array (t : ty) : bool =
                | DBuiltin -> List.exists go args)
         end
     | _ -> false in
-  go t
+  go 0 t
 
 (* Can the error a call fails with hold an array? A value lent to the callee can leave in it,
    past the call (an error is a second way out besides the result). *)

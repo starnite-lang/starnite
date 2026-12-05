@@ -1,0 +1,57 @@
+# A literal whose later part fails releases the parts made before it, and the array of an array
+# literal: each is owned while the literal is built, in a generic function as in a plain one.
+type Bad = Oops
+fn vet(i: Int) -> Str ! Bad:
+    if i == 3:
+        fail(Oops)
+    f"a longer string to allocate {i}"
+fn array() -> Array[Str] ! Bad:
+    [vet(0), vet(1), vet(3)]
+fn pair() -> (Str, Str) ! Bad:
+    (vet(0), vet(3))
+type Two = struct(a: Str, b: Str)
+fn two() -> Two ! Bad:
+    Two(vet(1), vet(3))
+type Opt2 = Both(a: Str, b: Str) | Neither
+fn both() -> Opt2 ! Bad:
+    Both(vet(2), vet(3))
+type Box[T] = struct(first: T, second: T)
+fn boxed[T](x: T, i: Int) -> Box[T] ! Bad:
+    Box(x, if i == 3: fail(Oops) else: x)
+type Mixed = struct(n: Int, s: Str, m: Int)
+fn mixed(i: Int) -> Mixed ! Bad:
+    Mixed(i, vet(i), i +% 1)
+fn main():
+    var failed = 0
+    for round in 0..50:
+        match try array():
+            Ok(xs) -> print(f"{xs}")
+            Err(_) -> failed += 1
+        match try pair():
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
+        match try two():
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
+        match try both():
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
+        match try boxed(f"kept {round}", 3):
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
+        match try boxed(round, 3):
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
+        match try mixed(3):
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
+    match try boxed("whole", 1):
+        Ok(b) -> print(f"{b.first} {b.second}")
+        Err(_) -> print("failed")
+    match try boxed(7, 1):
+        Ok(b) -> print(f"{b.first} {b.second}")
+        Err(_) -> print("failed")
+    match try mixed(4):
+        Ok(m) -> print(f"{m.n} {m.m}")
+        Err(_) -> print("failed")
+    print(f"{failed} failed")

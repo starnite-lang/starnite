@@ -1627,6 +1627,17 @@ let rec expr fc (e : texpr) : r =
   end;
   r
 
+(* The fields of a value being built, made in order: each is owned by the frame until all are
+   made, so that one that fails releases those made before it; the value takes them over. *)
+and parts fc (es : texpr list) : string list =
+  let home = List.hd fc.frames in
+  let vs = List.map (fun (x : texpr) ->
+      let v = tmp fc x.ty (own fc (expr fc x) x.ty) in
+      if rc fc x.ty then home.owned <- (v, ts fc x.ty) :: home.owned;
+      v) es in
+  home.owned <- List.filter (fun (n, _) -> not (List.mem n vs)) home.owned;
+  vs
+
 and expr_at fc (e : texpr) : r =
   let st = fc.st in
   let t = ts fc e.ty in
@@ -1695,8 +1706,7 @@ and expr_at fc (e : texpr) : r =
            no_iter_copies st at "a slice, which is a second array of the same elements,";
            { c = tmp fc t (Printf.sprintf "stn_array_slice(%s, %s, %s, %s)" av lov hiv (loc_args e.l)); owned = true })
   | XTuple es ->
-      let vs = List.map (fun x -> own fc (expr fc x) x.ty) es in
-      let vs = List.map2 (fun v x -> tmp fc x.ty v) vs es in
+      let vs = parts fc es in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " vs)); owned = true }
   | XArray es when !stack_array ->
       stack_array := false;
@@ -1707,20 +1717,25 @@ and expr_at fc (e : texpr) : r =
   | XArray es ->
       let elt = match repr t with TArray et -> et | _ -> assert false in
       let a = tmp fc t (Printf.sprintf "stn_array_new(%s, %d)" (elem_ops st elt) (max 1 (List.length es))) in
+      (* owned by the frame while its elements are made, so that one that fails releases it and
+         those already in it; the expression takes it over once it is whole *)
+      let home = List.hd fc.frames in
+      home.owned <- (a, ts fc t) :: home.owned;
       List.iter
         (fun x ->
           let v = own fc (expr fc x) x.ty in
           let n = tmp fc elt v in
           line fc "STN_PUSH(&%s, %s, %s);" a (cty st elt) n)
         es;
+      home.owned <- List.filter (fun (n, _) -> n <> a) home.owned;
       { c = a; owned = true }
   | XStruct (_, _, es) ->
       let fs = struct_fields st t in
-      let vs = List.map (fun x -> tmp fc x.ty (own fc (expr fc x) x.ty)) es in
+      let vs = parts fc es in
       let inits = List.map2 (fun (n, _) v -> Printf.sprintf ".%s = %s" (fname n) v) fs vs in
       let inits = if inits = [] then [ "._empty = 0" ] else inits in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " inits)); owned = true }
-  | XVariant (_, _, i, es) -> construct ~region:(!region_entry && Escape.region_site e) fc t i (List.map (fun x -> tmp fc x.ty (own fc (expr fc x) x.ty)) es)
+  | XVariant (_, _, i, es) -> construct ~region:(!region_entry && Escape.region_site e) fc t i (parts fc es)
   | XIf (c, a, b) -> (
       let cv = cond fc c in
       match repr t with
