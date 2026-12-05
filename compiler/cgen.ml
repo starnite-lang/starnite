@@ -1165,6 +1165,9 @@ let pop fc =
 
 (* register an owned value to release when the innermost frame ends *)
 let own_in fc name t = match fc.frames with f :: _ -> f.owned <- (name, ts fc t) :: f.owned | [] -> assert false
+(* owned by the scope around the statement being compiled, from now: a way out of the statement,
+   an error among them, releases it too *)
+let own_around fc name t = match fc.frames with _ :: f :: _ -> f.owned <- (name, ts fc t) :: f.owned | _ -> assert false
 
 (* what a frame was to release is handed on: it is no longer the frame's *)
 let disown fc name = List.iter (fun (f : frame) -> f.owned <- List.filter (fun (n, _) -> n <> name) f.owned) fc.frames
@@ -2471,8 +2474,10 @@ and spec_instance ?(bounds = []) st uname tys (targs : targ list) (codes : (int 
   if known = [] && fed = [] && bounded = [] then None else begin
     let base = inst_name uname tys in
     let strip c = if Filename.check_suffix c "_code" then Filename.chop_suffix c "_code" else c in
-    let cname = base ^ (if known = [] then "" else "__k" ^ String.concat "_" (List.map (fun (_, c) -> strip c) known))
-                ^ (if fed = [] then "" else "__p" ^ String.sub (Digest.to_hex (Digest.string (String.concat "," (List.map snd fed)))) 0 8)
+    (* each known closure and each producer is named with its parameter's position: the same
+       closures given in another order are another instance *)
+    let cname = base ^ (if known = [] then "" else "__k" ^ String.concat "_" (List.map (fun (i, c) -> Printf.sprintf "%d%s" i (strip c)) known))
+                ^ (if fed = [] then "" else "__p" ^ String.sub (Digest.to_hex (Digest.string (String.concat "," (List.map (fun (i, c) -> Printf.sprintf "%d:%s" i c) fed)))) 0 8)
                 (* each bound is 2^bits - 1: the parameter's position and its bits *)
                 ^ (if bounded = [] then "" else "__n" ^ String.concat "_" (List.map (fun (i, b) ->
                     let bits = ref 0 and v = ref b in
@@ -5565,11 +5570,11 @@ and stmt_at fc (s : tstmt) =
        let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
        let m = fresh st "_vm" in
        line fc "stn_vmark %s = stn_vs_mark();" m;
+       own_around fc m (TNamed ("__vs_mark", []));
        let a = comprehension fc (ts fc e.ty) body comps ~region:true in
        let f = List.hd fc.frames in
        fc.frames <- List.tl fc.frames;
        emit_drops fc f;
-       own_in fc m (TNamed ("__vs_mark", []));
        own_in fc a (TNamed ("__stack_array", [ elt ]));
        declare_var ~owned:false fc v a;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames

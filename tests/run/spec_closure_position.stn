@@ -1,0 +1,12 @@
+# a function specialized for a closure known at the call: the instance is named for the closure's
+# argument position too, so pair(known, other) and pair(other, known) are different instances
+fn make_adder(n: Int) -> fn(Int) -> Int:
+    fn(x): x + n
+
+fn pair(f: fn(Int) -> Int, g: fn(Int) -> Int) -> Int:
+    f(1) * 10 + g(0)
+
+fn main():
+    let known = fn(x: Int): x + 0
+    let other = make_adder(7)
+    print(f"{pair(known, other)} {pair(other, known)}")
