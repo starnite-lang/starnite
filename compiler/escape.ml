@@ -95,7 +95,7 @@ let callee_inert = function CFn _ | CBuiltin _ | CTrait _ -> true | CClosure _ -
    holds nothing counted, such as its length: none of these can keep it. *)
 let rec walk tracked (e : texpr) : unit =
   let w = walk tracked in
-  let lent (x : texpr) = match x.e with XVar v when tracked v && is_array v.vty -> () | _ -> w x in
+  let lent (x : texpr) = match x.e with XVar v when tracked v && (is_array v.vty || repr v.vty = TStr) -> () | _ -> w x in
   match e.e with
   | XVar v -> if tracked v then raise (Escapes (v.vid, e.l))
   | XIndex (a, i) when is_array a.ty -> lent a; w i
@@ -104,7 +104,8 @@ let rec walk tracked (e : texpr) : unit =
   | XCall (callee, targs, _) when callee_inert callee && cannot_hold_array e.ty && List.for_all (fun (ta : targ) -> ta.amode = MBorrow && inert ta.a.ty) targs ->
       List.iter (fun (ta : targ) -> lent ta.a) targs
   | XLit _ | XFnRef _ | XNone -> ()
-  | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
+  | XFStr es -> List.iter lent es      (* the parts are copied into the new string *)
+  | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
   | XCall (callee, targs, _) ->
       (match callee with
        | CClosure { e = XVar _; _ } -> ()             (* calling it *)
@@ -445,6 +446,19 @@ let small_literal (e : texpr) =
   | _ -> false
 
 let array_stays (v : var) = Hashtbl.mem stack_arrays v.vid
+
+(* A string joined from parts (an f-string, or `a + b`), bound by let to a name whose every use is
+   one of those [walk] allows, is joined on the value stack and is a view: the end of the scope
+   takes the space back. A view that is kept after all is copied where it is kept, so this is only
+   ever a question of speed. *)
+let stack_strings : (int, unit) Hashtbl.t = Hashtbl.create 64
+let string_stays (v : var) = Hashtbl.mem stack_strings v.vid
+
+let joined_string (e : texpr) =
+  match e.e, repr e.ty with
+  | XFStr (_ :: _ :: _), TStr -> true
+  | XBin (Add, _, _), TStr -> true
+  | _ -> false
 let literal_stays (e : texpr) = Hashtbl.mem stack_literals (e.l.file, e.l.line, e.l.col)
 
 (* A comprehension of count-free elements: what it makes is built on the value stack of the
@@ -457,7 +471,7 @@ let compute_arrays_in (body : texpr) : unit =
   each_expr
     (fun s ->
       match s.st with
-      | SLet (TPVar v, x) when (small_literal x || region_comp x) && not v.vmut && not v.vcell -> found := v :: !found
+      | SLet (TPVar v, x) when (small_literal x || region_comp x || joined_string x) && not v.vmut && not v.vcell -> found := v :: !found
       | _ -> ())
     (fun e ->
       match e.e with
@@ -474,10 +488,13 @@ let compute_arrays_in (body : texpr) : unit =
     (try walk (fun v -> Hashtbl.mem live v.vid) body
      with Escapes (vid, _) -> Hashtbl.remove live vid; again := true)
   done;
-  Hashtbl.iter (fun vid () -> Hashtbl.replace stack_arrays vid ()) live
+  List.iter (fun (v : var) ->
+      if Hashtbl.mem live v.vid then
+        Hashtbl.replace (if repr v.vty = TStr then stack_strings else stack_arrays) v.vid ()) !found
 
 let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset stack_arrays;
   Hashtbl.reset stack_literals;
+  Hashtbl.reset stack_strings;
   Hashtbl.iter (fun _ (f : tfn) -> if not (List.mem "yield" f.fsig.smods) then compute_arrays_in f.fbody) prog.fns;
   List.iter (fun (_, body, _, _, where) -> List.iter compute_arrays_in (body :: Option.to_list where)) prog.tests

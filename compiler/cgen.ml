@@ -1610,14 +1610,7 @@ and expr_at fc (e : texpr) : r =
   | XLit l -> lit fc t l
   | XNone -> { c = "0"; owned = false }
   | XFStr ps ->
-      (* each part is held against the code of the parts after it *)
-      let rec parts_of = function
-        | [] -> []
-        | p :: rest ->
-            let c = borrow fc (expr fc p) TStr in
-            let c = if rest = [] then c else hold_str fc c { p with e = XFStr rest } in
-            c :: parts_of rest in
-      let parts = parts_of ps in
+      let parts = fstr_parts fc ps in
       (match parts with
        | [ p ] -> { c = p; owned = false }
        | _ -> { c = tmp fc TStr (Printf.sprintf "stn_str_concat_n(%d, (StnStr[]){ %s })" (List.length parts) (String.concat ", " parts)); owned = true })
@@ -1856,6 +1849,15 @@ and expr_at fc (e : texpr) : r =
    are coming, once it is evaluated and held: the array starts with that much room, up to a
    bound, so it is not copied as it grows and has no slack. Past the bound it grows by doubling,
    so that a body that leaves early has not asked for the whole of a large source. *)
+(* the code of each part of an f-string, borrowed; each is held against the code of the parts after it *)
+and fstr_parts fc (ps : texpr list) : string list =
+  match ps with
+  | [] -> []
+  | p :: rest ->
+      let c = borrow fc (expr fc p) TStr in
+      let c = if rest = [] then c else hold_str fc c { p with e = XFStr rest } in
+      c :: fstr_parts fc rest
+
 and comprehension fc t (body : texpr) (comps : tcomp list) ~region : string =
   let st = fc.st in
   let elt = match repr t with TArray et -> et | _ -> assert false in
@@ -5572,6 +5574,20 @@ and stmt_at fc (s : tstmt) =
        own_in fc m (TNamed ("__vs_mark", []));
        own_in fc a (TNamed ("__stack_array", [ elt ]));
        declare_var ~owned:false fc v a;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SLet (TPVar v, ({ e = (XFStr _ | XBin (Add, _, _)) as x; _ } as e)) when Escape.string_stays v && stacks_on () ->
+       (* a string that stays is joined on the value stack, as a view: the end of the scope takes
+          the space back, and a copy that is kept owns its own bytes *)
+       let ps = match x with XFStr ps -> ps | XBin (_, a, b) -> [ a; b ] | _ -> assert false in
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       let parts = fstr_parts fc ps in
+       let c = tmp fc e.ty (Printf.sprintf "stn_vs_str_concat_n(%d, (StnStr[]){ %s })" (List.length parts) (String.concat ", " parts)) in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc m (TNamed ("__vs_mark", []));
+       declare_var ~owned:false fc v c;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, e) when borrows_array_string fc v e ->
        let c = (expr fc e).c in
