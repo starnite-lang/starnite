@@ -5627,6 +5627,7 @@ and stmt_at fc (s : tstmt) =
           of the builder that allocates there; the end of the scope takes the region back *)
        let m = fresh st "_vm" in
        line fc "stn_vmark %s = stn_vs_mark();" m;
+       own_around fc m (TNamed ("__vs_mark", []));
        region_next := Some e; region_taken := false;
        let x = Fun.protect ~finally:(fun () -> region_next := None) (fun () -> expr fc e) in
        let taken = !region_taken in
@@ -5634,7 +5635,6 @@ and stmt_at fc (s : tstmt) =
        let f = List.hd fc.frames in
        fc.frames <- List.tl fc.frames;
        emit_drops fc f;
-       own_in fc m (TNamed ("__vs_mark", []));
        (* a call written some other way made its result on the heap, and it is owned as usual *)
        if taken then declare_var ~owned:false fc v c else declare_var fc v c;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
@@ -5644,12 +5644,12 @@ and stmt_at fc (s : tstmt) =
        let ps = match x with XFStr ps -> ps | XBin (_, a, b) -> [ a; b ] | _ -> assert false in
        let m = fresh st "_vm" in
        line fc "stn_vmark %s = stn_vs_mark();" m;
+       own_around fc m (TNamed ("__vs_mark", []));
        let parts = fstr_parts fc ps in
        let c = tmp fc e.ty (Printf.sprintf "stn_vs_str_concat_n(%d, (StnStr[]){ %s })" (List.length parts) (String.concat ", " parts)) in
        let f = List.hd fc.frames in
        fc.frames <- List.tl fc.frames;
        emit_drops fc f;
-       own_in fc m (TNamed ("__vs_mark", []));
        declare_var ~owned:false fc v c;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, e) when borrows_array_string fc v e ->
