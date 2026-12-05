@@ -3476,8 +3476,8 @@ let make_sig ?(like : (ty list * ty) option) ?(like_local : bool list = []) tb ~
     | None -> (fd.fexport, no_eff)
   in
   (* `local` is a promise that a caller relies on, so it is taken only where the body is checked
-     against it (section 10.5): on a read-only parameter that is a function or a trait value, of a
-     function that does not yield. Anywhere else it would be trusted and never checked, a type
+     against it (section 10.5): on a read-only parameter that is a function, a trait value, an array,
+     a string or a value of a data type, of a function that does not yield. Anywhere else it would be trusted and never checked, a type
      parameter that a caller fills with a closure among them, so it is refused. *)
   let slocal =
     List.mapi
@@ -3488,12 +3488,13 @@ let make_sig ?(like : (ty list * ty) option) ?(like_local : bool list = []) tb ~
         let local = p.plocal || inherited in
         if local then begin
           let refuse why =
-            err "E0332" p.ploc "'local' cannot be promised of '%s'%s: %s. It is checked on a read-only parameter that is a function or a trait value, in a function that does not yield" p.pname (if inherited then " (the trait says it)" else "") why in
+            err "E0332" p.ploc "'local' cannot be promised of '%s'%s: %s. It is checked on a read-only parameter that is a function, a trait value, an array, a string or a value of a data type, in a function that does not yield" p.pname (if inherited then " (the trait says it)" else "") why in
           if List.mem "yield" fd.fmods then refuse "a function that yields keeps its parameters in its frame, which outlives the call";
           if m <> MBorrow then refuse (if m = MTake then "a parameter taken with 'take' is the function's to keep" else "a 'mut' parameter is a place of the caller's");
           (match repr ty with
-           | TFn _ | TAny _ -> ()
+           | TFn _ | TAny _ | TArray _ | TStr | TNamed _ -> ()
            | TParam n -> refuse (Printf.sprintf "its type is the type parameter %s, which a caller may fill with anything, and the promise is not checked for those yet" n)
+           | TInt _ | TFloat | TF32 | TBool | TChar | TUnit | TDur -> refuse (Printf.sprintf "a value of type %s is copied, and holds nothing that could outlive the call" (show_ty ty))
            | _ -> refuse (Printf.sprintf "its type is %s, and the promise is not checked for that yet" (show_ty ty)))
         end;
         local)

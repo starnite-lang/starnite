@@ -486,6 +486,15 @@ let fuse_pending : string list ref = ref []
    code of the one being compiled, and [each_bodies] the code of loop bodies written as functions
    for them to call, each with the type its enclosing function returns. *)
 let each_names : (string, unit) Hashtbl.t = Hashtbl.create 8
+(* the copies of builders that make their result in the caller's region (Escape.builders) *)
+let region_names : (string, unit) Hashtbl.t = Hashtbl.create 8
+(* set while such a copy is written: its region sites allocate on the value stack, and it takes no
+   mark of its own, since a cell of the result made while a mark is held would go when the mark is
+   released *)
+let region_entry = ref false
+(* the call that the statement being written binds to a name in a region *)
+let region_next : texpr option ref = ref None
+let region_taken = ref false   (* and whether it was written as a call of the copy *)
 let each_fn : Buffer.t option ref = ref None
 let each_bodies : (Buffer.t * ty) list ref = ref []
 
@@ -952,6 +961,8 @@ let stack_array = ref false
 (* the closure last built in a frame: its name, and the type that its release is registered with *)
 let last_stack_closure : (string * ty) ref = ref ("", TUnit)
 let stacks_on () = (match !gen_mode with None -> true | Some _ -> false) && not (env_on "STN_NO_STACK")
+(* a placement on the value stack, which takes a mark *)
+let vs_on () = stacks_on () && not !region_entry
 
 let gen_hoist (g : gen) (whole : string) : string =
   let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
@@ -1694,7 +1705,7 @@ and expr_at fc (e : texpr) : r =
       let inits = List.map2 (fun (n, _) v -> Printf.sprintf ".%s = %s" (fname n) v) fs vs in
       let inits = if inits = [] then [ "._empty = 0" ] else inits in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " inits)); owned = true }
-  | XVariant (_, _, i, es) -> construct fc t i (List.map (fun x -> tmp fc x.ty (own fc (expr fc x) x.ty)) es)
+  | XVariant (_, _, i, es) -> construct ~region:(!region_entry && Escape.region_site e) fc t i (List.map (fun x -> tmp fc x.ty (own fc (expr fc x) x.ty)) es)
   | XIf (c, a, b) -> (
       let cv = cond fc c in
       match repr t with
@@ -1951,11 +1962,18 @@ and assign_into fc res (e : texpr) t =
   if not (unreachable_value fc e) then line fc "%s = %s;" res (own fc x t);
   pop fc
 
-and construct fc t i (vals : string list) : r =
+and construct ?(region = false) fc t i (vals : string list) : r =
   let st = fc.st in
   let vs = variants st t in
   let v, _ = List.nth vs i in
   match layout st t with
+  | LBoxed when region && vals <> [] ->
+      (* a cell of a builder's result, in the caller's region: never counted, never freed *)
+      let n = fresh st "_b" in
+      line fc "%s %s = (%s)stn_vs_alloc(STN_VS_ROUND(sizeof(struct box_%s)));" (ct fc t) n (ct fc t) (mangle t);
+      line fc "%s->h = (stn_header){ .rc = 1, .tag = %d, .flags = STN_NOCOUNT };" n i;
+      List.iteri (fun j x -> line fc "%s->u.%s.f%d = %s;" n (c_ident v.vname_) j x) vals;
+      { c = n; owned = true }
   | LInline ->
       let inits = List.mapi (fun j x -> Printf.sprintf ".u.%s.f%d = %s" (c_ident v.vname_) j x) vals in
       { c = tmp fc t (Printf.sprintf "(%s){ .tag = %d%s }" (ct fc t) i (String.concat "" (List.map (fun s -> ", " ^ s) inits))); owned = true }
@@ -2328,7 +2346,9 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
       if not (Hashtbl.mem st.entries name) then Hashtbl.replace st.entries name ("", "");
       entry_name name
     end else name in
-  let name = lazy (entry (!request_instance st uname tys)) in
+  let in_region = tys = [] && Escape.is_builder uname && ((!region_entry && Escape.region_site e) || (match !region_next with Some x -> x == e | None -> false)) in
+  if in_region && not !region_entry then region_taken := true;
+  let name = if in_region then lazy (region_instance st uname) else lazy (entry (!request_instance st uname tys)) in
   let s = List.combine (List.map fst sg.stparams) tys in
   let ps = List.mapi (fun i (m, _, pt, _) -> ((if Hashtbl.mem st.demoted (uname, i) then MBorrow else m), subst s pt)) sg.sparams in
   if sg.slend <> None then begin
@@ -2399,7 +2419,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
             while !r <= v do r := Int64.shift_left !r 1 done;
             [ (i, Int64.pred !r) ]
         | _ -> []) (List.combine ps targs)) in
-  let name = match spec_instance ~bounds st uname tys targs !codes !producers with
+  let name = match (if in_region then None else spec_instance ~bounds st uname tys targs !codes !producers) with
     | Some cname -> entry cname
     | None -> Lazy.force name in
   last_instance := name;
@@ -5197,6 +5217,16 @@ and each_callee st (u : string) : bool =
                && List.for_all (fun (v : var) -> not v.vcell) tf.fparams
   | None -> false
 
+(* the copy of a builder that makes its result in the caller's region *)
+and region_instance st (u : string) : string =
+  let cname = inst_name u [] ^ "__in" in
+  if not (Hashtbl.mem st.instances cname) then begin
+    Hashtbl.replace st.instances cname ();
+    Hashtbl.replace region_names cname ();
+    Queue.add (cname, u, []) st.queue
+  end;
+  cname
+
 (* the instance of a yielding function that is run through as a plain function *)
 and each_instance st (u : string) (tys : ty list) : string =
   let cname = inst_name u tys ^ "__each" in
@@ -5561,7 +5591,7 @@ and stmt_at fc (s : tstmt) =
        own_in fc a (TNamed ("__stack_array", [ elt ]));
        declare_var ~owned:false fc v a;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
-   | SLet (TPVar v, ({ e = XComp (body, comps); _ } as e)) when Escape.array_stays v && stacks_on () ->
+   | SLet (TPVar v, ({ e = XComp (body, comps); _ } as e)) when Escape.array_stays v && vs_on () ->
        (* a comprehension that stays is built on the value stack, which the end of the scope
           takes back to the mark *)
        let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
@@ -5575,7 +5605,23 @@ and stmt_at fc (s : tstmt) =
        own_in fc a (TNamed ("__stack_array", [ elt ]));
        declare_var ~owned:false fc v a;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
-   | SLet (TPVar v, ({ e = (XFStr _ | XBin (Add, _, _)) as x; _ } as e)) when Escape.string_stays v && stacks_on () ->
+   | SLet (TPVar v, ({ e = XCall _; _ } as e)) when Escape.region_let v && vs_on () ->
+       (* the result of a builder that stays is made in a region of the value stack, by the copy
+          of the builder that allocates there; the end of the scope takes the region back *)
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       region_next := Some e; region_taken := false;
+       let x = Fun.protect ~finally:(fun () -> region_next := None) (fun () -> expr fc e) in
+       let taken = !region_taken in
+       let c = tmp fc e.ty (if taken then x.c else own fc x e.ty) in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc m (TNamed ("__vs_mark", []));
+       (* a call written some other way made its result on the heap, and it is owned as usual *)
+       if taken then declare_var ~owned:false fc v c else declare_var fc v c;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SLet (TPVar v, ({ e = (XFStr _ | XBin (Add, _, _)) as x; _ } as e)) when Escape.string_stays v && vs_on () ->
        (* a string that stays is joined on the value stack, as a view: the end of the scope takes
           the space back, and a copy that is kept owns its own bytes *)
        let ps = match x with XFStr ps -> ps | XBin (_, a, b) -> [ a; b ] | _ -> assert false in
@@ -6595,6 +6641,10 @@ and compile_codes st cname uname tys =
 
 and compile_instance_of st cname uname tys =
   st.compiling := cname;
+  region_entry := Hashtbl.mem region_names cname;
+  Fun.protect ~finally:(fun () -> region_entry := false) (fun () -> compile_instance_body st cname uname tys)
+
+and compile_instance_body st cname uname tys =
   let tf = Hashtbl.find st.prog.fns uname in
   let sg = tf.fsig in
   let sub = List.combine (List.map fst sg.stparams) tys in
@@ -6640,7 +6690,7 @@ and compile_instance_of st cname uname tys =
   (* what verify.ml reads of a noalloc or inplace function, once its code is written *)
   let looped = ref false in   (* the function was generated as a destination-passing loop *)
   let record () =
-    if sg.smods <> [] || st.explain then begin
+    if (sg.smods <> [] || st.explain) && not !region_entry then begin
       let mine l = List.filter_map (fun (b', a, x, y, z) -> if b' == b then Some (a, x, y, z) else None) l in
       (* a function with type parameters is checked in each form the program uses, and named so *)
       let plain = if sg.sdisplay = "" then sg.sname else sg.sdisplay in
@@ -6667,7 +6717,7 @@ and compile_instance_of st cname uname tys =
       header;
   let body_start = Buffer.length b in
   (* the entry main calls this through, if it loops: the same parameters, hot, never inlined *)
-  if not (is_main || lend || yields || each) then begin
+  if not (is_main || lend || yields || each || !region_entry) then begin
     let entry = entry_name cname in
     let names = List.map (fun (v, _, _) -> var_name v) params in
     let args = String.concat ", " ((if can_fail then [ "_out"; "_err" ] else []) @ names) in
@@ -6837,7 +6887,7 @@ and compile_instance_of st cname uname tys =
     st.in_main := false;
     record ();
     Buffer.add_buffer st.funcs b
-  end else if (not can_fail) && List.for_all (fun ((v : var), m, _) -> m <> MMut && not v.vcell) params
+  end else if (not can_fail) && (not !region_entry) && List.for_all (fun ((v : var), m, _) -> m <> MMut && not v.vcell) params
             && dps_body fc cname params tf.fbody then begin
     looped := true;
     (* the body runs again on each turn, with the parameters the turn before gave it *)
@@ -7099,6 +7149,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   Escape.compute prog;
   Escape.compute_locals prog;
   Escape.compute_inlined prog;
+  Escape.compute_builders prog;
   Escape.compute_arrays prog;
   if not !u_inferring then begin
     (* which results are unique without being declared so: see u_inferred *)
