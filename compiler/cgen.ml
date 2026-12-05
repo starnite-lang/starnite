@@ -455,6 +455,21 @@ let spec_producers : (string, (int * string) list) Hashtbl.t = Hashtbl.create 16
 (* a parameter, or the variable a loop reads it through, that likely holds an iterator of a known
    instance: stn_iter_next_as asks that instance by name when it does *)
 let known_producer : (int, string) Hashtbl.t = Hashtbl.create 16
+(* the instances written for nonnegative integer arguments of known bounds (see spec_instance), by
+   instance: the parameter's position and its bound; and, while one is compiled, the bounds of its
+   parameters, which start the function's natural_max *)
+let spec_bounds : (string, (int * int64) list) Hashtbl.t = Hashtbl.create 16
+let instance_bounds : (int * int64) list ref = ref []
+(* how many instances for bounds each function has: two at most, so that calls with many different
+   bounds do not copy a function many times *)
+let bounded_copies : (string, int) Hashtbl.t = Hashtbl.create 8
+(* Names for the length of an array that cannot change, by the variable: the array's; and the
+   variables of loops over a range from a nonnegative start to such a length, by the variable: the
+   array it is a good index of, which is then read without a check of the index. *)
+let len_names : (int, int) Hashtbl.t = Hashtbl.create 8
+let index_below : (int, int) Hashtbl.t = Hashtbl.create 8
+(* an array whose length cannot change while it is in scope: one never assigned, nor lent as mut *)
+let fixed_array (v : var) = not v.vmut && not v.vcell && v.vkind <> VParam MMut
 (* the instance the last call written called *)
 let last_instance = ref ""
 (* The parameters of the function being compiled that are closures, by their C name: the code of
@@ -1424,7 +1439,15 @@ let unreachable_value fc (e : texpr) =
 
 (* Upper bounds for nonnegative machine integers. Unknown values use the
    ordinary checked arithmetic path. Check the proof arithmetic as well. *)
-let rec natural_bound fc (e : texpr) =
+(* [natural_value] bounds what an expression is when it is computed at all: an addition or a
+   multiplication of two nonnegative values whose bounds could overflow is still checked, and
+   traps rather than give a value beyond Int64.max_int, so its value is bounded by that. A length
+   is at most STN_MAX_ALLOC (stn_runtime.h): every path that makes or grows an array traps beyond
+   it. [natural_bound] is the bound of a value whose own operation is proven not to overflow, the
+   one an addition or a multiplication may be written as plain C on. *)
+let max_alloc = Int64.shift_left 1L 40
+
+let rec natural_value fc (e : texpr) =
   match repr (ts fc e.ty) with
   | TInt (IInt | I64) ->
       (match e.e with
@@ -1432,21 +1455,42 @@ let rec natural_bound fc (e : texpr) =
            let n = Values.parse_int_lit value in
            if n >= 0L then Some n else None
        | XVar v -> Hashtbl.find_opt fc.natural_max v.vid
-       | XBin ((Add | Mul | Mod as op), a, b) ->
-           (match natural_bound fc a, natural_bound fc b, op with
-            | Some a, Some b, Add when a <= Int64.sub Int64.max_int b -> Some (Int64.add a b)
-            | Some a, Some b, Mul when b = 0L || a <= Int64.div Int64.max_int b -> Some (Int64.mul a b)
-            | Some a, Some _, Mod ->
-                (match b.e with
-                 | XLit (LInt value) ->
-                     let divisor = Values.parse_int_lit value in
-                     if divisor > 0L then Some (min a (Int64.pred divisor)) else None
-                 | _ -> None)
+       | XCall (CBuiltin ("len@Array", _), [ _ ], _) -> Some max_alloc
+       | XBin ((Add | Mul as op), a, b) ->
+           (match natural_value fc a, natural_value fc b with
+            | Some x, Some y -> Some (match natural_fits op x y with Some r -> r | None -> Int64.max_int)
+            | _ -> None)
+       | XBin (Mod, a, { e = XLit (LInt value); _ }) ->
+           let divisor = Values.parse_int_lit value in
+           (match natural_value fc a with
+            | Some x when divisor > 0L -> Some (min x (Int64.pred divisor))
+            | _ -> None)
+       | XBin (Div, a, { e = XLit (LInt value); _ }) ->
+           let divisor = Values.parse_int_lit value in
+           (match natural_value fc a with
+            | Some x when divisor > 0L -> Some (Int64.div x divisor)
             | _ -> None)
        | _ -> None)
   | _ -> None
 
+and natural_fits op x y =
+  match op with
+  | Add when x <= Int64.sub Int64.max_int y -> Some (Int64.add x y)
+  | Mul when y = 0L || x <= Int64.div Int64.max_int y -> Some (Int64.mul x y)
+  | _ -> None
+
+let natural_bound fc (e : texpr) =
+  match e.e with
+  | XBin ((Add | Mul as op), a, b) ->
+      (match repr (ts fc e.ty), natural_value fc a, natural_value fc b with
+       | TInt (IInt | I64), Some x, Some y -> natural_fits op x y
+       | _ -> None)
+  | _ -> natural_value fc e
+
 let array_index fc v (index : texpr) value len loc =
+  match index.e with
+  | XVar j when Hashtbl.find_opt index_below j.vid = Some v.vid -> value
+  | _ ->
   match List.assoc_opt v.vid fc.checked_ranges, natural_bound fc index with
   | Some limit, Some upper when upper <= limit -> value
   | _ -> Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc)
@@ -2343,7 +2387,17 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
       line fc "}";
       { c = "0"; owned = false }
   | None ->
-  let name = match spec_instance st uname tys targs !codes !producers with
+  let bounds =
+    if !instance_bounds <> [] || env_on "STN_NO_BOUNDS" then [] else
+    List.concat (List.mapi (fun i ((m, pt), (ta : targ)) ->
+        match m, repr pt, natural_value fc ta.a with
+        | (MBorrow | MTake), TInt (IInt | I64), Some v when v < Int64.shift_left 1L 62 ->
+            (* rounded up to one less than a power of two, so that calls with nearby bounds share an instance *)
+            let r = ref 1L in
+            while !r <= v do r := Int64.shift_left !r 1 done;
+            [ (i, Int64.pred !r) ]
+        | _ -> []) (List.combine ps targs)) in
+  let name = match spec_instance ~bounds st uname tys targs !codes !producers with
     | Some cname -> entry cname
     | None -> Lazy.force name in
   last_instance := name;
@@ -2365,7 +2419,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
    call of that parameter calls the code by name, so that the C compiler can write it in place,
    as Rust does with a closure, which has a type of its own. A parameter that is a cell, or that
    is mut, may be another closure by the time it is called, and is left alone. *)
-and spec_instance st uname tys (targs : targ list) (codes : (int * string) list) (producers : (int * string) list) : string option =
+and spec_instance ?(bounds = []) st uname tys (targs : targ list) (codes : (int * string) list) (producers : (int * string) list) : string option =
   if env_on "STN_NO_SPECIALIZE" then None else
   let tf = Hashtbl.find st.prog.fns uname in
   if List.length tf.fparams <> List.length targs then None else
@@ -2388,15 +2442,47 @@ and spec_instance st uname tys (targs : targ list) (codes : (int * string) list)
         i < List.length tf.fparams
         && not (List.nth tf.fparams i).vcell) producers
     |> List.sort compare in
-  if known = [] && fed = [] then None else begin
+  (* A small function given nonnegative integers whose bounds are known at the call, by a loop over
+     a range or the length of an array: an instance of its own knows them too, and writes as plain C
+     the arithmetic they prove cannot overflow (bench/spectral, whose A(i, j) is called with
+     indices). GCC finds some of this itself, from the overflow checks it has already passed;
+     Clang does not. Only a function with integer arithmetic, and few nodes, is copied; an
+     instance written for bounds asks for no more such instances, so a recursive function gets
+     one copy at most. *)
+  let bounded =
+    if bounds = [] || List.mem "yield" tf.fsig.smods then [] else begin
+      let nodes = ref 0 and arith = ref false in
+      walk_texpr (fun (x : texpr) ->
+          incr nodes;
+          match x.e, x.ty with
+          | XBin ((Add | Mul | Div | Mod), _, _), TInt (IInt | I64) -> arith := true
+          | _ -> ()) (fun _ -> incr nodes) tf.fbody;
+      if not !arith || !nodes > 64 then []
+      else List.filter (fun (i, _) -> let pv = List.nth tf.fparams i in not pv.vmut && not pv.vcell) bounds
+    end in
+  let bounded =
+    let key = inst_name uname tys ^ "__n" ^ String.concat "_" (List.map (fun (i, b) -> Printf.sprintf "%d_%Ld" i b) bounded) in
+    if bounded = [] || Hashtbl.mem bounded_copies key then bounded
+    else begin
+      let base = inst_name uname tys in
+      let n = Option.value ~default:0 (Hashtbl.find_opt bounded_copies base) in
+      if n >= 2 then [] else begin Hashtbl.replace bounded_copies base (n + 1); Hashtbl.replace bounded_copies key 1; bounded end
+    end in
+  if known = [] && fed = [] && bounded = [] then None else begin
     let base = inst_name uname tys in
     let strip c = if Filename.check_suffix c "_code" then Filename.chop_suffix c "_code" else c in
     let cname = base ^ (if known = [] then "" else "__k" ^ String.concat "_" (List.map (fun (_, c) -> strip c) known))
-                ^ (if fed = [] then "" else "__p" ^ String.sub (Digest.to_hex (Digest.string (String.concat "," (List.map snd fed)))) 0 8) in
+                ^ (if fed = [] then "" else "__p" ^ String.sub (Digest.to_hex (Digest.string (String.concat "," (List.map snd fed)))) 0 8)
+                (* each bound is 2^bits - 1: the parameter's position and its bits *)
+                ^ (if bounded = [] then "" else "__n" ^ String.concat "_" (List.map (fun (i, b) ->
+                    let bits = ref 0 and v = ref b in
+                    while !v <> 0L do incr bits; v := Int64.shift_right_logical !v 1 done;
+                    Printf.sprintf "%d_%d" i !bits) bounded)) in
     if not (Hashtbl.mem st.instances cname) then begin
       Hashtbl.replace st.instances cname ();
       if known <> [] then Hashtbl.replace spec_codes cname known;
       if fed <> [] then Hashtbl.replace spec_producers cname fed;
+      if bounded <> [] then Hashtbl.replace spec_bounds cname bounded;
       let size = List.fold_left (fun n t -> n + type_size t) 0 tys in
       Hashtbl.replace st.asked_by cname (uname, size, !(st.compiling));
       Queue.add (cname, uname, tys) st.queue
@@ -2885,7 +2971,7 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
   | Add, TInt (IInt | I64) when natural_bound fc e <> None -> plain "+"
   | Mul, TInt (IInt | I64) when natural_bound fc e <> None -> plain "*"
   | Mod, TInt (IInt | I64) when natural_bound fc e <> None ->
-      let uint = match natural_bound fc a, natural_bound fc b with
+      let uint = match natural_value fc a, natural_value fc b with
         | Some a, Some b when max a b <= 0xffff_ffffL -> "uint32_t"
         | _ -> "uint64_t"
       in
@@ -2900,6 +2986,10 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
          can be unsigned in C, which would make the division unsigned *)
       let d = match b.e with XLit (LInt lit) -> Values.parse_int_lit lit | _ -> 0L in
       (match k, signed_magic d with
+       (* a dividend known to be nonnegative, by a positive divisor: unsigned, with neither the
+          rounding fix-up of a signed division nor its test of the sign *)
+       | (IInt | I64), _ when d > 0L && natural_value fc a <> None ->
+           { c = Printf.sprintf "((int64_t)((uint64_t)(%s) %s UINT64_C(%Lu)))" ab (if op = Div then "/" else "%") d; owned = false }
        | (IInt | I64), Some (m, sh, add) ->
            let um, us = unsigned_magic d in
            { c = Printf.sprintf "stn_%s_magic(%s, INT64_C(%Ld), (int64_t)UINT64_C(%Lu), %d, %d, UINT64_C(%Lu), %d)" (if op = Div then "div" else "rem")
@@ -3640,11 +3730,15 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       let i = fresh st "_i" in
       before ();
       Option.iter (fun k -> k (Printf.sprintf "(%s < %s ? (uint64_t)%s - (uint64_t)%s : 0)" lo hi hi lo)) count;
-      let range_var = match p, natural_bound fc a, natural_bound fc b with
+      let range_var = match p, natural_value fc a, natural_value fc b with
         | TPVar v, Some _, Some upper when upper > 0L && not v.vmut && not v.vcell ->
             Some (v.vid, Int64.pred upper)
         | _ -> None
       in
+      let below = match p, range_var, b.e with
+        | TPVar v, Some _, XVar n when Hashtbl.mem len_names n.vid -> Some (v.vid, Hashtbl.find len_names n.vid)
+        | TPVar v, Some _, XCall (CBuiltin ("len@Array", _), [ { a = { e = XVar arr; _ }; _ } ], _) when fixed_array arr -> Some (v.vid, arr.vid)
+        | _ -> None in
       let emit_loop ?(advance = "") () =
         let by = if (fc.checked_ranges <> [] && advance = "") || fc.unchecked_pops <> [] then 2 else 1 in
         let by = match indexed_body with Some b when advance = "" -> max by (unroll_by b) | _ -> by in
@@ -3656,7 +3750,9 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
         bind_pattern fc binds;
         push fc FScope;
         Option.iter (fun (id, max) -> Hashtbl.replace fc.natural_max id max) range_var;
+        Option.iter (fun (id, arr) -> Hashtbl.replace index_below id arr) below;
         body ();
+        Option.iter (fun (id, _) -> Hashtbl.remove index_below id) below;
         Option.iter (fun (id, _) -> Hashtbl.remove fc.natural_max id) range_var;
         pop fc;
         pop fc;
@@ -3664,7 +3760,8 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
         line fc "}"
       in
       let index_guard = match range_var, indexed_body with
-        | Some (id, upper), Some code ->
+        (* a bound no tighter than the most an array can hold gives a guard that never holds *)
+        | Some (id, upper), Some code when upper < Int64.pred max_alloc ->
             Hashtbl.replace fc.natural_max id upper;
             let guard = match guarded_indices fc code with [] -> None | guards -> Some guards in
             Hashtbl.remove fc.natural_max id;
@@ -5284,6 +5381,13 @@ and stmt fc (s : tstmt) =
        Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_step")
    | SVar (v, { e = XVar p; _ }) when Hashtbl.mem known_producer p.vid ->
        Hashtbl.replace known_producer v.vid (Hashtbl.find known_producer p.vid)
+   (* a name that is never assigned again keeps the bound of what it was given *)
+   | SLet (TPVar v, init) when not v.vmut && not v.vcell ->
+       Option.iter (Hashtbl.replace fc.natural_max v.vid) (natural_value fc init);
+       (match init.e with
+        | XCall (CBuiltin ("len@Array", _), [ { a = { e = XVar arr; _ }; _ } ], _) when fixed_array arr ->
+            Hashtbl.replace len_names v.vid arr.vid
+        | _ -> ())
    | _ -> ());
   last_instance := "";
   let saved = !(fc.st.cur) in
@@ -6307,6 +6411,15 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
 
 (* ---------- function instances ---------- *)
 let rec compile_instance st cname uname tys =
+  match Hashtbl.find_opt spec_bounds cname with
+  | Some bounded ->
+      let tf = Hashtbl.find st.prog.fns uname in
+      instance_bounds := List.map (fun (i, b) -> ((List.nth tf.fparams i).vid, b)) bounded;
+      Fun.protect ~finally:(fun () -> instance_bounds := [])
+        (fun () -> compile_producers st cname uname tys)
+  | None -> compile_producers st cname uname tys
+
+and compile_producers st cname uname tys =
   match Hashtbl.find_opt spec_producers cname with
   | Some fed ->
       let tf = Hashtbl.find st.prog.fns uname in
@@ -6355,6 +6468,7 @@ and compile_instance_of st cname uname tys =
   pr st.protos "%s;\n" header;
   let b = Buffer.create 4096 in
   let fc = { st; b; ind = 1; sub; frames = []; can_fail; ret; vars = Hashtbl.create 32; self_struct = None; cached = Hashtbl.create 4; natural_max = Hashtbl.create 4; unique_arrays = []; loop_indices = []; checked_ranges = []; unchecked_pops = []; lend = sg.slend } in
+  List.iter (fun (v, b) -> Hashtbl.replace fc.natural_max v b) !instance_bounds;
   (* A C compiler guesses how often each block runs, and treats the late arms of a long chain of
      tests as cold: a loop inlined there is then compiled for size, without the conditional moves
      it would get anywhere else. Every Starnite function is compiled for speed instead. *)
