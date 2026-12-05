@@ -1089,6 +1089,14 @@ static inline void* stn_map_find_i64(const StnMap* m, uint64_t key) {
     }
 }
 
+/* stn_str_eq for two strings whose words differ, kept out of line: a lookup loop that inlined the
+   comparison of the bytes would keep its own values on the stack around the call into libc */
+__attribute__((noinline)) static int stn_str_eq_apart(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+    StnStr a, b;
+    a.w0 = a0; a.w1 = a1; b.w0 = b0; b.w1 = b1;
+    return stn_str_eq(a, b);
+}
+
 /* stn_map_find for a table whose keys are Str (STN_KEY_STR), inline. An inline key, or the very
    string the table holds, is compared as two words. */
 static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
@@ -1098,7 +1106,12 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
     uint64_t mask = ((uint64_t)1 << m->ilog) - 1, pos = (w >> 7) & mask, step = 0;
     int64_t cap = m->cap;
     unsigned width = cap <= 256 ? 1 : cap <= 65536 ? 2 : cap <= INT64_C(4294967296) ? 4 : 8;
+    /* the table cannot change during a lookup: its fields stay in registers across the
+       comparison of a long key, which calls into libc */
     const uint8_t* ctrl = m->index;
+    const uint8_t* places = m->places;
+    const char* entries = m->entries;
+    size_t stride = (size_t)m->stride, voff = (size_t)m->voff;
     for (;;) {
         const uint8_t* g = ctrl + pos;
         unsigned hits, unused_free;
@@ -1114,13 +1127,16 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
             uint64_t s = (pos + (unsigned)__builtin_ctz(hits)) & mask;
             uint64_t place;
             switch (width) {
-                case 1: place = m->places[s]; break;
-                case 2: { uint16_t v; memcpy(&v, m->places + s * 2, 2); place = v; break; }
-                case 4: { uint32_t v; memcpy(&v, m->places + s * 4, 4); place = v; break; }
-                default: memcpy(&place, m->places + s * 8, 8);
+                case 1: place = places[s]; break;
+                case 2: { uint16_t v; memcpy(&v, places + s * 2, 2); place = v; break; }
+                case 4: { uint32_t v; memcpy(&v, places + s * 4, 4); place = v; break; }
+                default: memcpy(&place, places + s * 8, 8);
             }
-            char* e = m->entries + (size_t)place * m->stride;
-            if (*(const uint64_t*)e == w && stn_str_eq(*(const StnStr*)(e + 8), key)) return e + m->voff;
+            const char* e = entries + (size_t)place * stride;
+            if (*(const uint64_t*)e == w) {
+                uint64_t k0 = ((const uint64_t*)e)[1], k1 = ((const uint64_t*)e)[2];
+                if ((k0 == key.w0 && k1 == key.w1) || stn_str_eq_apart(k0, k1, key.w0, key.w1)) return (char*)e + voff;
+            }
         }
         if (unused_free) return NULL;
         step += 16;
