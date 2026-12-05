@@ -1691,12 +1691,17 @@ and expr_at fc (e : texpr) : r =
   | XArray es ->
       let elt = match repr t with TArray et -> et | _ -> assert false in
       let a = tmp fc t (Printf.sprintf "stn_array_new(%s, %d)" (elem_ops st elt) (max 1 (List.length es))) in
+      (* owned by the frame while its elements are made, so that one that fails releases it and
+         those already in it; the expression takes it over once it is whole *)
+      let home = List.hd fc.frames in
+      home.owned <- (a, t) :: home.owned;
       List.iter
         (fun x ->
           let v = own fc (expr fc x) x.ty in
           let n = tmp fc elt v in
           line fc "STN_PUSH(&%s, %s, %s);" a (cty st elt) n)
         es;
+      home.owned <- List.filter (fun (n, _) -> n <> a) home.owned;
       { c = a; owned = true }
   | XStruct (_, _, es) ->
       let fs = struct_fields st t in
