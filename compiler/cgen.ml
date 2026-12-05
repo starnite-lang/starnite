@@ -486,6 +486,15 @@ let fuse_pending : string list ref = ref []
    code of the one being compiled, and [each_bodies] the code of loop bodies written as functions
    for them to call, each with the type its enclosing function returns. *)
 let each_names : (string, unit) Hashtbl.t = Hashtbl.create 8
+(* the copies of builders that make their result in the caller's region (Escape.builders) *)
+let region_names : (string, unit) Hashtbl.t = Hashtbl.create 8
+(* set while such a copy is written: its region sites allocate on the value stack, and it takes no
+   mark of its own, since a cell of the result made while a mark is held would go when the mark is
+   released *)
+let region_entry = ref false
+(* the call that the statement being written binds to a name in a region *)
+let region_next : texpr option ref = ref None
+let region_taken = ref false   (* and whether it was written as a call of the copy *)
 let each_fn : Buffer.t option ref = ref None
 let each_bodies : (Buffer.t * ty) list ref = ref []
 
@@ -778,6 +787,18 @@ let tag_of st t e =
   | LInline -> Printf.sprintf "(%s).tag" e
   | LBoxed -> Printf.sprintf "(((uintptr_t)(%s) & 1) ? (int)((uintptr_t)(%s) >> 1) : (int)(%s)->h.tag)" e e e
 
+(* Whether e is variant i. A boxed variant without fields is the number (i << 1) | 1, so it is one
+   comparison; one with fields is a pointer, and its tag is read only when another variant has
+   fields too. *)
+let variant_test st t i e =
+  match layout st t with
+  | LInline -> Printf.sprintf "(%s).tag == %d" e i
+  | LBoxed ->
+      let vs = variants st t in
+      if snd (List.nth vs i) = [] then Printf.sprintf "((uintptr_t)(%s) == (uintptr_t)%d)" e ((i lsl 1) lor 1)
+      else if List.length (List.filter (fun (_, fs) -> fs <> []) vs) = 1 then Printf.sprintf "(((uintptr_t)(%s) & 1) == 0)" e
+      else Printf.sprintf "(((uintptr_t)(%s) & 1) == 0 && (%s)->h.tag == %d)" e e i
+
 let variant_field st t (v : variant_info) i e =
   match layout st t with
   | LInline -> Printf.sprintf "(%s).u.%s.f%d" e (c_ident v.vname_) i
@@ -952,6 +973,8 @@ let stack_array = ref false
 (* the closure last built in a frame: its name, and the type that its release is registered with *)
 let last_stack_closure : (string * ty) ref = ref ("", TUnit)
 let stacks_on () = (match !gen_mode with None -> true | Some _ -> false) && not (env_on "STN_NO_STACK")
+(* a placement on the value stack, which takes a mark *)
+let vs_on () = stacks_on () && not !region_entry
 
 let gen_hoist (g : gen) (whole : string) : string =
   let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
@@ -1610,14 +1633,7 @@ and expr_at fc (e : texpr) : r =
   | XLit l -> lit fc t l
   | XNone -> { c = "0"; owned = false }
   | XFStr ps ->
-      (* each part is held against the code of the parts after it *)
-      let rec parts_of = function
-        | [] -> []
-        | p :: rest ->
-            let c = borrow fc (expr fc p) TStr in
-            let c = if rest = [] then c else hold_str fc c { p with e = XFStr rest } in
-            c :: parts_of rest in
-      let parts = parts_of ps in
+      let parts = fstr_parts fc ps in
       (match parts with
        | [ p ] -> { c = p; owned = false }
        | _ -> { c = tmp fc TStr (Printf.sprintf "stn_str_concat_n(%d, (StnStr[]){ %s })" (List.length parts) (String.concat ", " parts)); owned = true })
@@ -1701,7 +1717,7 @@ and expr_at fc (e : texpr) : r =
       let inits = List.map2 (fun (n, _) v -> Printf.sprintf ".%s = %s" (fname n) v) fs vs in
       let inits = if inits = [] then [ "._empty = 0" ] else inits in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " inits)); owned = true }
-  | XVariant (_, _, i, es) -> construct fc t i (List.map (fun x -> tmp fc x.ty (own fc (expr fc x) x.ty)) es)
+  | XVariant (_, _, i, es) -> construct ~region:(!region_entry && Escape.region_site e) fc t i (List.map (fun x -> tmp fc x.ty (own fc (expr fc x) x.ty)) es)
   | XIf (c, a, b) -> (
       let cv = cond fc c in
       match repr t with
@@ -1856,6 +1872,15 @@ and expr_at fc (e : texpr) : r =
    are coming, once it is evaluated and held: the array starts with that much room, up to a
    bound, so it is not copied as it grows and has no slack. Past the bound it grows by doubling,
    so that a body that leaves early has not asked for the whole of a large source. *)
+(* the code of each part of an f-string, borrowed; each is held against the code of the parts after it *)
+and fstr_parts fc (ps : texpr list) : string list =
+  match ps with
+  | [] -> []
+  | p :: rest ->
+      let c = borrow fc (expr fc p) TStr in
+      let c = if rest = [] then c else hold_str fc c { p with e = XFStr rest } in
+      c :: fstr_parts fc rest
+
 and comprehension fc t (body : texpr) (comps : tcomp list) ~region : string =
   let st = fc.st in
   let elt = match repr t with TArray et -> et | _ -> assert false in
@@ -1949,11 +1974,18 @@ and assign_into fc res (e : texpr) t =
   if not (unreachable_value fc e) then line fc "%s = %s;" res (own fc x t);
   pop fc
 
-and construct fc t i (vals : string list) : r =
+and construct ?(region = false) fc t i (vals : string list) : r =
   let st = fc.st in
   let vs = variants st t in
   let v, _ = List.nth vs i in
   match layout st t with
+  | LBoxed when region && vals <> [] ->
+      (* a cell of a builder's result, in the caller's region: never counted, never freed *)
+      let n = fresh st "_b" in
+      line fc "%s %s = (%s)stn_vs_alloc(STN_VS_ROUND(sizeof(struct box_%s)));" (ct fc t) n (ct fc t) (mangle t);
+      line fc "%s->h = (stn_header){ .rc = 1, .tag = %d, .flags = STN_NOCOUNT };" n i;
+      List.iteri (fun j x -> line fc "%s->u.%s.f%d = %s;" n (c_ident v.vname_) j x) vals;
+      { c = n; owned = true }
   | LInline ->
       let inits = List.mapi (fun j x -> Printf.sprintf ".u.%s.f%d = %s" (c_ident v.vname_) j x) vals in
       { c = tmp fc t (Printf.sprintf "(%s){ .tag = %d%s }" (ct fc t) i (String.concat "" (List.map (fun s -> ", " ^ s) inits))); owned = true }
@@ -2326,7 +2358,9 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
       if not (Hashtbl.mem st.entries name) then Hashtbl.replace st.entries name ("", "");
       entry_name name
     end else name in
-  let name = lazy (entry (!request_instance st uname tys)) in
+  let in_region = tys = [] && Escape.is_builder uname && ((!region_entry && Escape.region_site e) || (match !region_next with Some x -> x == e | None -> false)) in
+  if in_region && not !region_entry then region_taken := true;
+  let name = if in_region then lazy (region_instance st uname) else lazy (entry (!request_instance st uname tys)) in
   let s = List.combine (List.map fst sg.stparams) tys in
   let ps = List.mapi (fun i (m, _, pt, _) -> ((if Hashtbl.mem st.demoted (uname, i) then MBorrow else m), subst s pt)) sg.sparams in
   if sg.slend <> None then begin
@@ -2397,7 +2431,7 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
             while !r <= v do r := Int64.shift_left !r 1 done;
             [ (i, Int64.pred !r) ]
         | _ -> []) (List.combine ps targs)) in
-  let name = match spec_instance ~bounds st uname tys targs !codes !producers with
+  let name = match (if in_region then None else spec_instance ~bounds st uname tys targs !codes !producers) with
     | Some cname -> entry cname
     | None -> Lazy.force name in
   last_instance := name;
@@ -3106,7 +3140,7 @@ and pat_test fc (t : ty) (p : tpat) (v : string) : string list * (string * var *
       | _ -> ([ Printf.sprintf "(%s) == (%s)" v x ], []))
   | TPVariant (_, _, i, ps) ->
       let vinfo, fs = List.nth (variants st t) i in
-      let tests = [ Printf.sprintf "%s == %d" (tag_of st t v) i ] in
+      let tests = [ variant_test st t i v ] in
       let sub = List.mapi (fun j (p, (_, ft)) -> pat_test fc ft p (variant_field st t vinfo j v)) (List.combine ps fs) in
       (tests @ List.concat_map fst sub, List.concat_map snd sub)
   | TPStruct (_, _, ps) ->
@@ -5195,6 +5229,16 @@ and each_callee st (u : string) : bool =
                && List.for_all (fun (v : var) -> not v.vcell) tf.fparams
   | None -> false
 
+(* the copy of a builder that makes its result in the caller's region *)
+and region_instance st (u : string) : string =
+  let cname = inst_name u [] ^ "__in" in
+  if not (Hashtbl.mem st.instances cname) then begin
+    Hashtbl.replace st.instances cname ();
+    Hashtbl.replace region_names cname ();
+    Queue.add (cname, u, []) st.queue
+  end;
+  cname
+
 (* the instance of a yielding function that is run through as a plain function *)
 and each_instance st (u : string) (tys : ty list) : string =
   let cname = inst_name u tys ^ "__each" in
@@ -5559,7 +5603,7 @@ and stmt_at fc (s : tstmt) =
        own_in fc a (TNamed ("__stack_array", [ elt ]));
        declare_var ~owned:false fc v a;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
-   | SLet (TPVar v, ({ e = XComp (body, comps); _ } as e)) when Escape.array_stays v && stacks_on () ->
+   | SLet (TPVar v, ({ e = XComp (body, comps); _ } as e)) when Escape.array_stays v && vs_on () ->
        (* a comprehension that stays is built on the value stack, which the end of the scope
           takes back to the mark *)
        let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
@@ -5572,6 +5616,36 @@ and stmt_at fc (s : tstmt) =
        own_in fc m (TNamed ("__vs_mark", []));
        own_in fc a (TNamed ("__stack_array", [ elt ]));
        declare_var ~owned:false fc v a;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SLet (TPVar v, ({ e = XCall _; _ } as e)) when Escape.region_let v && vs_on () ->
+       (* the result of a builder that stays is made in a region of the value stack, by the copy
+          of the builder that allocates there; the end of the scope takes the region back *)
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       region_next := Some e; region_taken := false;
+       let x = Fun.protect ~finally:(fun () -> region_next := None) (fun () -> expr fc e) in
+       let taken = !region_taken in
+       let c = tmp fc e.ty (if taken then x.c else own fc x e.ty) in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc m (TNamed ("__vs_mark", []));
+       (* a call written some other way made its result on the heap, and it is owned as usual *)
+       if taken then declare_var ~owned:false fc v c else declare_var fc v c;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SLet (TPVar v, ({ e = (XFStr _ | XBin (Add, _, _)) as x; _ } as e)) when Escape.string_stays v && vs_on () ->
+       (* a string that stays is joined on the value stack, as a view: the end of the scope takes
+          the space back, and a copy that is kept owns its own bytes *)
+       let ps = match x with XFStr ps -> ps | XBin (_, a, b) -> [ a; b ] | _ -> assert false in
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       let parts = fstr_parts fc ps in
+       let c = tmp fc e.ty (Printf.sprintf "stn_vs_str_concat_n(%d, (StnStr[]){ %s })" (List.length parts) (String.concat ", " parts)) in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc m (TNamed ("__vs_mark", []));
+       declare_var ~owned:false fc v c;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, e) when borrows_array_string fc v e ->
        let c = (expr fc e).c in
@@ -6579,6 +6653,10 @@ and compile_codes st cname uname tys =
 
 and compile_instance_of st cname uname tys =
   st.compiling := cname;
+  region_entry := Hashtbl.mem region_names cname;
+  Fun.protect ~finally:(fun () -> region_entry := false) (fun () -> compile_instance_body st cname uname tys)
+
+and compile_instance_body st cname uname tys =
   let tf = Hashtbl.find st.prog.fns uname in
   let sg = tf.fsig in
   let sub = List.combine (List.map fst sg.stparams) tys in
@@ -6624,7 +6702,7 @@ and compile_instance_of st cname uname tys =
   (* what verify.ml reads of a noalloc or inplace function, once its code is written *)
   let looped = ref false in   (* the function was generated as a destination-passing loop *)
   let record () =
-    if sg.smods <> [] || st.explain then begin
+    if (sg.smods <> [] || st.explain) && not !region_entry then begin
       let mine l = List.filter_map (fun (b', a, x, y, z) -> if b' == b then Some (a, x, y, z) else None) l in
       (* a function with type parameters is checked in each form the program uses, and named so *)
       let plain = if sg.sdisplay = "" then sg.sname else sg.sdisplay in
@@ -6651,7 +6729,7 @@ and compile_instance_of st cname uname tys =
       header;
   let body_start = Buffer.length b in
   (* the entry main calls this through, if it loops: the same parameters, hot, never inlined *)
-  if not (is_main || lend || yields || each) then begin
+  if not (is_main || lend || yields || each || !region_entry) then begin
     let entry = entry_name cname in
     let names = List.map (fun (v, _, _) -> var_name v) params in
     let args = String.concat ", " ((if can_fail then [ "_out"; "_err" ] else []) @ names) in
@@ -6821,7 +6899,7 @@ and compile_instance_of st cname uname tys =
     st.in_main := false;
     record ();
     Buffer.add_buffer st.funcs b
-  end else if (not can_fail) && List.for_all (fun ((v : var), m, _) -> m <> MMut && not v.vcell) params
+  end else if (not can_fail) && (not !region_entry) && List.for_all (fun ((v : var), m, _) -> m <> MMut && not v.vcell) params
             && dps_body fc cname params tf.fbody then begin
     looped := true;
     (* the body runs again on each turn, with the parameters the turn before gave it *)
@@ -6901,7 +6979,14 @@ and self_copies st cname header text =
             Buffer.add_string b (if i = header_at then name j else name ((j + 1) mod copies));
             i + k) 0 calls in
         Buffer.add_string b (String.sub text last (n - last));
-        Buffer.contents b in
+        let c = Buffer.contents b in
+        (* the copies after the first are written into the one that calls them: Clang otherwise
+           leaves a copy as a call when the function calls itself twice, as a walk of a tree does *)
+        if j = 0 then c else
+          let at = (let m = String.length c in let pre = "static inline " in let q = String.length pre in
+                    let rec go i = if i + q > m then -1 else if String.sub c i q = pre then i else go (i + 1) in go 0) in
+          if at < 0 then c else
+            String.sub c 0 at ^ "static inline __attribute__((always_inline)) " ^ String.sub c (at + 14) (String.length c - at - 14) in
       (* the function written already calls itself: it is replaced by the first copy *)
       Buffer.truncate st.funcs (Buffer.length st.funcs - n);
       Buffer.add_string st.funcs "#if defined(__clang__)\n";
@@ -7083,6 +7168,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   Escape.compute prog;
   Escape.compute_locals prog;
   Escape.compute_inlined prog;
+  Escape.compute_builders prog;
   Escape.compute_arrays prog;
   if not !u_inferring then begin
     (* which results are unique without being declared so: see u_inferred *)

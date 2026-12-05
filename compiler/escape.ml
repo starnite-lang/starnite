@@ -93,18 +93,39 @@ let callee_inert = function CFn _ | CBuiltin _ | CTrait _ -> true | CClosure _ -
    an array may have an element read, be looped over, be sliced (a slice is a copy), be compared,
    and be lent to a built-in that is lent everything it is given and gives back a value that
    holds nothing counted, such as its length: none of these can keep it. *)
+(* A name bound by a pattern of a match on a variable is a part of that variable's value: it is
+   tracked when the variable is, and its escape is the variable's. By the vid of the part. *)
+let parts_of : (int, var) Hashtbl.t = Hashtbl.create 64
+let rec root (v : var) = match Hashtbl.find_opt parts_of v.vid with Some p -> root p | None -> v
+
+let is_data (t : ty) = match repr t with TNamed _ -> true | _ -> false
+
+let rec pat_vars (p : tpat) : var list =
+  match p with
+  | TPVar v -> [ v ]
+  | TPWild | TPLit _ -> []
+  | TPVariant (_, _, _, ps) | TPStruct (_, _, ps) | TPTuple ps | TPArray (ps, _) -> List.concat_map pat_vars ps
+  | TPErrType (_, p) -> pat_vars p
+
 let rec walk tracked (e : texpr) : unit =
+  let tracked v = tracked (root v) in
   let w = walk tracked in
-  let lent (x : texpr) = match x.e with XVar v when tracked v && is_array v.vty -> () | _ -> w x in
+  let lent (x : texpr) = match x.e with XVar v when tracked v && (is_array v.vty || repr v.vty = TStr) -> () | _ -> w x in
   match e.e with
-  | XVar v -> if tracked v then raise (Escapes (v.vid, e.l))
+  | XVar v -> if tracked v then raise (Escapes ((root v).vid, e.l))
+  (* taking a value apart keeps nothing of it: what the arms bind is part of it, and judged so *)
+  | XMatch ({ e = XVar s; _ }, arms) when is_data s.vty ->
+      List.iter (fun (a : tarm) ->
+          List.iter (fun (p : var) -> if not (count_free p.vty) && not p.vmut && not p.vcell then Hashtbl.replace parts_of p.vid s) (pat_vars a.pat);
+          Option.iter w a.guard; w a.body) arms
   | XIndex (a, i) when is_array a.ty -> lent a; w i
   | XSlice (a, lo, hi) when is_array a.ty -> lent a; w lo; w hi
   | XBin (_, a, b) when count_free e.ty -> lent a; lent b
   | XCall (callee, targs, _) when callee_inert callee && cannot_hold_array e.ty && List.for_all (fun (ta : targ) -> ta.amode = MBorrow && inert ta.a.ty) targs ->
       List.iter (fun (ta : targ) -> lent ta.a) targs
   | XLit _ | XFnRef _ | XNone -> ()
-  | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
+  | XFStr es -> List.iter lent es      (* the parts are copied into the new string *)
+  | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
   | XCall (callee, targs, _) ->
       (match callee with
        | CClosure { e = XVar _; _ } -> ()             (* calling it *)
@@ -133,12 +154,12 @@ let rec walk tracked (e : texpr) : unit =
 
 and lambda tracked l (lam : lambda) =
   (* a closure that captures it may itself outlive the call *)
-  List.iter (fun (v : var) -> if tracked v then raise (Escapes (v.vid, l))) lam.lcaps;
+  List.iter (fun (v : var) -> if tracked (root v) then raise (Escapes ((root v).vid, l))) lam.lcaps;
   walk tracked lam.lbody
 
 and iter tracked = function
   | IRange (a, b) -> walk tracked a; walk tracked b
-  | IArray ({ e = XVar v; _ }, _) when tracked v && is_array v.vty -> ()
+  | IArray ({ e = XVar v; _ }, _) when tracked (root v) && is_array v.vty -> ()
   | IArray (a, _) -> walk tracked a
 
 and stmt tracked (s : tstmt) : unit =
@@ -146,7 +167,7 @@ and stmt tracked (s : tstmt) : unit =
   match s.st with
   | SLet (_, e) | SVar (_, e) | SExpr e | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
   | SAssign (p, e) ->
-      if tracked p.root then raise (Escapes (p.root.vid, s.sl));
+      if tracked (root p.root) then raise (Escapes ((root p.root).vid, s.sl));
       Option.iter w p.via;
       List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
       w e
@@ -159,7 +180,7 @@ let eligible (f : tfn) : bool array =
   let yields = List.mem "yield" f.fsig.smods in
   Array.of_list
     (List.map2
-       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ | TAny _ | TArray _ -> true | _ -> false))
+       (fun (m, _, _, _) (v : var) -> (not yields) && m = MBorrow && (match repr v.vty with TFn _ | TAny _ | TArray _ | TStr | TNamed _ -> true | _ -> false))
        f.fsig.sparams f.fparams)
 
 let compute (prog : tprog) : unit =
@@ -218,7 +239,7 @@ let compute (prog : tprog) : unit =
   (match first with
    | Some (fn, pn, l) ->
        raise (Syntax.Error ("E0332", l, Printf.sprintf
-         "'%s' is declared local in '%s', and this may keep it past the call: a local parameter can be called, have its methods called, or be passed to a parameter that is local or that the compiler can see stays; it cannot be returned, stored, bound to another name, captured, or handed over" pn fn))
+         "'%s' is declared local in '%s', and this may keep it past the call: a local parameter can be called, have its methods called, be read from (an element, a slice, a loop, a comparison, a match that takes it apart), or be passed to a parameter that is local or that the compiler can see stays; it cannot be returned, stored, bound to another name, captured, or handed over, and neither can a part of it" pn fn))
    | None -> ());
   (* what a trait's method promises, each impl of it must promise too: a call through the trait
      relies on it without knowing which impl runs *)
@@ -445,7 +466,91 @@ let small_literal (e : texpr) =
   | _ -> false
 
 let array_stays (v : var) = Hashtbl.mem stack_arrays v.vid
+
+(* A string joined from parts (an f-string, or `a + b`), bound by let to a name whose every use is
+   one of those [walk] allows, is joined on the value stack and is a view: the end of the scope
+   takes the space back. A view that is kept after all is copied where it is kept, so this is only
+   ever a question of speed. *)
+let stack_strings : (int, unit) Hashtbl.t = Hashtbl.create 64
+let string_stays (v : var) = Hashtbl.mem stack_strings v.vid
+
+let joined_string (e : texpr) =
+  match e.e, repr e.ty with
+  | XFStr (_ :: _ :: _), TStr -> true
+  | XBin (Add, _, _), TStr -> true
+  | _ -> false
 let literal_stays (e : texpr) = Hashtbl.mem stack_literals (e.l.file, e.l.line, e.l.col)
+
+(* ---------- allocator passing (section 10.4) ---------- *)
+
+(* A builder is a function whose every result is made fresh: a constructor whose fields hold
+   nothing counted or are made fresh too, or a call of a builder. Nothing the builder was given,
+   and nothing that lives on after it, can be inside such a result. A caller whose binding of a
+   builder's result stays calls a second copy of it, `name__in`, which makes the result in a region
+   of the value stack (section 10.3) that the caller's scope takes back whole: no count, no free,
+   one bump of a pointer for each cell. By the name of the function. *)
+let builders : (string, unit) Hashtbl.t = Hashtbl.create 16
+
+(* where, inside a builder, a cell of the result is made or a builder is called for a part of it;
+   by where it starts, and whether it is a call *)
+let region_sites : (string * int * int * bool, unit) Hashtbl.t = Hashtbl.create 64
+
+(* a let whose name is given a builder's result and stays: by the vid of the name *)
+let region_lets : (int, unit) Hashtbl.t = Hashtbl.create 16
+
+let is_builder (g : string) = Hashtbl.mem builders g
+let region_site (e : texpr) = Hashtbl.mem region_sites (e.l.file, e.l.line, e.l.col, (match e.e with XCall _ -> true | _ -> false))
+let region_let (v : var) = Hashtbl.mem region_lets v.vid
+
+let builder_call (e : texpr) =
+  match e.e with XCall (CFn (g, []), _, []) -> is_builder g | _ -> false
+
+let rec fresh (e : texpr) : bool =
+  match e.e with
+  | _ when repr e.ty = TNever -> true
+  | XVariant (_, _, _, es) -> List.for_all (fun (x : texpr) -> count_free x.ty || fresh x) es
+  | XCall _ -> builder_call e
+  | XIf (_, a, b) -> fresh a && fresh b
+  | XMatch (_, arms) -> List.for_all (fun (a : tarm) -> fresh a.body) arms
+  | XBlock (_, r) -> fresh r
+  | _ -> false
+
+(* the results a function gives back from a return statement *)
+let returned (body : texpr) : texpr list =
+  let found = ref [] in
+  each_expr (fun s -> match s.st with SReturn e -> found := e :: !found | _ -> ()) (fun _ -> ()) body;
+  !found
+
+let rec mark (e : texpr) : unit =
+  let key c = (e.l.file, e.l.line, e.l.col, c) in
+  match e.e with
+  | _ when repr e.ty = TNever -> ()
+  | XVariant (_, _, _, es) -> Hashtbl.replace region_sites (key false) (); List.iter (fun (x : texpr) -> if not (count_free x.ty) then mark x) es
+  | XCall _ -> Hashtbl.replace region_sites (key true) ()
+  | XIf (_, a, b) -> mark a; mark b
+  | XMatch (_, arms) -> List.iter (fun (a : tarm) -> mark a.body) arms
+  | XBlock (_, r) -> mark r
+  | _ -> ()
+
+let compute_builders (prog : tprog) : unit =
+  Hashtbl.reset builders;
+  Hashtbl.reset region_sites;
+  let candidate name (f : tfn) =
+    let sg = f.fsig in
+    sg.stparams = [] && sg.smods = [] && sg.slend = None && sg.seff.errs = [] && is_data sg.sret
+    && prog.main <> Some name
+    && List.for_all (fun (m, _, t, _) -> m <> MMut && (match repr t with TFn _ -> false | _ -> true)) sg.sparams in
+  Hashtbl.iter (fun name f -> if candidate name f then Hashtbl.replace builders name ()) prog.fns;
+  (* a function is taken down when one of its results is not fresh, until none is *)
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    Hashtbl.iter (fun name () ->
+        let f = Hashtbl.find prog.fns name in
+        if not (List.for_all fresh (f.fbody :: returned f.fbody)) then begin Hashtbl.remove builders name; changed := true end)
+      (Hashtbl.copy builders)
+  done;
+  Hashtbl.iter (fun name () -> let f = Hashtbl.find prog.fns name in List.iter mark (f.fbody :: returned f.fbody)) builders
 
 (* A comprehension of count-free elements: what it makes is built on the value stack of the
    runtime when it stays, and the space is taken back at the end of the binding's scope. *)
@@ -457,7 +562,7 @@ let compute_arrays_in (body : texpr) : unit =
   each_expr
     (fun s ->
       match s.st with
-      | SLet (TPVar v, x) when (small_literal x || region_comp x) && not v.vmut && not v.vcell -> found := v :: !found
+      | SLet (TPVar v, x) when (small_literal x || region_comp x || joined_string x || builder_call x) && not v.vmut && not v.vcell -> found := v :: !found
       | _ -> ())
     (fun e ->
       match e.e with
@@ -474,10 +579,15 @@ let compute_arrays_in (body : texpr) : unit =
     (try walk (fun v -> Hashtbl.mem live v.vid) body
      with Escapes (vid, _) -> Hashtbl.remove live vid; again := true)
   done;
-  Hashtbl.iter (fun vid () -> Hashtbl.replace stack_arrays vid ()) live
+  List.iter (fun (v : var) ->
+      if Hashtbl.mem live v.vid then
+        Hashtbl.replace (if repr v.vty = TStr then stack_strings else if is_data v.vty then region_lets else stack_arrays) v.vid ()) !found
 
 let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset stack_arrays;
   Hashtbl.reset stack_literals;
+  Hashtbl.reset stack_strings;
+  Hashtbl.reset region_lets;
   Hashtbl.iter (fun _ (f : tfn) -> if not (List.mem "yield" f.fsig.smods) then compute_arrays_in f.fbody) prog.fns;
   List.iter (fun (_, body, _, _, where) -> List.iter compute_arrays_in (body :: Option.to_list where)) prog.tests
+

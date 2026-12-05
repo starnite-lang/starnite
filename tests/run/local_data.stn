@@ -1,0 +1,30 @@
+# `local` on an array, a string, and a value of a data type (section 10.5): the body is checked to
+# keep nothing of the parameter, nor of a part of it that a match took apart.
+
+type Tree = Leaf | Node(Tree, Int, Tree)
+
+fn size(t: local Tree) -> Int:
+    match t:
+        Leaf -> 0
+        Node(l, _, r) -> size(l) + 1 + size(r)
+
+fn total(xs: local Array[Int]) -> Int:
+    var s = 0
+    for x in xs:
+        s += x
+    s + xs[0] + len(xs[1..len(xs)])
+
+fn shout(s: local Str) -> Int:
+    var extra = 0
+    if s.starts_with("a"):
+        extra = 1
+    len(s) + extra
+
+fn make(n: Int) -> Tree:
+    if n == 0:
+        return Leaf
+    Node(make(n - 1), n, Leaf)
+
+fn main() ! io:
+    let t = make(5)
+    print(f"{size(t)} {total([4, 5, 6])} {shout(f"a{size(t)}b")}")

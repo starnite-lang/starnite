@@ -1,0 +1,28 @@
+# Strings joined from parts that stay are joined on the value stack (section 10.2); one that is
+# kept is copied where it is kept, so the program cannot tell the difference.
+
+fn shout(s: Str) -> Int:
+    len(s) * 2
+
+fn keep(s: Str) -> Str:
+    s
+
+fn main():
+    let base = "a prefix long enough to be on the heap"
+    var kept: Array[Str] = []
+    var counts: Map[Str, Int] = {}
+    var total = 0
+    for i in 0..5:
+        let s = f"{base}/{i}"
+        total += shout(s)
+        if s.ends_with("3"):
+            kept.push(s)               # kept: a copy
+        let t = base + "!" + f"{i}"
+        counts[t] += 1                 # kept as a key
+        let u = f"{t} and {s}"
+        print(f"{len(u)} {u.starts_with(base)}")
+    let last = f"{base}#{total}"
+    let k = keep(last)
+    print(f"{total} {kept} {len(counts)}")
+    print(k)
+    print(f"{last == k}")
