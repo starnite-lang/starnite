@@ -1629,6 +1629,30 @@ let rec expr fc (e : texpr) : r =
 
 (* The fields of a value being built, made in order: each is owned by the frame until all are
    made, so that one that fails releases those made before it; the value takes them over. *)
+(* [ar], the array [a], is read as borrowed and used after [later] is evaluated (section 4.4: left to
+   right). When [later] may replace the variable [a] is read from, through a mut argument or an
+   assignment, the array as it was is held with a count of its own, released with the frame. A
+   variable [later] does not name, and that no closure or cell shares, cannot change meanwhile. *)
+and hold_source fc (a : texpr) (ar : r) (later : texpr) : string =
+  let av = borrow fc ar a.ty in
+  if ar.owned || not (may_replace fc a later) then av
+  else begin
+    let h = tmp fc a.ty (dup_expr fc.st (ts fc a.ty) av) in
+    own_in fc h a.ty;
+    h
+  end
+
+and may_replace fc (a : texpr) (later : texpr) : bool =
+  let rec root (x : texpr) = match x.e with
+    | XVar v -> Some v
+    | XField (b, _, _) | XTupleGet (b, _) | XIndex (b, _) -> root b
+    | _ -> None in
+  let named v = let r = ref false in iter_vars (fun w -> if w.vid = v.vid then r := true) later; !r in
+  if writes_nothing later || not (rc fc a.ty) then false
+  else match root a with
+    | Some v -> v.vcell || v.vcaptured || named v
+    | None -> true
+
 and parts fc (es : texpr list) : string list =
   let home = List.hd fc.frames in
   let vs = List.map (fun (x : texpr) ->
@@ -1686,14 +1710,15 @@ and expr_at fc (e : texpr) : r =
       let iv = tmp fc (TInt IInt) (expr fc i).c in
       { c = Printf.sprintf "%s[%s]" d (array_index fc v i iv n e.l); owned = false }
   | XIndex (a, i) ->
-      let av = borrow fc (expr fc a) a.ty in
+      let av = hold_source fc a (expr fc a) i in
       let iv = (expr fc i).c in
       let iv = tmp fc (TInt IInt) iv in
       { c = Printf.sprintf "((%s*)(%s)->data)[stn_index(%s, stn_len(%s), %s)]" (ct fc t) av iv av (loc_args e.l); owned = false }
   | XSlice (a, lo, hi) ->
-      let av = borrow fc (expr fc a) a.ty in
+      let later = { lo with e = XTuple [ lo; hi ] } in
+      let ar = expr fc a in
       (* a string is read by address: it is settled before its bounds, which may assign it *)
-      let av = if repr (ts fc a.ty) = TStr then hold_str fc av { lo with e = XTuple [ lo; hi ] } else av in
+      let av = if repr (ts fc a.ty) = TStr then hold_str fc (borrow fc ar a.ty) later else hold_source fc a ar later in
       let lov = tmp fc (TInt IInt) (expr fc lo).c in
       let hiv = tmp fc (TInt IInt) (expr fc hi).c in
       (match repr (ts fc a.ty) with
@@ -2390,18 +2415,23 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
   if sg.slend <> None then begin
     (* every parameter it can lend from is passed by address, so the place outlives
        the call; the pointer is good for the rest of the caller's statement *)
+    let rec after = function [] -> [] | _ :: rest -> rest :: after rest in
     let avs =
       arg_strings fc
         (List.map2
-           (fun (m, _) ta ->
+           (fun ((m, _), later) ta ->
+             (* a borrowed place a later argument may replace is held as it is now *)
+             let later = { ta.a with e = XTuple (List.map (fun (x : targ) -> x.a) later) } in
              match m with
              | MMut -> let finish = place_deferred_of_expr fc ta.a in hold_busy fc ta.a; `Addr (finish, ts fc ta.a.ty)
              | MTake -> `Arg (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty))
              | MBorrow -> (
                  match to_place fc ta.a with
-                 | Some p -> `Addr (place_deferred ~write:false fc p, ts fc ta.a.ty)
+                 | Some p when not (may_replace fc ta.a later) ->
+                     `Addr (place_deferred ~write:false fc p, ts fc ta.a.ty)
+                 | Some _ -> `Arg ("&" ^ hold_source fc ta.a (expr fc ta.a) later)
                  | None -> `Arg ("&" ^ tmp fc ta.a.ty (borrow fc (expr fc ta.a) ta.a.ty))))
-           ps targs)
+           (List.combine ps (after targs)) targs)
     in
     let p = fresh st "_lp" in
     line fc "%s* %s = %s(%s);" (ct fc t) p (Lazy.force name) (String.concat ", " avs);
@@ -5832,8 +5862,13 @@ and stmt_at fc (s : tstmt) =
          let c = cell_ptr fc p.root in
          line fc "if (%s->busy) stn_trap(\"shared cell busy\", %s, \"a shared cell was assigned while it was lent out\");" c (loc_args s.sl)
        end;
+       (* owned while the place is found, whose index may fail; the place then takes it over *)
+       let home = List.hd fc.frames in
+       let counted = rc fc p.pty in
+       if counted then home.owned <- (nv, ts fc p.pty) :: home.owned;
        let lv = place_lvalue fc p in
-       if rc fc p.pty then line fc "%s" (drop_stmt st (ts fc p.pty) lv);
+       if counted then home.owned <- List.filter (fun (n, _) -> n <> nv) home.owned;
+       if counted then line fc "%s" (drop_stmt st (ts fc p.pty) lv);
        line fc "%s = %s;" lv nv;
        if boxy st (ts fc e.ty) then begin
          let fresh = u_is_fresh fc e in
