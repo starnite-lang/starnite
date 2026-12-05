@@ -1,0 +1,36 @@
+# An array lent to a function that can fail with an error holding it leaves through the error:
+# it cannot be kept on the value stack of the function that made it.
+type Bad* = Payload(xs: Array[Int])
+fn raise_array(xs: Array[Int]) -> Int ! Bad:
+    fail(Payload(xs))
+fn produce() -> Int ! Bad:
+    let xs = [i for i in 0..10]
+    raise_array(xs)
+fn produce_lit() -> Int ! Bad:
+    let xs = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    raise_array(xs)
+
+# an error that holds no array cannot keep it
+type Small* = Oops(code: Int)
+fn first(xs: Array[Int]) -> Int ! Small:
+    if len(xs) == 0:
+        fail(Oops(1))
+    xs[0]
+fn small() -> Int ! Small:
+    let xs = [i * 2 for i in 1..10]
+    first(xs)
+
+fn main():
+    match try produce():
+        Ok(n) -> print(f"ok {n}")
+        Err(Payload(xs)) ->
+            let overwrite = [100 + i for i in 0..10]
+            print(f"{len(overwrite)} {xs}")
+    match try produce_lit():
+        Ok(n) -> print(f"ok {n}")
+        Err(Payload(xs)) ->
+            let overwrite = [100 + i for i in 0..10]
+            print(f"{len(overwrite)} {xs}")
+    match try small():
+        Ok(n) -> print(f"ok {n}")
+        Err(Oops(c)) -> print(f"err {c}")

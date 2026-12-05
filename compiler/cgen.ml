@@ -2440,6 +2440,25 @@ and spec_instance ?(bounds = []) st uname tys (targs : targ list) (codes : (int 
       match code with
       | Some c when not pv.vcell && not pv.vmut && ta.amode <> MMut && calls_param tf pv -> [ (i, c) ]
       | _ -> []) (List.combine tf.fparams targs)) in
+  (* A call that the function reaches from an instance of itself written for known closures, by
+     recursion direct or through others: a closure written in that instance has code of its own,
+     and an instance for it would write a closure with code of its own again, without end. Such a
+     call is given an instance only for the closures that instance was written for, as when it
+     passes its own parameter on; any others are called through their value. *)
+  let known =
+    if known = [] then known else begin
+      let rec mine from depth acc =
+        if depth > 10_000 then acc else
+        let acc = match Hashtbl.find_opt spec_codes from, Hashtbl.find_opt st.asked_by from with
+          | Some k, Some (u, _, _) when u = uname -> k :: acc
+          | _ -> acc in
+        match Hashtbl.find_opt st.asked_by from with
+        | Some (_, _, parent) when parent <> from -> mine parent (depth + 1) acc
+        | _ -> acc in
+      match mine !(st.compiling) 0 [] with
+      | [] -> known
+      | ks -> if List.mem known ks then known else []
+    end in
   (* A function that yields and reads an iterator it is given, given one made at the call by
      another function that yields: an instance of its own asks that one for its values by name,
      once it has checked the iterator is still that one (stn_iter_next_as), which holds whatever
