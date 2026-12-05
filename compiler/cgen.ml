@@ -787,6 +787,18 @@ let tag_of st t e =
   | LInline -> Printf.sprintf "(%s).tag" e
   | LBoxed -> Printf.sprintf "(((uintptr_t)(%s) & 1) ? (int)((uintptr_t)(%s) >> 1) : (int)(%s)->h.tag)" e e e
 
+(* Whether e is variant i. A boxed variant without fields is the number (i << 1) | 1, so it is one
+   comparison; one with fields is a pointer, and its tag is read only when another variant has
+   fields too. *)
+let variant_test st t i e =
+  match layout st t with
+  | LInline -> Printf.sprintf "(%s).tag == %d" e i
+  | LBoxed ->
+      let vs = variants st t in
+      if snd (List.nth vs i) = [] then Printf.sprintf "((uintptr_t)(%s) == (uintptr_t)%d)" e ((i lsl 1) lor 1)
+      else if List.length (List.filter (fun (_, fs) -> fs <> []) vs) = 1 then Printf.sprintf "(((uintptr_t)(%s) & 1) == 0)" e
+      else Printf.sprintf "(((uintptr_t)(%s) & 1) == 0 && (%s)->h.tag == %d)" e e i
+
 let variant_field st t (v : variant_info) i e =
   match layout st t with
   | LInline -> Printf.sprintf "(%s).u.%s.f%d" e (c_ident v.vname_) i
@@ -3128,7 +3140,7 @@ and pat_test fc (t : ty) (p : tpat) (v : string) : string list * (string * var *
       | _ -> ([ Printf.sprintf "(%s) == (%s)" v x ], []))
   | TPVariant (_, _, i, ps) ->
       let vinfo, fs = List.nth (variants st t) i in
-      let tests = [ Printf.sprintf "%s == %d" (tag_of st t v) i ] in
+      let tests = [ variant_test st t i v ] in
       let sub = List.mapi (fun j (p, (_, ft)) -> pat_test fc ft p (variant_field st t vinfo j v)) (List.combine ps fs) in
       (tests @ List.concat_map fst sub, List.concat_map snd sub)
   | TPStruct (_, _, ps) ->
@@ -6967,7 +6979,14 @@ and self_copies st cname header text =
             Buffer.add_string b (if i = header_at then name j else name ((j + 1) mod copies));
             i + k) 0 calls in
         Buffer.add_string b (String.sub text last (n - last));
-        Buffer.contents b in
+        let c = Buffer.contents b in
+        (* the copies after the first are written into the one that calls them: Clang otherwise
+           leaves a copy as a call when the function calls itself twice, as a walk of a tree does *)
+        if j = 0 then c else
+          let at = (let m = String.length c in let pre = "static inline " in let q = String.length pre in
+                    let rec go i = if i + q > m then -1 else if String.sub c i q = pre then i else go (i + 1) in go 0) in
+          if at < 0 then c else
+            String.sub c 0 at ^ "static inline __attribute__((always_inline)) " ^ String.sub c (at + 14) (String.length c - at - 14) in
       (* the function written already calls itself: it is replaced by the first copy *)
       Buffer.truncate st.funcs (Buffer.length st.funcs - n);
       Buffer.add_string st.funcs "#if defined(__clang__)\n";
