@@ -1,0 +1,8 @@
+7.875918457609263 1465800
+4500000001500000004 9
+[10, 12, 14]
+0
+1537228672809129301
+trap: integer overflow at tests/run/natural_bounds.stn:11:7
+the result does not fit its type
+exit 2

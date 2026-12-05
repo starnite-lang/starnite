@@ -1,0 +1,60 @@
+# Arrays that stay are built in the frame (section 10.2); those that may be kept are not.
+# tests/stack.sh builds this again with everything on the heap and compares.
+
+fn total(xs: Array[Int]) -> Int:
+    var t = 0
+    for x in xs:
+        t += x
+    t
+
+fn middle(xs: Array[Int]) -> Int:
+    xs[len(xs) / 2]
+
+fn passes_on(xs: Array[Int]) -> Int:
+    total(xs) + middle(xs)
+
+fn keeps(xs: Array[Int]) -> Array[Int]:
+    xs
+
+fn stores(xs: Array[Int], mut into: Array[Array[Int]]):
+    into.push(xs)
+
+fn pairs() -> Int:
+    let ps = [(1, true), (3, false), (5, true)]
+    var n = 0
+    for (a, b) in ps:
+        if b:
+            n += a
+    n
+
+fn main() ! io:
+    var s = 0
+    for i in 0..1000:
+        let p = [i, i + 1, i + 2]
+        s += total(p) + p[1] + len(p) + passes_on(p)
+        s += total([i, 2 * i]) + middle([1, 2, 3])
+        let q = [i, 7]
+        if q == [i, 7]:
+            s += 1
+        let r = p[1..3]
+        s += total(r)
+    print(f"{s}")
+
+    # kept: returned, stored, captured, bound to another name
+    var kept: Array[Array[Int]] = []
+    for i in 0..3:
+        let a = [i, i]
+        let b = keeps(a)
+        kept.push(b)
+        let c = [i * 10]
+        stores(c, mut kept)
+        let d = [i, 100]
+        let f = fn(): d[1] + i
+        kept.push([f()])
+        let e = [5, i]
+        let g = e
+        kept.push(g)
+    print(f"{kept}")
+    print(f"{pairs()}")
+    let shown = [1, 2, 3]
+    print(f"{shown} {len(shown)}")

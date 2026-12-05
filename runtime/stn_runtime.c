@@ -47,7 +47,9 @@ static void* stn_sys_realloc(void* p, size_t n) { stn_release_resume(); STN_COUN
    single-threaded, so the lists are plain globals; milestone 6 makes them per thread. */
 #define STN_CLASSES 64
 typedef struct stn_free_node { struct stn_free_node* next; } stn_free_node;
-static stn_free_node* stn_free_lists[STN_CLASSES + 1];
+/* at the start of a line of the cache, so that where the lists fall does not move with the
+   globals declared before them, and a measurement does not change with an unrelated global */
+static _Alignas(64) stn_free_node* stn_free_lists[STN_CLASSES + 1];
 
 void* stn_alloc(size_t size) {
     stn_header* h;
@@ -811,7 +813,7 @@ int64_t stn_array_bsearch_i64(const StnArray* a, int64_t x) {
         size_t next = (size - half) / 2;
         __builtin_prefetch(base + next);
         __builtin_prefetch(base + half + next);
-        base = x < base[half] ? base : base + half;
+        base = STN_UNPREDICTABLE(x < base[half]) ? base : base + half;
         size -= half;
     }
     return *base == x ? (int64_t)(base - d) : -1;
@@ -2914,3 +2916,113 @@ void stn_runtime_exit(int status) {
    at the end of the file so that adding them moved no other function. */
 StnArray* stn_array_clone(StnArray* a) { return stn_array_copy(a, a->len > 0 ? a->len : 1); }
 StnMap* stn_map_clone(StnMap* m) { stn_dup(m); stn_map_copy_for_write(&m); return m; }
+
+/* ---- the value stack (stn_runtime.h) ---- */
+stn_vstack stn_vs;
+static stn_vblock* stn_vs_spare;   /* the block last left, kept to use next */
+#define STN_VS_BLOCK ((size_t)64 * 1024 - sizeof(stn_vblock))
+
+void* stn_vs_alloc_slow(size_t n) {
+    stn_vblock* b;
+    if (stn_vs_spare && stn_vs_spare->size >= n) { b = stn_vs_spare; stn_vs_spare = NULL; }
+    else {
+        size_t size = n > STN_VS_BLOCK ? n : STN_VS_BLOCK;
+        if (n > (size_t)STN_MAX_ALLOC) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+        b = (stn_vblock*)malloc(sizeof(stn_vblock) + size);
+        if (!b) stn_trap("out of memory", "<runtime>", 0, 0, "");
+        b->size = size;
+    }
+    b->prev = stn_vs.blk;
+    stn_vs.blk = b;
+    stn_vs.top = b->data + n;
+    stn_vs.end = b->data + b->size;
+    return b->data;
+}
+
+void stn_vs_unwind(stn_vmark m) {
+    while (stn_vs.blk != m.blk) {
+        stn_vblock* b = stn_vs.blk;
+        stn_vs.blk = b->prev;
+        /* one block of the usual size is kept; a larger one, made for one large value, is not */
+        if (!stn_vs_spare && b->size == STN_VS_BLOCK) stn_vs_spare = b; else free(b);
+    }
+    stn_vs.top = m.top;
+    stn_vs.end = stn_vs.blk ? stn_vs.blk->data + stn_vs.blk->size : NULL;
+}
+
+StnArray* stn_vs_array_new(const StnElemOps* ops, int64_t cap) {
+    if (cap < 0 || cap > STN_MAX_ALLOC || (uint64_t)cap > (uint64_t)STN_MAX_ALLOC / (ops->size ? ops->size : 1))
+        stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    StnArray* a = (StnArray*)stn_vs_alloc(STN_VS_ROUND(sizeof(StnArray) + (size_t)cap * ops->size));
+#ifdef STN_DEBUG
+    a->h = (stn_header){ .rc = 1, .flags = 0 };
+#else
+    a->h = (stn_header){ .rc = 1, .flags = STN_NOCOUNT };
+#endif
+    a->len = 0; a->cap = cap; a->ops = ops;
+    return a;
+}
+
+void stn_vs_array_grow(StnArray** pa) {
+    StnArray* a = *pa;
+    size_t sz = a->ops->size;
+    int64_t cap = a->cap < 4 ? 8 : a->cap * 2;
+    if (cap > STN_MAX_ALLOC || (uint64_t)cap > (uint64_t)STN_MAX_ALLOC / (sz ? sz : 1))
+        stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    size_t old = STN_VS_ROUND(sizeof(StnArray) + (size_t)a->cap * sz);
+    size_t need = STN_VS_ROUND(sizeof(StnArray) + (size_t)cap * sz);
+    if ((char*)a + old == stn_vs.top && (size_t)(stn_vs.end - (char*)a) >= need) {
+        stn_vs.top = (char*)a + need;
+        a->cap = cap;
+        return;
+    }
+    StnArray* b = (StnArray*)stn_vs_alloc(need);
+    memcpy(b, a, sizeof(StnArray) + (size_t)a->len * sz);
+    b->cap = cap;
+    *pa = b;
+}
+
+StnStr stn_vs_str_concat_n(int n, StnStr* parts) {
+    int64_t total = 0;
+    for (int i = 0; i < n; i++) total += stn_str_len(parts[i]);
+    if (total <= STN_STR_INLINE_MAX) return stn_str_concat_n(n, parts);
+    if ((uint64_t)total > STN_STR_LIMIT) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    char* d = (char*)stn_vs_alloc(STN_VS_ROUND((size_t)total + 1));
+    int64_t at = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t k;
+        const char* pd = stn_str_span(&parts[i], &k);
+        memcpy(d + at, pd, (size_t)k);
+        at += k;
+    }
+    d[total] = 0;
+    StnStr s;
+    s.ptr = d;
+    s.w1 = (uint64_t)total | STN_STR_HEAP_BIT | STN_STR_VIEW_BIT;
+    return s;
+}
+
+/* ---- iterators that hand on (section 10.6) ---- */
+
+static uint8_t stn_iter_spent(StnIter* it, void* out) { (void)it; (void)out; return 0; }
+
+uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out) {
+    for (;;) {
+        if (r == 1) return 1;
+        /* a failure anywhere down the line is the failure of the one that was asked, and ends it;
+           those in between stay as they stopped, and are released with it by their states */
+        if (__builtin_expect(r == 3, 0)) { root->active = NULL; root->resume = stn_iter_spent; return 3; }
+        if (r == 0) {
+            if (a == root) return 0;
+            root->active = a->parent == root ? NULL : a->parent;
+        } else {
+            /* a handed on to another: the innermost one that one was itself waiting on, if any */
+            StnIter* c = a->delegate;
+            c->parent = a;
+            while (c->active) { StnIter* inner = c->active; c->active = NULL; c = inner; }
+            root->active = c;
+        }
+        a = root->active ? root->active : root;
+        r = a->resume(a, out);
+    }
+}

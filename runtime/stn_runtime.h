@@ -26,6 +26,80 @@ typedef struct stn_header {
 _Static_assert(sizeof(stn_header) == 8 && offsetof(stn_header, rc) == 0 && offsetof(stn_header, flags) == 6,
                "stn_unique's mask assumes this layout of the header");
 
+/* A test whose outcome follows no pattern, to be computed without a branch: clang otherwise turns
+   a choice inside a loop into a branch, guessed wrong half the time (GCC keeps the choice). */
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_unpredictable)
+#    define STN_UNPREDICTABLE(c) __builtin_unpredictable(c)
+#  endif
+#endif
+#ifndef STN_UNPREDICTABLE
+#  define STN_UNPREDICTABLE(c) (c)
+#endif
+
+/* whether x is a multiple of a divisor the compiler made p, a, k and q for (cgen's divisibility) */
+static inline int stn_divides(uint64_t x, uint64_t p, uint64_t a, unsigned k, uint64_t q) {
+    uint64_t t = x * p + a;
+    return ((t >> k) | (t << ((64 - k) & 63))) <= q;
+}
+
+/* the same for a value known to fit in 32 bits and not to be negative, d being the divisor: GCC
+   makes the multiply of a remainder of this kind itself, and arranges the loop around it better
+   when it is left to */
+static inline int stn_divides32(uint32_t x, uint32_t d, uint32_t p, unsigned k, uint32_t q) {
+#if defined(__clang__)
+    uint32_t t = x * p;
+    (void)d;
+    return ((t >> k) | (t << ((32 - k) & 31))) <= q;
+#else
+    (void)p; (void)k; (void)q;
+    return x % d == 0;
+#endif
+}
+
+/* The next of the residues i * stride % m that a loop storing through them steps along: r + step
+   or r - cutoff (cutoff = m - step), whichever is smaller unsigned. GCC selects with cmovbe between
+   the two candidates; clang turns the same selection into cmovb, which in a loop of scattered
+   stores measured about a third slower here (bench/priority, array_index_write), so clang on x86-64
+   is given gcc's instruction. */
+static inline uint64_t stn_residue_next(uint64_t r, uint64_t step, uint64_t cutoff) {
+#if defined(__clang__) && defined(__x86_64__)
+    uint64_t up = r + step, down = r - cutoff;
+    __asm__("cmpq %[down], %[up]\n\tcmovbeq %[up], %[down]" : [down] "+r"(down) : [up] "r"(up) : "cc");
+    return down;
+#else
+    return r - cutoff < r + step ? r - cutoff : r + step;
+#endif
+}
+
+/* x / d and x % d for a literal d >= 3 that is not a power of two, m, s and add being the signed
+   multiplier cgen made for it (cgen's signed_magic) and um, us the unsigned one for dividends below
+   2^63 (cgen's unsigned_magic). GCC is left to divide. Clang, given a value it knows not to be
+   negative, divides it as unsigned, by a longer sequence for divisors such as 7, and for a signed
+   value reassociates the correction into a longer chain; a non-negative x, the usual case, takes
+   the unsigned multiplier, which needs no correction. */
+static inline int64_t stn_div_magic(int64_t x, int64_t d, int64_t m, int s, int add, uint64_t um, int us) {
+#if defined(__clang__) && defined(__SIZEOF_INT128__)
+    (void)d;
+    if (__builtin_expect(x >= 0, 1))
+        return (int64_t)((uint64_t)(((unsigned __int128)(uint64_t)x * um) >> 64) >> us);
+    int64_t q = (int64_t)(((__int128)x * m) >> 64);
+    if (add) q += x;
+    return (q >> s) - (x >> 63);
+#else
+    (void)m; (void)s; (void)add; (void)um; (void)us;
+    return x / d;
+#endif
+}
+static inline int64_t stn_rem_magic(int64_t x, int64_t d, int64_t m, int s, int add, uint64_t um, int us) {
+#if defined(__clang__) && defined(__SIZEOF_INT128__)
+    return (int64_t)((uint64_t)x - (uint64_t)stn_div_magic(x, d, m, s, add, um, us) * (uint64_t)d);
+#else
+    (void)m; (void)s; (void)add; (void)um; (void)us;
+    return x % d;
+#endif
+}
+
 #define STN_NOCOUNT 1
 #define STN_ATOMIC  2
 
@@ -463,6 +537,50 @@ void      stn_array_push_slow8(StnArray** a, uint64_t word);
         else { T stn_value_ = (v); stn_array_push_slow(stn_slot_, &stn_value_); }   \
     } while (0)
 
+/* ---- the value stack: values that do not outlive a scope (milestone 3) ----
+   A value the compiler shows does not outlive the scope that makes it, and that holds no counted
+   value, is put here rather than in a buffer of its own: a bump of a pointer, and nothing to free
+   one by one. The scope takes a mark before the value is made and goes back to it at its end,
+   so the space is used again by the next turn of a loop and the stack is no larger than the
+   values live at once. It is a chain of blocks; going back past a block keeps one block to use
+   next, so a scope that crosses the end of a block does not allocate each time. Single-threaded,
+   like the free lists, until milestone 6. */
+typedef struct stn_vblock { struct stn_vblock* prev; size_t size; _Alignas(16) char data[]; } stn_vblock;
+typedef struct stn_vstack { char* top; char* end; stn_vblock* blk; } stn_vstack;
+typedef struct stn_vmark { char* top; stn_vblock* blk; } stn_vmark;
+extern stn_vstack stn_vs;
+void* stn_vs_alloc_slow(size_t n);
+void  stn_vs_unwind(stn_vmark m);
+static inline __attribute__((always_inline)) stn_vmark stn_vs_mark(void) { return (stn_vmark){ stn_vs.top, stn_vs.blk }; }
+static inline __attribute__((always_inline)) void stn_vs_release(stn_vmark m) {
+    if (__builtin_expect(m.blk == stn_vs.blk, 1)) stn_vs.top = m.top; else stn_vs_unwind(m);
+}
+/* n is a multiple of 16 */
+static inline __attribute__((always_inline)) void* stn_vs_alloc(size_t n) {
+    if (__builtin_expect((size_t)(stn_vs.end - stn_vs.top) >= n, 1)) { void* p = stn_vs.top; stn_vs.top += n; return p; }
+    return stn_vs_alloc_slow(n);
+}
+#define STN_VS_ROUND(n) (((size_t)(n) + 15) & ~(size_t)15)
+/* An array on the value stack, with room for cap elements: not counted, so nothing frees it but
+   the mark of its scope. A debug build counts it, to check at that mark that nothing kept it. */
+StnArray* stn_vs_array_new(const StnElemOps* ops, int64_t cap);
+/* twice the room: in place when the array is the last thing on the stack and its block has room */
+void stn_vs_array_grow(StnArray** pa);
+#define STN_VS_PUSH(pa, T, v) do {                                                    \
+        StnArray* stn_va_ = *(pa);                                                    \
+        if (__builtin_expect(stn_va_->len < stn_va_->cap, 1))                         \
+            ((T*)stn_va_->data)[stn_va_->len++] = (v);                                \
+        else { T stn_vv_ = (v); stn_vs_array_grow(pa); stn_va_ = *(pa);               \
+               ((T*)stn_va_->data)[stn_va_->len++] = stn_vv_; }                       \
+    } while (0)
+/* The parts joined, as a view of bytes on the value stack (or inline, when short): a view is not
+   counted, and duplicating it copies its bytes, so a copy that is kept owns its own. */
+StnStr stn_vs_str_concat_n(int n, StnStr* parts);   /* borrows parts */
+
+/* The room a comprehension starts with when its source says how many elements are coming: all of
+   them, up to a bound past which it grows by doubling. */
+static inline int64_t stn_comp_room(uint64_t n) { return n > 65536 ? 65536 : (int64_t)n; }
+
 /* takes the element; constant time on average, since capacity doubles */
 static inline void stn_array_push(StnArray** pa, const void* elem) {
     StnArray* a = *pa;
@@ -546,31 +664,33 @@ typedef struct StnIter {
     struct StnIter* active;
     struct StnIter* parent;
     struct StnIter* delegate;
-    uint8_t failed;       /* a value was asked for and the function failed: it has no more */
 } StnIter;
 
 
-/* the next value of an iterator: 1 with it in *out, or 0 when there are no more */
+/* what is left of stn_iter_next once the one asked has not simply given a value */
+uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out);
+
+/* the next value of an iterator: 1 with it in *out, or 0 when there are no more. An iterator that
+   failed has its resume replaced by one that answers 0, so the usual way through is one call and
+   one test. */
 static inline uint8_t stn_iter_next(StnIter* root, void* out) {
-    if (__builtin_expect(root->failed, 0)) return 0;
-    for (;;) {
-        StnIter* a = root->active ? root->active : root;
-        uint8_t r = a->resume(a, out);
-        if (r == 1) return 1;
-        /* a failure anywhere down the line is the failure of the one that was asked, and ends it;
-           those in between stay as they stopped, and are released with it */
-        if (__builtin_expect(r == 3, 0)) { root->failed = 1; return 3; }
-        if (r == 0) {
-            if (a == root) return 0;
-            root->active = a->parent == root ? NULL : a->parent;
-            continue;
-        }
-        /* a handed on to another: the innermost one that one was itself waiting on, if any */
-        StnIter* c = a->delegate;
-        c->parent = a;
-        while (c->active) { StnIter* inner = c->active; c->active = NULL; c = inner; }
-        root->active = c;
+    StnIter* a = root->active ? root->active : root;
+    uint8_t r = a->resume(a, out);
+    if (__builtin_expect(r == 1, 1)) return 1;
+    return stn_iter_next_slow(root, a, r, out);
+}
+
+/* stn_iter_next for an iterator that is likely of one instance, whose resume and step are given:
+   when it is, and is not handing on to another, the step is called by name, which the C compiler
+   can write in place; the iterator it is otherwise asked through its pointer, as usual. */
+static inline uint8_t stn_iter_next_as(StnIter* root, void* out, uint8_t (*resume)(StnIter*, void*),
+                                       uint8_t (*step)(StnIter*, void*)) {
+    if (__builtin_expect(root->active == NULL && root->resume == resume, 1)) {
+        uint8_t r = step(root, out);
+        if (__builtin_expect(r == 1, 1)) return 1;
+        return stn_iter_next_slow(root, root, r, out);
     }
+    return stn_iter_next(root, out);
 }
 
 /* an iterator that was moved out of its variable leaves an odd pointer there, which is not read */
@@ -969,6 +1089,14 @@ static inline void* stn_map_find_i64(const StnMap* m, uint64_t key) {
     }
 }
 
+/* stn_str_eq for two strings whose words differ, kept out of line: a lookup loop that inlined the
+   comparison of the bytes would keep its own values on the stack around the call into libc */
+__attribute__((noinline)) static int stn_str_eq_apart(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+    StnStr a, b;
+    a.w0 = a0; a.w1 = a1; b.w0 = b0; b.w1 = b1;
+    return stn_str_eq(a, b);
+}
+
 /* stn_map_find for a table whose keys are Str (STN_KEY_STR), inline. An inline key, or the very
    string the table holds, is compared as two words. */
 static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
@@ -978,7 +1106,12 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
     uint64_t mask = ((uint64_t)1 << m->ilog) - 1, pos = (w >> 7) & mask, step = 0;
     int64_t cap = m->cap;
     unsigned width = cap <= 256 ? 1 : cap <= 65536 ? 2 : cap <= INT64_C(4294967296) ? 4 : 8;
+    /* the table cannot change during a lookup: its fields stay in registers across the
+       comparison of a long key, which calls into libc */
     const uint8_t* ctrl = m->index;
+    const uint8_t* places = m->places;
+    const char* entries = m->entries;
+    size_t stride = (size_t)m->stride, voff = (size_t)m->voff;
     for (;;) {
         const uint8_t* g = ctrl + pos;
         unsigned hits, unused_free;
@@ -994,13 +1127,16 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
             uint64_t s = (pos + (unsigned)__builtin_ctz(hits)) & mask;
             uint64_t place;
             switch (width) {
-                case 1: place = m->places[s]; break;
-                case 2: { uint16_t v; memcpy(&v, m->places + s * 2, 2); place = v; break; }
-                case 4: { uint32_t v; memcpy(&v, m->places + s * 4, 4); place = v; break; }
-                default: memcpy(&place, m->places + s * 8, 8);
+                case 1: place = places[s]; break;
+                case 2: { uint16_t v; memcpy(&v, places + s * 2, 2); place = v; break; }
+                case 4: { uint32_t v; memcpy(&v, places + s * 4, 4); place = v; break; }
+                default: memcpy(&place, places + s * 8, 8);
             }
-            char* e = m->entries + (size_t)place * m->stride;
-            if (*(const uint64_t*)e == w && stn_str_eq(*(const StnStr*)(e + 8), key)) return e + m->voff;
+            const char* e = entries + (size_t)place * stride;
+            if (*(const uint64_t*)e == w) {
+                uint64_t k0 = ((const uint64_t*)e)[1], k1 = ((const uint64_t*)e)[2];
+                if ((k0 == key.w0 && k1 == key.w1) || stn_str_eq_apart(k0, k1, key.w0, key.w1)) return (char*)e + voff;
+            }
         }
         if (unused_free) return NULL;
         step += 16;
@@ -1015,6 +1151,15 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
 #  define STN_HOT __attribute__((hot))
 #else
 #  define STN_HOT
+#endif
+/* The code of a small function that yields, which a loop that knows the function calls by name:
+   clang leaves it out of line when the loop is in main, so that each value costs a call besides
+   the one through the pointer of the iterator it reads from (bench/iter, unfused iter3). GCC
+   inlines it of its own accord. */
+#if defined(__clang__) && defined(__OPTIMIZE__) && !defined(STN_DEBUG)
+#  define STN_STEP_INLINE __attribute__((always_inline))
+#else
+#  define STN_STEP_INLINE
 #endif
 /* An entry through which main calls a function that loops: never inlined into main, which is not
    compiled hot, so the loop is compiled as hot code where the function is inlined into the entry. */

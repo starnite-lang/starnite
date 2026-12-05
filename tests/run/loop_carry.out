@@ -1,0 +1,8 @@
+[631, 1560, 209]
+3.25 0.0
+(3, 12, true) (2, 2, false)
+113.0
+9223372036854775802
+trap: integer overflow at tests/run/loop_carry.stn:69:9
+the result does not fit its type
+exit 2

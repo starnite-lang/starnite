@@ -412,6 +412,10 @@ and drop_stmt st t e =
       (if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"a trait value boxed on the stack was kept\"); " e else "")
       ^ (if needs_rc st at then drop_stmt st at (Printf.sprintf "(*(%s*)%s->data)" (cty st at) e) else "")
   | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
+  (* the mark of a scope that put values on the value stack: they are all given back at once *)
+  | TNamed ("__vs_mark", _) -> Printf.sprintf "stn_vs_release(%s);" e
+  | TNamed ("__stack_array", _) ->
+      if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"an array kept on the stack was kept\");" e else ""
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_drop(%s, stn_map_release);" e
@@ -430,9 +434,11 @@ let stmt_loc : Syntax.loc option ref = ref None
    this point, which are not written into themselves. [inl_lazy] are parameters of such a
    function that stand for a call written the same way where the function loops over them, and
    [known_code] those that are a closure written at the call, by the name of its code. *)
-type inl = { ibrk : string; iyield : texpr -> unit }
+type inl = { ibrk : string; iyield : texpr -> unit; ibody : texpr; iouter : inl option }
 let inl_ctx : inl option ref = ref None
 let inl_stack : string list ref = ref []
+(* The functions of the program being generated, for what looks into the bodies a loop calls. *)
+let unroll_fns : (string, tfn) Hashtbl.t ref = ref (Hashtbl.create 1)
 (* every function written in place around this point, the bodies of their loops included: the
    variables of a function are named once, so it is not written inside itself there either *)
 let inl_open : string list ref = ref []
@@ -440,6 +446,32 @@ type lazy_gen = { lu : string; ltys : ty list; largs : lazy_arg list }
 and lazy_arg = LVal of string * ty | LCode of string * string * ty | LGen of lazy_gen
 let inl_lazy : (int, lazy_gen) Hashtbl.t = Hashtbl.create 8
 let known_code : (int, string) Hashtbl.t = Hashtbl.create 8
+(* An instance written for closures given at the call (see call_instance): by the instance, the
+   parameters that are such a closure, each with the name of its code *)
+let spec_codes : (string, (int * string) list) Hashtbl.t = Hashtbl.create 16
+(* the instances written for the function that yields which a parameter is given at the call
+   (see spec_instance), by instance: the parameter's position and that function's instance *)
+let spec_producers : (string, (int * string) list) Hashtbl.t = Hashtbl.create 16
+(* a parameter, or the variable a loop reads it through, that likely holds an iterator of a known
+   instance: stn_iter_next_as asks that instance by name when it does *)
+let known_producer : (int, string) Hashtbl.t = Hashtbl.create 16
+(* the instances written for nonnegative integer arguments of known bounds (see spec_instance), by
+   instance: the parameter's position and its bound; and, while one is compiled, the bounds of its
+   parameters, which start the function's natural_max *)
+let spec_bounds : (string, (int * int64) list) Hashtbl.t = Hashtbl.create 16
+let instance_bounds : (int * int64) list ref = ref []
+(* how many instances for bounds each function has: two at most, so that calls with many different
+   bounds do not copy a function many times *)
+let bounded_copies : (string, int) Hashtbl.t = Hashtbl.create 8
+(* Names for the length of an array that cannot change, by the variable: the array's; and the
+   variables of loops over a range from a nonnegative start to such a length, by the variable: the
+   array it is a good index of, which is then read without a check of the index. *)
+let len_names : (int, int) Hashtbl.t = Hashtbl.create 8
+let index_below : (int, int) Hashtbl.t = Hashtbl.create 8
+(* an array whose length cannot change while it is in scope: one never assigned, nor lent as mut *)
+let fixed_array (v : var) = not v.vmut && not v.vcell && v.vkind <> VParam MMut
+(* the instance the last call written called *)
+let last_instance = ref ""
 (* The parameters of the function being compiled that are closures, by their C name: the code of
    each is read once, where the function starts, into a local of that name with _code after it. A
    closure does not change, and a call that reads the code from the block each time cannot be
@@ -915,6 +947,8 @@ let gen_mode : gen option ref = ref None
 let stack_closure = ref false
 (* the same for the value that is boxed next as a trait value *)
 let stack_any = ref false
+(* the same for the array literal that comes next *)
+let stack_array = ref false
 (* the closure last built in a frame: its name, and the type that its release is registered with *)
 let last_stack_closure : (string * ty) ref = ref ("", TUnit)
 let stacks_on () = (match !gen_mode with None -> true | Some _ -> false) && not (env_on "STN_NO_STACK")
@@ -1405,7 +1439,15 @@ let unreachable_value fc (e : texpr) =
 
 (* Upper bounds for nonnegative machine integers. Unknown values use the
    ordinary checked arithmetic path. Check the proof arithmetic as well. *)
-let rec natural_bound fc (e : texpr) =
+(* [natural_value] bounds what an expression is when it is computed at all: an addition or a
+   multiplication of two nonnegative values whose bounds could overflow is still checked, and
+   traps rather than give a value beyond Int64.max_int, so its value is bounded by that. A length
+   is at most STN_MAX_ALLOC (stn_runtime.h): every path that makes or grows an array traps beyond
+   it. [natural_bound] is the bound of a value whose own operation is proven not to overflow, the
+   one an addition or a multiplication may be written as plain C on. *)
+let max_alloc = Int64.shift_left 1L 40
+
+let rec natural_value fc (e : texpr) =
   match repr (ts fc e.ty) with
   | TInt (IInt | I64) ->
       (match e.e with
@@ -1413,21 +1455,42 @@ let rec natural_bound fc (e : texpr) =
            let n = Values.parse_int_lit value in
            if n >= 0L then Some n else None
        | XVar v -> Hashtbl.find_opt fc.natural_max v.vid
-       | XBin ((Add | Mul | Mod as op), a, b) ->
-           (match natural_bound fc a, natural_bound fc b, op with
-            | Some a, Some b, Add when a <= Int64.sub Int64.max_int b -> Some (Int64.add a b)
-            | Some a, Some b, Mul when b = 0L || a <= Int64.div Int64.max_int b -> Some (Int64.mul a b)
-            | Some a, Some _, Mod ->
-                (match b.e with
-                 | XLit (LInt value) ->
-                     let divisor = Values.parse_int_lit value in
-                     if divisor > 0L then Some (min a (Int64.pred divisor)) else None
-                 | _ -> None)
+       | XCall (CBuiltin ("len@Array", _), [ _ ], _) -> Some max_alloc
+       | XBin ((Add | Mul as op), a, b) ->
+           (match natural_value fc a, natural_value fc b with
+            | Some x, Some y -> Some (match natural_fits op x y with Some r -> r | None -> Int64.max_int)
+            | _ -> None)
+       | XBin (Mod, a, { e = XLit (LInt value); _ }) ->
+           let divisor = Values.parse_int_lit value in
+           (match natural_value fc a with
+            | Some x when divisor > 0L -> Some (min x (Int64.pred divisor))
+            | _ -> None)
+       | XBin (Div, a, { e = XLit (LInt value); _ }) ->
+           let divisor = Values.parse_int_lit value in
+           (match natural_value fc a with
+            | Some x when divisor > 0L -> Some (Int64.div x divisor)
             | _ -> None)
        | _ -> None)
   | _ -> None
 
+and natural_fits op x y =
+  match op with
+  | Add when x <= Int64.sub Int64.max_int y -> Some (Int64.add x y)
+  | Mul when y = 0L || x <= Int64.div Int64.max_int y -> Some (Int64.mul x y)
+  | _ -> None
+
+let natural_bound fc (e : texpr) =
+  match e.e with
+  | XBin ((Add | Mul as op), a, b) ->
+      (match repr (ts fc e.ty), natural_value fc a, natural_value fc b with
+       | TInt (IInt | I64), Some x, Some y -> natural_fits op x y
+       | _ -> None)
+  | _ -> natural_value fc e
+
 let array_index fc v (index : texpr) value len loc =
+  match index.e with
+  | XVar j when Hashtbl.find_opt index_below j.vid = Some v.vid -> value
+  | _ ->
   match List.assoc_opt v.vid fc.checked_ranges, natural_bound fc index with
   | Some limit, Some upper when upper <= limit -> value
   | _ -> Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc)
@@ -1521,6 +1584,7 @@ let rec expr fc (e : texpr) : r =
   if boxy fc.st (ts fc e.ty) then begin
     let fresh = match e.e with
       | XVar v -> r.owned && Hashtbl.mem u_vars v.vid && not v.vcell
+      | XArray _ when Escape.literal_stays e -> false
       | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.for_all (u_is_fresh fc) es
       | XCall (CBuiltin ("copy@T", _), _, _) -> true
       | XCall (CBuiltin (("filled@Int" | "repeat@Array" | "chars@Str" | "split@Str"), _), _, _) -> flat fc.st (ts fc e.ty)
@@ -1615,6 +1679,12 @@ and expr_at fc (e : texpr) : r =
       let vs = List.map (fun x -> own fc (expr fc x) x.ty) es in
       let vs = List.map2 (fun v x -> tmp fc x.ty v) vs es in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " vs)); owned = true }
+  | XArray es when !stack_array ->
+      stack_array := false;
+      let elt = match repr t with TArray et -> et | _ -> assert false in
+      let a = stack_array_of fc elt es in
+      own_in fc a (TNamed ("__stack_array", [ elt ]));
+      { c = a; owned = false }
   | XArray es ->
       let elt = match repr t with TArray et -> et | _ -> assert false in
       let a = tmp fc t (Printf.sprintf "stn_array_new(%s, %d)" (elem_ops st elt) (max 1 (List.length es))) in
@@ -1779,27 +1849,51 @@ and expr_at fc (e : texpr) : r =
       (* control does not come back, but the checker gave the expression the type it was used at,
          and C wants a value of it *)
       { c = (match repr t with TNever | TUnit -> "0" | _ -> dead_value fc t); owned = false }
-  | XComp (body, comps) ->
-      let elt = match repr t with TArray et -> et | _ -> assert false in
-      let a = fresh st "_t" in
-      (* the result grows by doubling; sizing it up front from the source would evaluate
-         the source twice *)
-      line fc "StnArray* %s = stn_array_new(%s, 4);" a (elem_ops st elt);
-      comp_loops fc comps (fun () ->
-          let v = own fc (expr fc body) body.ty in
-          let n = tmp fc elt v in
-          line fc "STN_PUSH(&%s, %s, %s);" a (cty st elt) n);
-      { c = a; owned = true }
+  | XComp (body, comps) -> { c = comprehension fc t body comps ~region:false; owned = true }
 
-(* the loops of a comprehension, with [sink] run for each element, in a statement frame of its own *)
-and comp_loops fc (comps : tcomp list) (sink : unit -> unit) =
+(* The array a comprehension makes: on the heap, or with [region] on the value stack, where the
+   caller has taken a mark. With one source and no condition the source says how many elements
+   are coming, once it is evaluated and held: the array starts with that much room, up to a
+   bound, so it is not copied as it grows and has no slack. Past the bound it grows by doubling,
+   so that a body that leaves early has not asked for the whole of a large source. *)
+and comprehension fc t (body : texpr) (comps : tcomp list) ~region : string =
+  let st = fc.st in
+  let elt = match repr t with TArray et -> et | _ -> assert false in
+  let a = fresh st "_t" in
+  let make room =
+    Printf.sprintf "%s(%s, %s)" (if region then "stn_vs_array_new" else "stn_array_new") (elem_ops st elt) room in
+  let counted = match comps with
+    | [ { ccond = None; csrc = IRange _; _ } ] -> true
+    | [ { ccond = None; csrc = IArray ({ e = XCall (CBuiltin (("chars@Str" | "entries@Map" | "items@Set"), _), _, _); _ }, _); _ } ] -> false
+    | [ { ccond = None; csrc = IArray (_, m); _ } ] -> m <> MMut
+    | _ -> false
+  in
+  let count = if counted then begin
+      line fc "StnArray* %s;" a;
+      Some (fun n -> line fc "%s = %s;" a (make (Printf.sprintf "stn_comp_room(%s)" n)))
+    end else begin
+      line fc "StnArray* %s = %s;" a (make "4");
+      None
+    end in
+  comp_loops fc comps ?count (fun () ->
+      let v = own fc (expr fc body) body.ty in
+      let n = tmp fc elt v in
+      line fc "%s(&%s, %s, %s);" (if region then "STN_VS_PUSH" else "STN_PUSH") a (cty st elt) n);
+  a
+
+(* the loops of a comprehension, with [sink] run for each element, in a statement frame of its own;
+   [count] is given how many turns the first loop makes, once its source is held *)
+and comp_loops fc (comps : tcomp list) ?count (sink : unit -> unit) =
+      let first = ref true in
       let rec go = function
         | [] ->
             push fc FStmt;
             sink ();
             pop fc
         | cp :: rest ->
-            loop_over fc cp.csrc cp.cvar (fun () ->
+            let count = if !first then count else None in
+            first := false;
+            loop_over fc cp.csrc cp.cvar ?count (fun () ->
                 match cp.ccond with
                 | Some c ->
                     push fc FStmt;
@@ -1964,7 +2058,7 @@ and u_argument ?soft fc (a : texpr) (what : string) : string =
     c
   end
 
-and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
+and args_c ?(codes : (int * string) list ref = ref []) ?(producers : (int * string) list ref = ref []) ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?(stays : int -> bool = fun _ -> false) ?(callee = "the function") fc (params : (mode * ty) list) (targs : targ list) : string list =
   (* Arguments are evaluated left to right (section 4.4). A read-only argument is a C expression
      that is read when the call is made, after the arguments that follow it have run; when it
      names something they can change, a variable declared with var or a place inside one, and
@@ -1993,7 +2087,8 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
     (List.map2
        (fun (need, soft) (((m, pt), ta), later) ->
          incr position;
-         match m with
+         (match ta.a.e with XLambda _ -> last_closure := "" | _ -> ());
+         let r = match m with
          | MMut when need && not (match u_base ta.a with Some r -> Hashtbl.mem u_vars r.vid | None -> false) ->
              raise (Syntax.Error ("E0607", ta.a.l, Printf.sprintf
                "%s is 'mut ...: unique', and this may be shared: it must be a variable, or a place in one, whose value nothing else holds" what))
@@ -2008,10 +2103,12 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
              (match ta.a.e with
               | XLambda _ when stays !position && stacks_on () -> stack_closure := true
               | XPack p when stays !position && stacks_on () && (match repr (ts fc p.ty) with TAny _ -> false | _ -> true) -> stack_any := true
+              | XArray _ when stays !position && stacks_on () && Escape.literal_stays ta.a -> stack_array := true
               | _ -> ());
              let x = expr fc ta.a in
              stack_closure := false;
              stack_any := false;
+             stack_array := false;
              let later_writes = List.exists (fun ((_, (la : targ))) -> la.amode = MMut || not (writes_nothing la.a)) later in
              if later_writes && can_change ta.a && not x.owned then begin
                if rc fc ta.a.ty then begin
@@ -2019,7 +2116,18 @@ and args_c ?(needs : bool list = []) ?(soft : (string * int) option list = []) ?
                  own_in fc held ta.a.ty;
                  `Arg held
                end else `Arg (tmp fc ta.a.ty x.c)
-             end else `Arg (borrow fc x ta.a.ty))
+             end else `Arg (borrow fc x ta.a.ty) in
+         (* a closure written here: the code it runs is known, by name *)
+         (match ta.a.e with XLambda _ when !last_closure <> "" -> codes := (!position, !last_closure) :: !codes | _ -> ());
+         (* an iterator made here by a call of a function that yields: its instance is known *)
+         (match ta.a.e with
+          | XCall (CFn (u, _), _, _) when !last_instance <> ""
+              && (match Hashtbl.find_opt fc.st.prog.fns u with
+                  | Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody)
+                  | None -> false) ->
+              producers := (!position, !last_instance) :: !producers
+          | _ -> ());
+         r)
        (List.combine needs soft)
        (with_later (List.combine params targs))) in
   List.iter (disown fc) !taken;
@@ -2090,9 +2198,14 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
       let fty = match repr (ts fc f.ty) with TFn ft -> ft | _ -> assert false in
       let ps = fty.fps in
       let avs = args_c fc ps targs in
+      (* A closure whose body only fails has the result type Never, which its code writes as Unit,
+         while the call may be used at any type: the call is made at the closure's own type, and
+         since it never returns a value, the value at the type of the call is one that is never read *)
+      let never = repr (ts fc fty.fret) = TNever in
+      let rt = if never then fty.fret else t in
       let res = fresh st "_r" and ev = fresh st "_e" in
-      line fc "%s %s; StnError %s;" (ct fc t) res ev;
-      let sigc = Printf.sprintf "uint8_t (*)(StnClosure*, %s*, StnError*%s)" (ct fc t)
+      line fc "%s %s; StnError %s;" (ct fc rt) res ev;
+      let sigc = Printf.sprintf "uint8_t (*)(StnClosure*, %s*, StnError*%s)" (ct fc rt)
           (String.concat "" (List.map (fun (m, pt) -> ", " ^ (match m with MMut -> ct fc pt ^ "*" | _ -> ct fc pt)) ps)) in
       let code = match f.e with
         | XVar v when Hashtbl.mem known_code v.vid -> Hashtbl.find known_code v.vid
@@ -2106,7 +2219,8 @@ and call fc (e : texpr) (cl : callee) (targs : targ list) convs : r =
       propagate fc ev;
       fc.ind <- fc.ind - 1;
       line fc "}";
-      { c = res; owned = true }
+      if never && repr (ts fc t) <> TNever then { c = (match repr (ts fc t) with TUnit -> "0" | _ -> dead_value fc t); owned = false }
+      else { c = res; owned = true }
 
 (* The method table of [any] for the concrete type [at], and the release function of its
    box. One wrapper per method takes the box and forwards the payload to the impl's
@@ -2204,15 +2318,15 @@ and any_call fc (e : texpr) tr ta m (self : ty) (targs : targ list) convs : r =
 and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
   let st = fc.st in
   let t = ts fc e.ty in
-  let name = !request_instance st uname tys in
   (* main is not compiled hot (see emit_fn), and a function that loops, inlined into it, would lose
      that; main calls it through an entry that is hot and never inlined, where it is inlined *)
-  let name =
+  let entry name =
     let is_main = match st.prog.main with Some m -> m = uname | None -> false in
     if !(st.in_main) && sg.slend = None && not (List.mem "yield" sg.smods) && not is_main && loops st uname then begin
       if not (Hashtbl.mem st.entries name) then Hashtbl.replace st.entries name ("", "");
       entry_name name
     end else name in
+  let name = lazy (entry (!request_instance st uname tys)) in
   let s = List.combine (List.map fst sg.stparams) tys in
   let ps = List.mapi (fun i (m, _, pt, _) -> ((if Hashtbl.mem st.demoted (uname, i) then MBorrow else m), subst s pt)) sg.sparams in
   if sg.slend <> None then begin
@@ -2232,10 +2346,11 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
            ps targs)
     in
     let p = fresh st "_lp" in
-    line fc "%s* %s = %s(%s);" (ct fc t) p name (String.concat ", " avs);
+    line fc "%s* %s = %s(%s);" (ct fc t) p (Lazy.force name) (String.concat ", " avs);
     { c = "(*" ^ p ^ ")"; owned = false }
   end else
-  let avs = args_c ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
+  let codes = ref [] and producers = ref [] in
+  let avs = args_c ~codes ~producers ~stays:(Escape.stays uname) ~needs:(u_needs fc uname sg tys) ~soft:(u_soft uname sg) ~callee:(Printf.sprintf "'%s'" (if sg.sdisplay = "" then sg.sname else sg.sdisplay)) fc ps targs in
   (* sort_by with a comparison whose code is known here, a closure written at the call or a local
      function: the sort is written here, with a helper for that comparison, which it calls by name
      (see sortby_helper); any other comparison goes through the instance, by its pointer *)
@@ -2272,6 +2387,20 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
       line fc "}";
       { c = "0"; owned = false }
   | None ->
+  let bounds =
+    if !instance_bounds <> [] || env_on "STN_NO_BOUNDS" then [] else
+    List.concat (List.mapi (fun i ((m, pt), (ta : targ)) ->
+        match m, repr pt, natural_value fc ta.a with
+        | (MBorrow | MTake), TInt (IInt | I64), Some v when v < Int64.shift_left 1L 62 ->
+            (* rounded up to one less than a power of two, so that calls with nearby bounds share an instance *)
+            let r = ref 1L in
+            while !r <= v do r := Int64.shift_left !r 1 done;
+            [ (i, Int64.pred !r) ]
+        | _ -> []) (List.combine ps targs)) in
+  let name = match spec_instance ~bounds st uname tys targs !codes !producers with
+    | Some cname -> entry cname
+    | None -> Lazy.force name in
+  last_instance := name;
   if sig_can_fail sg then begin
     let res = fresh st "_r" and ev = fresh st "_e" in
     line fc "%s %s; StnError %s;" (ct fc t) res ev;
@@ -2284,6 +2413,90 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
     { c = res; owned = true }
   end else
     { c = tmp fc t (Printf.sprintf "%s(%s)" name (String.concat ", " avs)); owned = true }
+
+(* A call that gives a closure whose code is known here, written at the call or a name for one,
+   to a parameter that the function calls: the call is made to an instance of its own, in which a
+   call of that parameter calls the code by name, so that the C compiler can write it in place,
+   as Rust does with a closure, which has a type of its own. A parameter that is a cell, or that
+   is mut, may be another closure by the time it is called, and is left alone. *)
+and spec_instance ?(bounds = []) st uname tys (targs : targ list) (codes : (int * string) list) (producers : (int * string) list) : string option =
+  if env_on "STN_NO_SPECIALIZE" then None else
+  let tf = Hashtbl.find st.prog.fns uname in
+  if List.length tf.fparams <> List.length targs then None else
+  let known = List.concat (List.mapi (fun i ((pv : var), (ta : targ)) ->
+      let code = match ta.a.e with
+        | XLambda _ -> List.assoc_opt i codes
+        | XVar v -> Hashtbl.find_opt known_code v.vid
+        | _ -> None in
+      match code with
+      | Some c when not pv.vcell && not pv.vmut && ta.amode <> MMut && calls_param tf pv -> [ (i, c) ]
+      | _ -> []) (List.combine tf.fparams targs)) in
+  (* A function that yields and reads an iterator it is given, given one made at the call by
+     another function that yields: an instance of its own asks that one for its values by name,
+     once it has checked the iterator is still that one (stn_iter_next_as), which holds whatever
+     the function does with the parameter (a take parameter may be given another), so that the C
+     compiler can write one into the other where the loop was not fused (bench/iter). *)
+  let fed =
+    if not (List.mem "yield" tf.fsig.smods) || env_on "STN_NO_PRODUCER" then [] else
+    List.filter (fun (i, _) ->
+        i < List.length tf.fparams
+        && not (List.nth tf.fparams i).vcell) producers
+    |> List.sort compare in
+  (* A small function given nonnegative integers whose bounds are known at the call, by a loop over
+     a range or the length of an array: an instance of its own knows them too, and writes as plain C
+     the arithmetic they prove cannot overflow (bench/spectral, whose A(i, j) is called with
+     indices). GCC finds some of this itself, from the overflow checks it has already passed;
+     Clang does not. Only a function with integer arithmetic, and few nodes, is copied; an
+     instance written for bounds asks for no more such instances, so a recursive function gets
+     one copy at most. *)
+  let bounded =
+    if bounds = [] || List.mem "yield" tf.fsig.smods then [] else begin
+      let nodes = ref 0 and arith = ref false in
+      walk_texpr (fun (x : texpr) ->
+          incr nodes;
+          match x.e, x.ty with
+          | XBin ((Add | Mul | Div | Mod), _, _), TInt (IInt | I64) -> arith := true
+          | _ -> ()) (fun _ -> incr nodes) tf.fbody;
+      if not !arith || !nodes > 64 then []
+      else List.filter (fun (i, _) -> let pv = List.nth tf.fparams i in not pv.vmut && not pv.vcell) bounds
+    end in
+  let bounded =
+    let key = inst_name uname tys ^ "__n" ^ String.concat "_" (List.map (fun (i, b) -> Printf.sprintf "%d_%Ld" i b) bounded) in
+    if bounded = [] || Hashtbl.mem bounded_copies key then bounded
+    else begin
+      let base = inst_name uname tys in
+      let n = Option.value ~default:0 (Hashtbl.find_opt bounded_copies base) in
+      if n >= 2 then [] else begin Hashtbl.replace bounded_copies base (n + 1); Hashtbl.replace bounded_copies key 1; bounded end
+    end in
+  if known = [] && fed = [] && bounded = [] then None else begin
+    let base = inst_name uname tys in
+    let strip c = if Filename.check_suffix c "_code" then Filename.chop_suffix c "_code" else c in
+    let cname = base ^ (if known = [] then "" else "__k" ^ String.concat "_" (List.map (fun (_, c) -> strip c) known))
+                ^ (if fed = [] then "" else "__p" ^ String.sub (Digest.to_hex (Digest.string (String.concat "," (List.map snd fed)))) 0 8)
+                (* each bound is 2^bits - 1: the parameter's position and its bits *)
+                ^ (if bounded = [] then "" else "__n" ^ String.concat "_" (List.map (fun (i, b) ->
+                    let bits = ref 0 and v = ref b in
+                    while !v <> 0L do incr bits; v := Int64.shift_right_logical !v 1 done;
+                    Printf.sprintf "%d_%d" i !bits) bounded)) in
+    if not (Hashtbl.mem st.instances cname) then begin
+      Hashtbl.replace st.instances cname ();
+      if known <> [] then Hashtbl.replace spec_codes cname known;
+      if fed <> [] then Hashtbl.replace spec_producers cname fed;
+      if bounded <> [] then Hashtbl.replace spec_bounds cname bounded;
+      let size = List.fold_left (fun n t -> n + type_size t) 0 tys in
+      Hashtbl.replace st.asked_by cname (uname, size, !(st.compiling));
+      Queue.add (cname, uname, tys) st.queue
+    end;
+    Some cname
+  end
+
+(* whether the body of [tf] calls its parameter [pv] *)
+and calls_param (tf : tfn) (pv : var) : bool =
+  let found = ref false in
+  walk_texpr (fun (x : texpr) -> match x.e with
+      | XCall (CClosure { e = XVar v; _ }, _, _) when v.vid = pv.vid -> found := true
+      | _ -> ()) (fun _ -> ()) tf.fbody;
+  !found
 
 (* a named function used as a value: a constant closure block (section 13.1) *)
 and fn_closure fc uname tys : string =
@@ -2597,7 +2810,112 @@ and cmp_call fc t a b : string =
       | Some (f, ftys) -> Printf.sprintf "%s(%s, %s)" (!request_instance st f ftys) a b
       | None -> "0")
 
+(* The multiplier, shift and correction that divide a signed 64-bit integer by d >= 3, d not a
+   power of two, with a multiply (Hacker's Delight, section 10-4): q is the high half of x * m,
+   plus x when [add], shifted right by s, plus one when x is negative. Clang, knowing a value is not
+   negative, divides it as unsigned, which for divisors such as 7 takes a longer sequence, so the
+   runtime does it this way when compiled by clang (stn_div_magic). *)
+and signed_magic (d : int64) : (int64 * int * bool) option =
+  if Int64.compare d 3L < 0 || Int64.logand d (Int64.sub d 1L) = 0L then None
+  else begin
+    let ( <. ) a b = Int64.unsigned_compare a b < 0 and ( >=. ) a b = Int64.unsigned_compare a b >= 0 in
+    let two63 = Int64.min_int in
+    let anc = Int64.sub (Int64.sub two63 1L) (Int64.unsigned_rem two63 d) in
+    let q1 = ref (Int64.unsigned_div two63 anc) in
+    let r1 = ref (Int64.sub two63 (Int64.mul !q1 anc)) in
+    let q2 = ref (Int64.unsigned_div two63 d) in
+    let r2 = ref (Int64.sub two63 (Int64.mul !q2 d)) in
+    let p = ref 63 in
+    let continue = ref true in
+    while !continue do
+      incr p;
+      q1 := Int64.mul 2L !q1; r1 := Int64.mul 2L !r1;
+      if !r1 >=. anc then begin q1 := Int64.add !q1 1L; r1 := Int64.sub !r1 anc end;
+      q2 := Int64.mul 2L !q2; r2 := Int64.mul 2L !r2;
+      if !r2 >=. d then begin q2 := Int64.add !q2 1L; r2 := Int64.sub !r2 d end;
+      let delta = Int64.sub d !r2 in
+      continue := !q1 <. delta || (!q1 = delta && !r1 = 0L)
+    done;
+    let m = Int64.add !q2 1L in
+    Some (m, !p - 64, Int64.compare m 0L < 0)
+  end
+
+(* The multiplier and shift that divide 0 <= x < 2^63 by d >= 3, d not a power of two, as
+   (x * m) >> (64 + s) taken unsigned with no correction: s is ceil(log2 d) - 1 and m is
+   ceil(2^(64 + s) / d), which is below 2^64, and whose error m * d - 2^(64 + s) is below
+   d <= 2^(s + 1), small enough for every x below 2^63 (Hacker's Delight, section 10-9). *)
+and unsigned_magic (d : int64) : int64 * int =
+  let ( >=. ) a b = Int64.unsigned_compare a b >= 0 in
+  let l = ref 0 in
+  while Int64.unsigned_compare (Int64.shift_left 1L !l) d < 0 do incr l done;
+  let s = !l - 1 in
+  (* floor(2^(64 + s) / d) by long division; d < 2^63, so 2r + 1 does not overflow *)
+  let q = ref 0L and r = ref 0L in
+  for i = 64 + s downto 0 do
+    r := Int64.add (Int64.mul 2L !r) (if i = 64 + s then 1L else 0L);
+    q := Int64.mul 2L !q;
+    if !r >=. d then begin q := Int64.add !q 1L; r := Int64.sub !r d end
+  done;
+  (Int64.add !q 1L, s)
+
+(* x % d == 0 (or != 0) for an Int x and a literal d that is not a power of two, as a multiply
+   and a compare (Granlund and Montgomery; Lemire, Kaser and Kurz for the signed form): d is
+   d0 * 2^k with d0 odd, P the inverse of d0 modulo 2^64, and x is a multiple of d when
+   rotr(x * P + A, k) <= Q. GCC finds this itself outside loops; inside one both compilers lose
+   it to their rewriting of the counter, and clang then divides in full. For a value known not to
+   be negative A is 0 and Q is floor((2^64 - 1) / d); otherwise A = floor((2^63 - 1) / d0) with its
+   low k bits cleared, and Q = 2A / 2^k. *)
+and divisibility fc op (a : texpr) (b : texpr) : r option =
+  let lit (e : texpr) = match e.e with XLit (LInt l) -> Some (Values.parse_int_lit l) | _ -> None in
+  let modulus (e : texpr) =
+    match e.e with
+    | XBin (Mod, x, d) -> (
+        match repr (ts fc x.ty), lit d with
+        | TInt (IInt | I64), Some d when Int64.compare d 2L >= 0 -> Some (x, d)
+        | _ -> None)
+    | _ -> None
+  in
+  let case = match op with
+    | Eq | Ne -> (
+        match modulus a, lit b, lit a, modulus b with
+        | Some m, Some 0L, _, _ | _, _, Some 0L, Some m -> Some m
+        | _ -> None)
+    | _ -> None
+  in
+  match case with
+  | None -> None
+  | Some (x, d) ->
+      let k = ref 0 and d0 = ref d in
+      while Int64.logand !d0 1L = 0L do d0 := Int64.shift_right_logical !d0 1; incr k done;
+      if !d0 = 1L then None
+      else begin
+        let p = ref !d0 in
+        for _ = 1 to 6 do p := Int64.mul !p (Int64.sub 2L (Int64.mul !d0 !p)) done;
+        let bound = natural_bound fc x in
+        let xv = borrow fc (expr fc x) x.ty in
+        let c =
+          match bound with
+          | Some n when Int64.compare n 0xffff_ffffL <= 0 && Int64.compare d 0xffff_ffffL <= 0 ->
+              (* in 32 bits, as the remainder of such a value was before: a smaller multiply *)
+              let mask = 0xffff_ffffL in
+              Printf.sprintf "stn_divides32((uint32_t)(%s), UINT32_C(%Lu), UINT32_C(%Lu), %d, UINT32_C(%Lu))" xv d (Int64.logand !p mask) !k
+                (Int64.div mask d)
+          | _ ->
+              let a, q =
+                if bound <> None then (0L, Int64.unsigned_div (-1L) d)
+                else
+                  let a = Int64.logand (Int64.div Int64.max_int !d0) (Int64.neg (Int64.shift_left 1L !k)) in
+                  (a, Int64.shift_right_logical (Int64.mul 2L a) !k)
+              in
+              Printf.sprintf "stn_divides((uint64_t)(%s), UINT64_C(%Lu), UINT64_C(%Lu), %d, UINT64_C(%Lu))" xv !p a !k q
+        in
+        Some { c = (if op = Eq then c else "(!" ^ c ^ ")"); owned = false }
+      end
+
 and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
+  match divisibility fc op a b with
+  | Some r -> r
+  | None ->
   let st = fc.st in
   let at = ts fc a.ty in
   let xa = expr fc a in
@@ -2653,7 +2971,7 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
   | Add, TInt (IInt | I64) when natural_bound fc e <> None -> plain "+"
   | Mul, TInt (IInt | I64) when natural_bound fc e <> None -> plain "*"
   | Mod, TInt (IInt | I64) when natural_bound fc e <> None ->
-      let uint = match natural_bound fc a, natural_bound fc b with
+      let uint = match natural_value fc a, natural_value fc b with
         | Some a, Some b when max a b <= 0xffff_ffffL -> "uint32_t"
         | _ -> "uint64_t"
       in
@@ -2666,8 +2984,19 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
          quotient, so the division is plain C, which the C compiler turns into shifts and multiplies *)
       (* both operands are converted to the type first: a literal such as INT64_C(-9223372036854775808)
          can be unsigned in C, which would make the division unsigned *)
+      let d = match b.e with XLit (LInt lit) -> Values.parse_int_lit lit | _ -> 0L in
+      (match k, signed_magic d with
+       (* a dividend known to be nonnegative, by a positive divisor: unsigned, with neither the
+          rounding fix-up of a signed division nor its test of the sign *)
+       | (IInt | I64), _ when d > 0L && natural_value fc a <> None ->
+           { c = Printf.sprintf "((int64_t)((uint64_t)(%s) %s UINT64_C(%Lu)))" ab (if op = Div then "/" else "%") d; owned = false }
+       | (IInt | I64), Some (m, sh, add) ->
+           let um, us = unsigned_magic d in
+           { c = Printf.sprintf "stn_%s_magic(%s, INT64_C(%Ld), (int64_t)UINT64_C(%Lu), %d, %d, UINT64_C(%Lu), %d)" (if op = Div then "div" else "rem")
+                   ab d m sh (if add then 1 else 0) um us; owned = false }
+       | _ ->
       let ct = cty fc.st (TInt k) in
-      { c = Printf.sprintf "((%s)((%s)(%s) %s (%s)(%s)))" ct ct ab (if op = Div then "/" else "%") ct bb; owned = false }
+      { c = Printf.sprintf "((%s)((%s)(%s) %s (%s)(%s)))" ct ct ab (if op = Div then "/" else "%") ct bb; owned = false })
   | (Add | Sub | Mul | Div | Mod), (TInt k) ->
       let f = match op with Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | _ -> "rem" in
       { c = Printf.sprintf "stn_%s_%s(%s, %s, %s)" f (kname k) ab bb la; owned = false }
@@ -3390,7 +3719,7 @@ and hold_busy fc (e : texpr) =
 
 (* ---------- loops ---------- *)
 
-and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?indexed_body (body : unit -> unit) =
+and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_array ?indexed_body (body : unit -> unit) =
   (* [before] runs once the source is evaluated and held, and the loop is about to start: it is
      where the arrays the body uses are hoisted, which must see what the source did to them *)
   let st = fc.st in
@@ -3400,14 +3729,20 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?i
       let lo = tmp fc it (expr fc a).c and hi = tmp fc it (expr fc b).c in
       let i = fresh st "_i" in
       before ();
-      let range_var = match p, natural_bound fc a, natural_bound fc b with
+      Option.iter (fun k -> k (Printf.sprintf "(%s < %s ? (uint64_t)%s - (uint64_t)%s : 0)" lo hi hi lo)) count;
+      let range_var = match p, natural_value fc a, natural_value fc b with
         | TPVar v, Some _, Some upper when upper > 0L && not v.vmut && not v.vcell ->
             Some (v.vid, Int64.pred upper)
         | _ -> None
       in
+      let below = match p, range_var, b.e with
+        | TPVar v, Some _, XVar n when Hashtbl.mem len_names n.vid -> Some (v.vid, Hashtbl.find len_names n.vid)
+        | TPVar v, Some _, XCall (CBuiltin ("len@Array", _), [ { a = { e = XVar arr; _ }; _ } ], _) when fixed_array arr -> Some (v.vid, arr.vid)
+        | _ -> None in
       let emit_loop ?(advance = "") () =
-        if (fc.checked_ranges <> [] && advance = "") || fc.unchecked_pops <> [] then
-          line fc "#pragma GCC unroll 2";
+        let by = if (fc.checked_ranges <> [] && advance = "") || fc.unchecked_pops <> [] then 2 else 1 in
+        let by = match indexed_body with Some b when advance = "" -> max by (unroll_by b) | _ -> by in
+        if by > 1 then line fc "#pragma GCC unroll %d" by;
         line fc "for (%s %s = %s; %s < %s; %s++%s) {" (ct fc it) i lo i hi i advance;
         fc.ind <- fc.ind + 1;
         push fc FLoop;
@@ -3415,7 +3750,9 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?i
         bind_pattern fc binds;
         push fc FScope;
         Option.iter (fun (id, max) -> Hashtbl.replace fc.natural_max id max) range_var;
+        Option.iter (fun (id, arr) -> Hashtbl.replace index_below id arr) below;
         body ();
+        Option.iter (fun (id, _) -> Hashtbl.remove index_below id) below;
         Option.iter (fun (id, _) -> Hashtbl.remove fc.natural_max id) range_var;
         pop fc;
         pop fc;
@@ -3423,7 +3760,8 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?i
         line fc "}"
       in
       let index_guard = match range_var, indexed_body with
-        | Some (id, upper), Some code ->
+        (* a bound no tighter than the most an array can hold gives a guard that never holds *)
+        | Some (id, upper), Some code when upper < Int64.pred max_alloc ->
             Hashtbl.replace fc.natural_max id upper;
             let guard = match guarded_indices fc code with [] -> None | guards -> Some guards in
             Hashtbl.remove fc.natural_max id;
@@ -3536,8 +3874,8 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?i
                    | _ -> false
                  in
                  if stores then
-                   Printf.sprintf ", %s = (%s - UINT64_C(%Ld) < %s + UINT64_C(%Ld)) ? %s - UINT64_C(%Ld) : %s + UINT64_C(%Ld)"
-                     residue residue cutoff residue step residue cutoff residue step
+                   Printf.sprintf ", %s = stn_residue_next(%s, UINT64_C(%Ld), UINT64_C(%Ld))"
+                     residue residue step cutoff
                  else
                  Printf.sprintf ", %s = %s >= UINT64_C(%Ld) ? %s - UINT64_C(%Ld) : %s + UINT64_C(%Ld)"
                    residue residue cutoff residue cutoff residue step
@@ -3665,7 +4003,11 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?pop_array ?i
       line fc "%s const* %s = (%s const*)%s->data; int64_t %s = stn_len(%s);"
         (ct fc et) data (ct fc et) av len av;
       before ();
-      if indexed_body <> None && not (needs_rc st et) then line fc "#pragma GCC unroll 2";
+      Option.iter (fun k -> k (Printf.sprintf "(uint64_t)%s" len)) count;
+      (match indexed_body with
+       | Some b when not (needs_rc st et) -> line fc "#pragma GCC unroll %d" (max 2 (unroll_by b))
+       | Some b when unroll_by b > 1 -> line fc "#pragma GCC unroll %d" (unroll_by b)
+       | _ -> ());
       line fc "for (int64_t %s = 0; %s < %s; %s++) {" i i len i;
       fc.ind <- fc.ind + 1;
       push fc FLoop;
@@ -3753,6 +4095,182 @@ and walk_texpr (fe : texpr -> unit) (fs : tstmt -> unit) (e : texpr) =
   | XMatch (s, arms) -> we s; List.iter (fun a -> Option.iter we a.guard; we a.body) arms
   | XLambda lam -> we lam.lbody
   | XComp (b, cs) -> we b; List.iter (fun cp -> wit cp.csrc; Option.iter we cp.ccond) cs
+
+(* A loop `while c and not f` whose body sets f only by a top-level `if e: f = true` leaves at
+   once from there, after the few assignments of scalars that follow it in the body: those would
+   run, then the test, which then fails. That test is left out, so c may only compare. A C
+   compiler otherwise carries f around the loop, and clang pays for it in every round. *)
+and flag_exit (c : texpr) (body : texpr) : texpr =
+  let rec pure (e : texpr) = match e.e with
+    | XLit _ | XVar _ -> true
+    | XNot a -> pure a
+    | XBin ((Eq | Ne | Lt | Le | Gt | Ge | And | Or), a, b) -> pure a && pure b
+    | _ -> false in
+  let flag = match c.e with
+    | XNot { e = XVar f; _ } -> Some f
+    | XBin (And, a, { e = XNot { e = XVar f; _ }; _ }) when pure a -> Some f
+    | _ -> None in
+  match flag, body.e with
+  | Some f, XBlock (ss, ({ e = XLit LUnit; _ } as unit_e)) when f.vmut && not f.vcell && not f.vcaptured ->
+      let writes = ref 0 in
+      walk_texpr
+        (fun e -> match e.e with
+           | XCall (_, args, _) -> List.iter (fun a -> if a.amode = MMut then iter_vars (fun x -> if x.vid = f.vid then writes := 2) a.a) args
+           | _ -> ())
+        (fun s -> match s.st with SAssign (p, _) when p.root.vid = f.vid -> incr writes | _ -> ())
+        body;
+      let sets_f (s : tstmt) = match s.st with
+        | SExpr { e = XIf (_, { e = XBlock ([ { st = SAssign ({ root; via = None; path = []; _ }, { e = XLit (LBool true); _ }); _ } ],
+                                             { e = XLit LUnit; _ }); _ },
+                           { e = XLit LUnit | XBlock ([], { e = XLit LUnit; _ }); _ }); _ } -> root.vid = f.vid
+        | _ -> false in
+      let rec scalar (e : texpr) = match e.e with
+        | XLit _ | XVar _ -> true
+        | XBin (_, a, b) -> scalar a && scalar b
+        | XNeg a | XNot a | XConv a -> scalar a
+        | _ -> false in
+      let simple (s : tstmt) = match s.st with
+        | SAssign ({ root; via = None; path = []; _ }, e) ->
+            (match repr root.vty with TInt _ | TFloat | TF32 | TBool -> true | _ -> false)
+            && not root.vcell && not root.vcaptured && root.vid <> f.vid && scalar e
+        | _ -> false in
+      let rec split acc = function
+        | s :: rest when sets_f s -> Some (List.rev acc, s, rest)
+        | s :: rest -> split (s :: acc) rest
+        | [] -> None in
+      (match split [] ss with
+       | Some (before, ({ st = SExpr ({ e = XIf (e, ({ e = XBlock ([ set ], _); _ } as yes), no); _ } as ife); _ } as s), rest)
+         when !writes = 1 && List.length rest <= 3 && List.for_all simple rest ->
+           let yes = { yes with e = XBlock ((set :: rest) @ [ { st = SBreak; sl = s.sl } ], unit_e) } in
+           { body with e = XBlock (before @ ({ s with st = SExpr { ife with e = XIf (e, yes, no) } } :: rest), unit_e) }
+       | _ -> body)
+  | _ -> body
+
+(* A product of two Float variables that the body of a loop computes before its first assignment
+   to either, and again after its last (on the way of every round), is carried to the next round
+   in a variable, as gcc finds by itself and clang does not: one product less each round, the
+   squares of z in mandelbrot. Returns the statement that starts the variable before the loop. *)
+and carry_products fc (test : texpr) (body : texpr) : tstmt list * texpr =
+  match body.e with
+  | XBlock (_, ({ e = XLit LUnit; _ } as unit_e)) ->
+      let bad = ref false in
+      walk_texpr (fun e -> match e.e with XLambda _ | XComp _ -> bad := true | _ -> ())
+        (fun s -> match s.st with SContinue | SYield _ | SLocalFn _ -> bad := true | _ -> ()) body;
+      if !bad then ([], body) else
+      let one (s : tstmt) = { body with e = XBlock ([ s ], unit_e) } in
+      let assigns (v : var) (s : tstmt) =
+        let r = ref false in
+        walk_texpr
+          (fun e -> match e.e with
+             | XCall (_, args, _) -> List.iter (fun a -> if a.amode = MMut then iter_vars (fun x -> if x.vid = v.vid then r := true) a.a) args
+             | _ -> ())
+          (fun s -> match s.st with SAssign (p, _) when p.root.vid = v.vid -> r := true | _ -> ())
+          (one s);
+        !r in
+      let key (e : texpr) = match e.e, repr e.ty with
+        | XBin (Mul, { e = XVar a; _ }, { e = XVar b; _ }), TFloat
+          when Hashtbl.mem fc.vars a.vid && Hashtbl.mem fc.vars b.vid
+               && not a.vcell && not b.vcell && not a.vcaptured && not b.vcaptured -> Some (a.vid, b.vid)
+        | _ -> None in
+      let prods = ref [] in
+      walk_texpr (fun e -> match key e with
+          | Some k when not (List.mem_assoc k !prods) -> prods := (k, e) :: !prods
+          | _ -> ()) (fun _ -> ()) body;
+      (* put [x] in place of the product: everywhere, or with [uncond] only where it is always evaluated *)
+      let subst k (x : texpr) ~uncond (s : tstmt) =
+        let n = ref 0 in
+        let rec go (e : texpr) = if key e = Some k then (incr n; x) else
+          match e.e with
+          | XBin ((And | Or) as op, a, b) -> { e with e = XBin (op, go a, if uncond then b else go b) }
+          | XBin (op, a, b) -> { e with e = XBin (op, go a, go b) }
+          | XNeg a -> { e with e = XNeg (go a) }
+          | XNot a -> { e with e = XNot (go a) }
+          | XConv a -> { e with e = XConv (go a) }
+          | XIf (a, b, c) -> { e with e = XIf (go a, (if uncond then b else go b), if uncond then c else go c) }
+          | _ -> e in
+        let st = match s.st with
+          | SExpr e -> SExpr (go e)
+          | SLet (p, e) -> SLet (p, go e)
+          | SVar (v, e) -> SVar (v, go e)
+          | SAssign (p, e) -> SAssign (p, go e)
+          | st -> st in
+        ({ s with st }, !n) in
+      let carry (pre, ss) (k, (prod : texpr)) =
+        let a, b = match prod.e with XBin (_, { e = XVar a; _ }, { e = XVar b; _ }) -> (a, b) | _ -> assert false in
+        let writes s = assigns a s || assigns b s in
+        if not (List.exists writes ss) || writes { st = SExpr test; sl = test.l } || List.length pre >= 4 then (pre, ss) else
+        let arr = Array.of_list ss in
+        let n = Array.length arr in
+        let first = ref n and last = ref (-1) in
+        Array.iteri (fun i s -> if writes s then (if i < !first then first := i; last := i)) arr;
+        let v = new_var "sq" prod.ty true VLocal in
+        let xv = { prod with e = XVar v } in
+        (* where it is computed again, always, after the last assignment *)
+        let late = ref None in
+        for i = n - 1 downto !last + 1 do
+          if snd (subst k xv ~uncond:true arr.(i)) > 0 then late := Some i
+        done;
+        let early_ok i = i < !first || (i = !first && match arr.(i).st with
+            | SAssign ({ via = None; path = []; _ }, e) -> not (writes { (arr.(i)) with st = SExpr e })
+            | _ -> false) in
+        let early = ref 0 in
+        let arr' = Array.mapi (fun i s -> if early_ok i then (let s', c = subst k xv ~uncond:false s in early := !early + c; s') else s) arr in
+        match !late with
+        | Some l when !early > 0 ->
+            let out = ref [] in
+            Array.iteri (fun i s ->
+                if i = l then begin
+                  let s', _ = subst k xv ~uncond:true s in
+                  out := s' :: { st = SAssign ({ root = v; via = None; path = []; pty = prod.ty }, prod); sl = s.sl } :: !out
+                end else out := s :: !out) arr';
+            ({ st = SVar (v, prod); sl = prod.l } :: pre, List.rev !out)
+        | _ -> (pre, ss)
+      in
+      let ss = match body.e with XBlock (ss, _) -> ss | _ -> assert false in
+      let pre, ss = List.fold_left carry ([], ss) (List.rev !prods) in
+      (List.rev pre, { body with e = XBlock (ss, unit_e) })
+  | _ -> ([], body)
+
+
+(* How many times over the C compiler is asked to write a loop with this body, as Rust's compiler
+   does by itself: a loop of a few instructions is otherwise held up by its own test and jump.
+   Four times for a body without a test, which then runs out of order across the copies; twice for
+   one with a test, whose copies the branch predictor must tell apart; not at all for a body with
+   a loop of its own, or one in a function that yields, whose yields jump into it. A yield of a
+   function written in place stands for the body of the loop it was written for. *)
+and unroll_by ?(ctx = !inl_ctx) (body : texpr) : int =
+  let loops = ref false and tests = ref false and yields = ref false in
+  walk_texpr (fun (x : texpr) -> match x.e with
+      | XIf _ | XMatch _ | XTry _ | XFail _ -> tests := true
+      | XComp _ | XLambda _ -> loops := true
+      | _ -> ())
+    (fun (s : tstmt) -> match s.st with
+       | SWhile _ | SFor _ | SLocalFn _ -> loops := true
+       | SBreak | SContinue | SReturn _ | SAssert _ | SCheck _ -> tests := true
+       | SYield _ -> yields := true
+       | _ -> ()) body;
+  (* Integer arithmetic that traps on overflow is a way out of the loop too, counted here in the
+     body and in the functions it calls by name. Clang unrolls a loop with many such ways out
+     badly four times over (each copy waits on the tests of the last), well twice. *)
+  let traps = ref 0 in
+  let count_traps =
+    walk_texpr (fun (x : texpr) -> match x.e, x.ty with
+        | XBin ((Add | Sub | Mul), _, _), TInt _ -> incr traps
+        | _ -> ())
+      (fun _ -> ()) in
+  count_traps body;
+  walk_texpr (fun (x : texpr) -> match x.e with
+      | XCall (CFn (u, _), _, _) ->
+          (match Hashtbl.find_opt !unroll_fns u with Some f -> count_traps f.fbody | None -> ())
+      | _ -> ())
+    (fun _ -> ()) body;
+  let many_traps = !traps >= 3 in
+  if !loops then 1
+  else if !yields then
+    (match ctx with
+     | Some i -> let k = unroll_by ~ctx:i.iouter i.ibody in if k <= 1 then k else if !tests then 2 else k
+     | None -> 1)
+  else if !tests || many_traps then 2 else 4
 
 (* The function instances a call runs, in a function compiled with the type arguments [sub]: the
    function it names, or the method of the impl that a trait call is resolved to, as when the call
@@ -4029,6 +4547,22 @@ and hoistable (v : var) (body : texpr list) : bool option =
   if v.vcell then None else if List.for_all ok body then Some !writes else None
 
 (* ---------- statements ---------- *)
+
+(* An array literal that stays (section 10.2), built in this frame: a block of the array's size in
+   which its elements are written, with a count that is not kept. Its elements hold nothing counted
+   (Escape.count_free), so there is nothing to release, and nothing can keep it. A debug build counts
+   it all the same and checks, where it ends, that nothing kept it. *)
+and stack_array_of fc elt (es : texpr list) : string =
+  let st = fc.st in
+  let vs = List.map (fun x -> tmp fc elt (own fc (expr fc x) x.ty)) es in
+  let n = List.length vs in
+  let b = fresh st "_sa" in
+  let ec = cty st elt in
+  line fc "_Alignas(16) char %s_b[sizeof(StnArray) + %d * sizeof(%s)]; StnArray* %s = (StnArray*)%s_b;" b n ec b b;
+  line fc "%s->h = (stn_header){ .rc = 1, .flags = %s }; %s->len = %s->cap = %d; %s->ops = %s;" b
+    (if st.debug then "0" else "STN_NOCOUNT") b b n b (elem_ops st elt);
+  List.iteri (fun i v -> line fc "((%s*)%s->data)[%d] = %s;" ec b i v) vs;
+  b
 
 (* The cell of a variable that closures share (section 13.3): a heap block, or a place in this frame
    when none of those closures can outlive the block (section 10.2). The result is the kind its
@@ -4917,7 +5451,7 @@ and fuse_loop ?(held = false) ?(convs = []) fc (g : lazy_gen) (p : tpat) (body :
   inl_stack := g.lu :: saved_stack;
   let saved_open = !inl_open in
   inl_open := g.lu :: saved_open;
-  inl_ctx := Some { ibrk = id; iyield = (fun (e : texpr) ->
+  inl_ctx := Some { ibrk = id; ibody = body; iouter = saved_ctx; iyield = (fun (e : texpr) ->
       (* at the yield: the value, bound as the loop binds it, and the body of the loop *)
       let cur = fg in
       let x = expr cur e in
@@ -4981,7 +5515,17 @@ and stmt fc (s : tstmt) =
      when String.length v.vname > 7 && String.sub v.vname 0 7 = "__iter_"
           && (match Hashtbl.find_opt fc.st.prog.fns u with Some f -> List.mem "yield" f.fsig.smods && not (hands_on f.fbody) | None -> false) ->
        Hashtbl.replace gen_known v.vid (inst_name u (List.map (ts fc) tys) ^ "_step")
+   | SVar (v, { e = XVar p; _ }) when Hashtbl.mem known_producer p.vid ->
+       Hashtbl.replace known_producer v.vid (Hashtbl.find known_producer p.vid)
+   (* a name that is never assigned again keeps the bound of what it was given *)
+   | SLet (TPVar v, init) when not v.vmut && not v.vcell ->
+       Option.iter (Hashtbl.replace fc.natural_max v.vid) (natural_value fc init);
+       (match init.e with
+        | XCall (CBuiltin ("len@Array", _), [ { a = { e = XVar arr; _ }; _ } ], _) when fixed_array arr ->
+            Hashtbl.replace len_names v.vid arr.vid
+        | _ -> ())
    | _ -> ());
+  last_instance := "";
   let saved = !(fc.st.cur) in
   (match s.st with
    | SLet (p, _) -> List.iter (fun (v : var) -> Hashtbl.remove u_vars v.vid; Hashtbl.remove u_views v.vid) (u_pat_vars p)
@@ -4992,6 +5536,11 @@ and stmt fc (s : tstmt) =
   if looping then incr u_depth;
   stmt_at fc s;
   if looping then decr u_depth;
+  (* the iterator may be of an instance written for the closures it was given (see spec_instance) *)
+  (match s.st with
+   | SVar (v, { e = XCall (CFn _, _, _); _ }) when Hashtbl.mem gen_known v.vid && !last_instance <> "" ->
+       Hashtbl.replace gen_known v.vid (!last_instance ^ "_step")
+   | _ -> ());
   (* what follows the statement is not the statement's: releases at the end of a block, say *)
   note fc saved
 
@@ -5000,6 +5549,30 @@ and stmt_at fc (s : tstmt) =
   note fc (s.sl, "this statement");
   push fc FStmt;
   (match s.st with
+   | SLet (TPVar v, ({ e = XArray es; _ } as e)) when Escape.array_stays v && stacks_on () ->
+       (* an array that stays is built in the frame of its block (section 10.2) *)
+       let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
+       let a = stack_array_of fc elt es in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc a (TNamed ("__stack_array", [ elt ]));
+       declare_var ~owned:false fc v a;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SLet (TPVar v, ({ e = XComp (body, comps); _ } as e)) when Escape.array_stays v && stacks_on () ->
+       (* a comprehension that stays is built on the value stack, which the end of the scope
+          takes back to the mark *)
+       let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       let a = comprehension fc (ts fc e.ty) body comps ~region:true in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       own_in fc m (TNamed ("__vs_mark", []));
+       own_in fc a (TNamed ("__stack_array", [ elt ]));
+       declare_var ~owned:false fc v a;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, e) when borrows_array_string fc v e ->
        let c = (expr fc e).c in
        let f = List.hd fc.frames in
@@ -5298,11 +5871,26 @@ and stmt_at fc (s : tstmt) =
            drop_until fc (fun f -> f.fk = FLoop);
            line fc "continue;")
    | SWhile (c, body) ->
+       let body = flag_exit c body in
+       let pre, body = if Sys.getenv_opt "STN_NO_CARRY" = None then carry_products fc c body else ([], body) in
+       List.iter (stmt fc) pre;
        with_hoisted fc [ c; body ] @@ fun () ->
+       let start = Buffer.length fc.b in
        line fc "for (;;) {";
+       let head = Buffer.length fc.b in
        fc.ind <- fc.ind + 1;
        push fc FLoop;
        let cv = cond fc c in
+       (* a test that is one C expression is written as the loop's own, which the loop may then be
+          unrolled by (see unroll_by) *)
+       let by = unroll_by body in
+       if Buffer.length fc.b = head && by > 1 then begin
+         Buffer.truncate fc.b start;
+         fc.ind <- fc.ind - 1;
+         line fc "#pragma GCC unroll %d" by;
+         line fc "while (%s) {" cv;
+         fc.ind <- fc.ind + 1
+       end else
        line fc "if (!%s) break;" cv;
        push fc FScope;
        discard fc body;
@@ -5411,6 +5999,9 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let ok =
         match (arg 0).a.e with
         | XVar v when Hashtbl.mem gen_known v.vid -> tmp fc TBool (Printf.sprintf "%s(%s, &%s)" (Hashtbl.find gen_known v.vid) it x)
+        | XVar v when Hashtbl.mem known_producer v.vid ->
+            let p = Hashtbl.find known_producer v.vid in
+            tmp fc TBool (Printf.sprintf "stn_iter_next_as(%s, &%s, %s_resume, %s_step)" it x p p)
         | _ -> tmp fc TBool (Printf.sprintf "stn_iter_next(%s, &%s)" it x) in
       (* an iterator that can fail: the failure is this call's *)
       (match repr (ts fc (arg 0).a.ty) with
@@ -5958,7 +6549,35 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   | _ -> unsupported e.l "built-in %s is not implemented in the C backend" name
 
 (* ---------- function instances ---------- *)
-let compile_instance st cname uname tys =
+let rec compile_instance st cname uname tys =
+  match Hashtbl.find_opt spec_bounds cname with
+  | Some bounded ->
+      let tf = Hashtbl.find st.prog.fns uname in
+      instance_bounds := List.map (fun (i, b) -> ((List.nth tf.fparams i).vid, b)) bounded;
+      Fun.protect ~finally:(fun () -> instance_bounds := [])
+        (fun () -> compile_producers st cname uname tys)
+  | None -> compile_producers st cname uname tys
+
+and compile_producers st cname uname tys =
+  match Hashtbl.find_opt spec_producers cname with
+  | Some fed ->
+      let tf = Hashtbl.find st.prog.fns uname in
+      let vids = List.map (fun (i, p) -> let v = (List.nth tf.fparams i).vid in Hashtbl.replace known_producer v p; v) fed in
+      Fun.protect ~finally:(fun () -> List.iter (Hashtbl.remove known_producer) vids)
+        (fun () -> compile_codes st cname uname tys)
+  | None -> compile_codes st cname uname tys
+
+and compile_codes st cname uname tys =
+  match Hashtbl.find_opt spec_codes cname with
+  | Some known ->
+      (* the parameters given a closure with known code call that code by name *)
+      let tf = Hashtbl.find st.prog.fns uname in
+      let vids = List.map (fun (i, c) -> let v = (List.nth tf.fparams i).vid in Hashtbl.replace known_code v c; v) known in
+      Fun.protect ~finally:(fun () -> List.iter (Hashtbl.remove known_code) vids)
+        (fun () -> compile_instance_of st cname uname tys)
+  | None -> compile_instance_of st cname uname tys
+
+and compile_instance_of st cname uname tys =
   st.compiling := cname;
   let tf = Hashtbl.find st.prog.fns uname in
   let sg = tf.fsig in
@@ -5988,6 +6607,7 @@ let compile_instance st cname uname tys =
   pr st.protos "%s;\n" header;
   let b = Buffer.create 4096 in
   let fc = { st; b; ind = 1; sub; frames = []; can_fail; ret; vars = Hashtbl.create 32; self_struct = None; cached = Hashtbl.create 4; natural_max = Hashtbl.create 4; unique_arrays = []; loop_indices = []; checked_ranges = []; unchecked_pops = []; lend = sg.slend } in
+  List.iter (fun (v, b) -> Hashtbl.replace fc.natural_max v b) !instance_bounds;
   (* A C compiler guesses how often each block runs, and treats the late arms of a long chain of
      tests as cold: a loop inlined there is then compiled for size, without the conditional moves
      it would get anywhere else. Every Starnite function is compiled for speed instead. *)
@@ -6125,7 +6745,9 @@ let compile_instance st cname uname tys =
        compiler can write it into the loop; _resume is the same behind a pointer *)
     pr st.protos "static inline uint8_t %s_step(StnIter* _it, void* _outv);\nstatic uint8_t %s_resume(StnIter* _it, void* _outv);\nstatic void %s_release(void* _p);\n" cname cname cname;
     List.iter (fun nme -> pr b "#define %s (_f->%s)\n" nme nme) names;
-    pr b "STN_HOT static inline uint8_t %s_step(StnIter* _it, void* _outv) {\n" cname;
+    (* a small body is written into each loop that calls it by name, whatever clang judges *)
+    pr b "STN_HOT %sstatic inline uint8_t %s_step(StnIter* _it, void* _outv) {\n"
+      (if String.length body <= 4000 then "STN_STEP_INLINE " else "") cname;
     pr b "  struct %s* _f = (struct %s*)_it; %s* _out = (%s*)_outv; (void)_out;\n" frame frame (cty st item) (cty st item);
     pr b "  switch (_f->h.state) { case 0: break;%s default: return 0; }\n"
       (String.concat "" (List.init g.gstates (fun i -> Printf.sprintf " case %d: goto _y%d;" (i + 1) (i + 1))));
@@ -6140,7 +6762,7 @@ let compile_instance st cname uname tys =
       lent;
     List.iter (fun nme -> pr b "#undef %s\n" nme) names;
     (* the function the program calls only makes the frame *)
-    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL; _f->h.failed = 0;\n" header frame frame frame cname cname;
+    pr b "%s {\n  struct %s* _f = (struct %s*)stn_alloc(sizeof(struct %s));\n  _f->h.resume = %s_resume; _f->h.release = %s_release; _f->h.state = 0;\n  _f->h.active = NULL; _f->h.parent = NULL; _f->h.delegate = NULL;\n" header frame frame frame cname cname;
     List.iter (fun (v, m, t) ->
         let nme = var_name v in
         pr b "  _f->%s = %s;\n" nme (if m = MBorrow then dup_expr st t nme else nme)) params;
@@ -6239,8 +6861,55 @@ let compile_instance st cname uname tys =
   pr b "}\n\n";
   st.in_main := false;
   record ();
-  Buffer.add_buffer st.funcs b
+  Buffer.add_buffer st.funcs b;
+  if not (is_main || st.debug) then self_copies st cname header (Buffer.contents b)
   end
+
+(* A small function that calls itself, other than as its last act, is written out four times, each
+   calling the next and the last the first. GCC writes such a function into itself a few levels
+   deep, which saves most of the calls; Clang never writes a function into itself, but it does
+   write in the next of the copies, which comes to the same. GCC is given the one function, which
+   it runs a little faster than the copies. *)
+and self_copies st cname header text =
+  let n = String.length text and k = String.length cname in
+  let ident c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' in
+  (* where the name is a call: not part of a longer name, and followed by its arguments *)
+  let calls =
+    let rec go i acc =
+      if i + k + 1 > n then List.rev acc
+      else if String.sub text i k = cname && text.[i + k] = '(' && (i = 0 || not (ident text.[i - 1])) then go (i + k) (i :: acc)
+      else go (i + 1) acc in
+    go 0 [] in
+  let has s = let m = String.length s in
+    let rec go i = i + m <= n && (String.sub text i m = s || go (i + 1)) in go 0 in
+  match calls with
+  | _ :: (_ :: _ as inner) when n <= 1600 && List.length inner <= 2 && not (has "\n  static ") ->
+      let copies = 4 in
+      let name j = if j = 0 then cname else Printf.sprintf "%s_r%d" cname j in
+      let rename_in s with_ = (* the header's name only *)
+        let i = (let rec go i = if String.sub s i k = cname && s.[i + k] = '(' then i else go (i + 1) in go 0) in
+        String.sub s 0 i ^ with_ ^ String.sub s (i + k) (String.length s - i - k) in
+      pr st.protos "#if defined(__clang__)\n";
+      for j = 1 to copies - 1 do pr st.protos "%s;\n" (rename_in header (name j)) done;
+      pr st.protos "#endif\n";
+      let copy j =
+        (* the header keeps its own name, every call names the next copy *)
+        let b = Buffer.create n in
+        let header_at = List.hd calls in
+        let last = List.fold_left (fun pos i ->
+            Buffer.add_string b (String.sub text pos (i - pos));
+            Buffer.add_string b (if i = header_at then name j else name ((j + 1) mod copies));
+            i + k) 0 calls in
+        Buffer.add_string b (String.sub text last (n - last));
+        Buffer.contents b in
+      (* the function written already calls itself: it is replaced by the first copy *)
+      Buffer.truncate st.funcs (Buffer.length st.funcs - n);
+      Buffer.add_string st.funcs "#if defined(__clang__)\n";
+      for j = 0 to copies - 1 do Buffer.add_string st.funcs (copy j) done;
+      Buffer.add_string st.funcs "#else\n";
+      Buffer.add_string st.funcs text;
+      Buffer.add_string st.funcs "#endif\n"
+  | _ -> ()
 
 let () =
   request_instance :=
@@ -6414,6 +7083,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   Escape.compute prog;
   Escape.compute_locals prog;
   Escape.compute_inlined prog;
+  Escape.compute_arrays prog;
   if not !u_inferring then begin
     (* which results are unique without being declared so: see u_inferred *)
     Hashtbl.reset u_inferred;
@@ -6451,6 +7121,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
       end in
     Fun.protect ~finally:(fun () -> u_inferring := false) (fun () -> pass 12)
   end;
+  unroll_fns := prog.fns;
   let st = {
     prog; fwd = Buffer.create 1024; typedefs = Buffer.create 4096; boxed_bodies = Buffer.create 1024;
     protos = Buffer.create 4096; helpers = Buffer.create 4096; funcs = Buffer.create 16384;

@@ -16,6 +16,17 @@ let advance st = if st.pos < Array.length st.toks - 1 then st.pos <- st.pos + 1
 let fail st fmt =
   Printf.ksprintf (fun m -> raise (Error ("E0100", loc st, m))) fmt
 
+(* How deeply expressions, blocks, types and patterns may nest. The compiler and the C compiler
+   after it follow a program by recursion, and how deep that can go depends on the platform's
+   stack, so a program nested deeper than any written by hand is refused here, the same way on
+   every platform, before a later pass could run out of stack. *)
+let max_depth = 256
+let depth = ref 0
+let nest st f =
+  if !depth >= max_depth then raise (Error ("E0100", loc st, "the program is nested too deeply to be compiled"));
+  incr depth;
+  Fun.protect ~finally:(fun () -> decr depth) f
+
 let unexpected st what =
   fail st "expected %s, found %s" what (show_tok (peek st))
 
@@ -62,7 +73,9 @@ let comma_list st close f =
 
 (* ---------- types ---------- *)
 
-let rec parse_type st : ty =
+let rec parse_type st = nest st (fun () -> parse_type_ st)
+
+and parse_type_ st : ty =
   let l = loc st in
   let qual =
     match peek st with
@@ -157,7 +170,9 @@ and parse_type_errs st : ty =
       TyPath ([ "Iter" ], t :: errs [], l)
   | t -> t
 
-let rec parse_pattern st : pattern =
+let rec parse_pattern st = nest st (fun () -> parse_pattern_ st)
+
+and parse_pattern_ st : pattern =
   let l = loc st in
   let mk p = { p; ploc_ = l } in
   match peek st with
@@ -219,7 +234,9 @@ let light_params = ref false
 
 let fragment_parser : (loc -> string -> expr) ref = ref (fun _ _ -> assert false)
 
-let rec parse_expr st : expr =
+let rec parse_expr st = nest st (fun () -> parse_expr_ st)
+
+and parse_expr_ st : expr =
   if is_kw st "fn" && (match peek_at st 1 with OP "(" -> true | _ -> false) then parse_lambda st
   else parse_or st
 
@@ -269,7 +286,7 @@ and parse_and st =
 
 and parse_not st =
   let l = loc st in
-  if is_kw st "not" then (advance st; mk (Unop ("not", parse_not st)) l) else parse_cmp st
+  if is_kw st "not" then (advance st; mk (Unop ("not", nest st (fun () -> parse_not st))) l) else parse_cmp st
 
 and parse_cmp st =
   let lhs = parse_set st in
@@ -312,8 +329,8 @@ and parse_mul st =
 and parse_unary st =
   let l = loc st in
   match peek st with
-  | OP "-" -> advance st; mk (Unop ("-", parse_unary st)) l
-  | KW ("iso" | "spawn" | "try" as k) -> advance st; mk (Unop (k, parse_unary st)) l
+  | OP "-" -> advance st; mk (Unop ("-", nest st (fun () -> parse_unary st))) l
+  | KW ("iso" | "spawn" | "try" as k) -> advance st; mk (Unop (k, nest st (fun () -> parse_unary st))) l
   | _ -> parse_postfix st
 
 and parse_postfix st =
@@ -489,7 +506,9 @@ let present (p : pattern) : pattern =
   | PVar _ | PTuple _ -> { p with p = PCtor ([ "Some" ], Some [ p ]) }
   | _ -> p
 
-let rec parse_block st : block =
+let rec parse_block st = nest st (fun () -> parse_block_ st)
+
+and parse_block_ st : block =
   (* the ':' or '->' before the block has been consumed *)
   match peek st with
   | NEWLINE ->
@@ -1109,6 +1128,7 @@ let parse_item st : item =
       end
 
 let parse_tokens file toks =
+  depth := 0;
   let st = { toks; pos = 0; file } in
   let rec go acc =
     match peek st with

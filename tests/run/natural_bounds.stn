@@ -1,0 +1,35 @@
+# Arithmetic on nonnegative values with known bounds: a small function called with loop
+# indices gets an instance that writes as plain C what cannot overflow, keeps the checks of
+# what can, and a range up to the length of a fixed array reads it without index checks.
+fn a(i: Int, j: Int) -> Float:
+    1.0 / Float((i + j) * (i + j + 1) / 2 + i + 1)
+
+fn tri(i: Int, j: Int) -> Int:
+    (i + j) * (i + j + 1) / 2 + i % 7
+
+fn scaled(i: Int) -> Int:
+    i * 4611686018427387904 / 3
+
+fn sum_upto(v: Array[Int]) -> Int:
+    let n = len(v)
+    var s = 0
+    for i in 0..n:
+        s += v[i] / 3 + v[i] % 5
+    s
+
+fn main():
+    let n = 40
+    var s = 0.0
+    var t = 0
+    for i in 0..n:
+        for j in 0..n:
+            s += a(i, j)
+            t += tri(i, j)
+    print(f"{s} {t}")
+    print(f"{tri(3000000000, 0)} {sum_upto([-7, 8, 9, -10, 11])}")
+    var v = [5, 6, 7]
+    for i in 0..len(v):
+        v[i] = v[i] * 2
+    print(f"{v}")
+    for i in 0..3:
+        print(f"{scaled(i)}")
