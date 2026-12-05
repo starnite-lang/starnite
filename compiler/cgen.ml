@@ -1610,7 +1610,7 @@ and parts fc (es : texpr list) : string list =
   let home = List.hd fc.frames in
   let vs = List.map (fun (x : texpr) ->
       let v = tmp fc x.ty (own fc (expr fc x) x.ty) in
-      home.owned <- (v, ts fc x.ty) :: home.owned;
+      if rc fc x.ty then home.owned <- (v, ts fc x.ty) :: home.owned;
       v) es in
   home.owned <- List.filter (fun (n, _) -> not (List.mem n vs)) home.owned;
   vs

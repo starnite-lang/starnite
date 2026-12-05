@@ -18,6 +18,9 @@ fn both() -> Opt2 ! Bad:
 type Box[T] = struct(first: T, second: T)
 fn boxed[T](x: T, i: Int) -> Box[T] ! Bad:
     Box(x, if i == 3: fail(Oops) else: x)
+type Mixed = struct(n: Int, s: Str, m: Int)
+fn mixed(i: Int) -> Mixed ! Bad:
+    Mixed(i, vet(i), i +% 1)
 fn main():
     var failed = 0
     for round in 0..50:
@@ -36,7 +39,19 @@ fn main():
         match try boxed(f"kept {round}", 3):
             Ok(_) -> print("ok")
             Err(_) -> failed += 1
+        match try boxed(round, 3):
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
+        match try mixed(3):
+            Ok(_) -> print("ok")
+            Err(_) -> failed += 1
     match try boxed("whole", 1):
         Ok(b) -> print(f"{b.first} {b.second}")
+        Err(_) -> print("failed")
+    match try boxed(7, 1):
+        Ok(b) -> print(f"{b.first} {b.second}")
+        Err(_) -> print("failed")
+    match try mixed(4):
+        Ok(m) -> print(f"{m.n} {m.m}")
         Err(_) -> print("failed")
     print(f"{failed} failed")
