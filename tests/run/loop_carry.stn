@@ -1,0 +1,88 @@
+# Loops left at once where a flag is set, and products carried from one round to the next
+
+fn escape_time(cr: Float, ci: Float) -> Int:
+    var zr = 0.0
+    var zi = 0.0
+    var i = 0
+    var escaped = false
+    while i < 100 and not escaped:
+        let tr = zr * zr - zi * zi + cr
+        zi = 2.0 * zr * zi + ci
+        zr = tr
+        if zr * zr + zi * zi > 4.0:
+            escaped = true
+        i += 1
+    if escaped:
+        return i
+    return -1
+
+# the products change in a branch, and one round skips the late product
+fn wobble(n: Int) -> Float:
+    var a = 1.5
+    var b = 0.5
+    var total = 0.0
+    var k = 0
+    while k < n:
+        total = total + a * b
+        if k % 3 == 0:
+            a = a + 0.25
+        else:
+            b = b - 0.125
+        total = total + a * b * 0.5
+        k += 1
+    return total
+
+# a flag set where the rest of the body still has work to do
+fn first_over(xs: Array[Int], limit: Int) -> (Int, Int, Bool):
+    var i = 0
+    var seen = 0
+    var found = false
+    while i < len(xs) and not found:
+        seen += xs[i]
+        if seen > limit:
+            found = true
+        i += 1
+        seen = seen * 1
+    return (i, seen, found)
+
+# continue in the body: nothing is carried
+fn skipping(n: Int) -> Float:
+    var x = 1.0
+    var s = 0.0
+    var k = 0
+    while k < n:
+        k += 1
+        s = s + x * x
+        if k % 2 == 0:
+            continue
+        x = x + 1.0
+        s = s + x * x
+    return s
+
+# the rest of the body traps after the flag is set
+fn trap_after(start: Int) -> Int:
+    var i = start
+    var done = false
+    while not done:
+        if i > 9223372036854775800:
+            done = true
+        i += 1
+    return i
+
+fn main():
+    var counts = [0, 0, 0]
+    for y in 0..40:
+        for x in 0..60:
+            let t = escape_time(3.0 * Float(x) / 60.0 - 2.0, 2.0 * Float(y) / 40.0 - 1.0)
+            if t < 0:
+                counts[0] += 1
+            elif t < 10:
+                counts[1] += 1
+            else:
+                counts[2] += 1
+    print(f"{counts}")
+    print(f"{wobble(10)} {wobble(0)}")
+    print(f"{first_over([3, 4, 5, 6], 8)} {first_over([1, 1], 8)}")
+    print(f"{skipping(7)}")
+    print(f"{trap_after(9223372036854775790)}")
+    print(f"{trap_after(9223372036854775807)}")

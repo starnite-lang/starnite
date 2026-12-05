@@ -4096,6 +4096,142 @@ and walk_texpr (fe : texpr -> unit) (fs : tstmt -> unit) (e : texpr) =
   | XLambda lam -> we lam.lbody
   | XComp (b, cs) -> we b; List.iter (fun cp -> wit cp.csrc; Option.iter we cp.ccond) cs
 
+(* A loop `while c and not f` whose body sets f only by a top-level `if e: f = true` leaves at
+   once from there, after the few assignments of scalars that follow it in the body: those would
+   run, then the test, which then fails. That test is left out, so c may only compare. A C
+   compiler otherwise carries f around the loop, and clang pays for it in every round. *)
+and flag_exit (c : texpr) (body : texpr) : texpr =
+  let rec pure (e : texpr) = match e.e with
+    | XLit _ | XVar _ -> true
+    | XNot a -> pure a
+    | XBin ((Eq | Ne | Lt | Le | Gt | Ge | And | Or), a, b) -> pure a && pure b
+    | _ -> false in
+  let flag = match c.e with
+    | XNot { e = XVar f; _ } -> Some f
+    | XBin (And, a, { e = XNot { e = XVar f; _ }; _ }) when pure a -> Some f
+    | _ -> None in
+  match flag, body.e with
+  | Some f, XBlock (ss, ({ e = XLit LUnit; _ } as unit_e)) when f.vmut && not f.vcell && not f.vcaptured ->
+      let writes = ref 0 in
+      walk_texpr
+        (fun e -> match e.e with
+           | XCall (_, args, _) -> List.iter (fun a -> if a.amode = MMut then iter_vars (fun x -> if x.vid = f.vid then writes := 2) a.a) args
+           | _ -> ())
+        (fun s -> match s.st with SAssign (p, _) when p.root.vid = f.vid -> incr writes | _ -> ())
+        body;
+      let sets_f (s : tstmt) = match s.st with
+        | SExpr { e = XIf (_, { e = XBlock ([ { st = SAssign ({ root; via = None; path = []; _ }, { e = XLit (LBool true); _ }); _ } ],
+                                             { e = XLit LUnit; _ }); _ },
+                           { e = XLit LUnit | XBlock ([], { e = XLit LUnit; _ }); _ }); _ } -> root.vid = f.vid
+        | _ -> false in
+      let rec scalar (e : texpr) = match e.e with
+        | XLit _ | XVar _ -> true
+        | XBin (_, a, b) -> scalar a && scalar b
+        | XNeg a | XNot a | XConv a -> scalar a
+        | _ -> false in
+      let simple (s : tstmt) = match s.st with
+        | SAssign ({ root; via = None; path = []; _ }, e) ->
+            (match repr root.vty with TInt _ | TFloat | TF32 | TBool -> true | _ -> false)
+            && not root.vcell && not root.vcaptured && root.vid <> f.vid && scalar e
+        | _ -> false in
+      let rec split acc = function
+        | s :: rest when sets_f s -> Some (List.rev acc, s, rest)
+        | s :: rest -> split (s :: acc) rest
+        | [] -> None in
+      (match split [] ss with
+       | Some (before, ({ st = SExpr ({ e = XIf (e, ({ e = XBlock ([ set ], _); _ } as yes), no); _ } as ife); _ } as s), rest)
+         when !writes = 1 && List.length rest <= 3 && List.for_all simple rest ->
+           let yes = { yes with e = XBlock ((set :: rest) @ [ { st = SBreak; sl = s.sl } ], unit_e) } in
+           { body with e = XBlock (before @ ({ s with st = SExpr { ife with e = XIf (e, yes, no) } } :: rest), unit_e) }
+       | _ -> body)
+  | _ -> body
+
+(* A product of two Float variables that the body of a loop computes before its first assignment
+   to either, and again after its last (on the way of every round), is carried to the next round
+   in a variable, as gcc finds by itself and clang does not: one product less each round, the
+   squares of z in mandelbrot. Returns the statement that starts the variable before the loop. *)
+and carry_products fc (test : texpr) (body : texpr) : tstmt list * texpr =
+  match body.e with
+  | XBlock (_, ({ e = XLit LUnit; _ } as unit_e)) ->
+      let bad = ref false in
+      walk_texpr (fun e -> match e.e with XLambda _ | XComp _ -> bad := true | _ -> ())
+        (fun s -> match s.st with SContinue | SYield _ | SLocalFn _ -> bad := true | _ -> ()) body;
+      if !bad then ([], body) else
+      let one (s : tstmt) = { body with e = XBlock ([ s ], unit_e) } in
+      let assigns (v : var) (s : tstmt) =
+        let r = ref false in
+        walk_texpr
+          (fun e -> match e.e with
+             | XCall (_, args, _) -> List.iter (fun a -> if a.amode = MMut then iter_vars (fun x -> if x.vid = v.vid then r := true) a.a) args
+             | _ -> ())
+          (fun s -> match s.st with SAssign (p, _) when p.root.vid = v.vid -> r := true | _ -> ())
+          (one s);
+        !r in
+      let key (e : texpr) = match e.e, repr e.ty with
+        | XBin (Mul, { e = XVar a; _ }, { e = XVar b; _ }), TFloat
+          when Hashtbl.mem fc.vars a.vid && Hashtbl.mem fc.vars b.vid
+               && not a.vcell && not b.vcell && not a.vcaptured && not b.vcaptured -> Some (a.vid, b.vid)
+        | _ -> None in
+      let prods = ref [] in
+      walk_texpr (fun e -> match key e with
+          | Some k when not (List.mem_assoc k !prods) -> prods := (k, e) :: !prods
+          | _ -> ()) (fun _ -> ()) body;
+      (* put [x] in place of the product: everywhere, or with [uncond] only where it is always evaluated *)
+      let subst k (x : texpr) ~uncond (s : tstmt) =
+        let n = ref 0 in
+        let rec go (e : texpr) = if key e = Some k then (incr n; x) else
+          match e.e with
+          | XBin ((And | Or) as op, a, b) -> { e with e = XBin (op, go a, if uncond then b else go b) }
+          | XBin (op, a, b) -> { e with e = XBin (op, go a, go b) }
+          | XNeg a -> { e with e = XNeg (go a) }
+          | XNot a -> { e with e = XNot (go a) }
+          | XConv a -> { e with e = XConv (go a) }
+          | XIf (a, b, c) -> { e with e = XIf (go a, (if uncond then b else go b), if uncond then c else go c) }
+          | _ -> e in
+        let st = match s.st with
+          | SExpr e -> SExpr (go e)
+          | SLet (p, e) -> SLet (p, go e)
+          | SVar (v, e) -> SVar (v, go e)
+          | SAssign (p, e) -> SAssign (p, go e)
+          | st -> st in
+        ({ s with st }, !n) in
+      let carry (pre, ss) (k, (prod : texpr)) =
+        let a, b = match prod.e with XBin (_, { e = XVar a; _ }, { e = XVar b; _ }) -> (a, b) | _ -> assert false in
+        let writes s = assigns a s || assigns b s in
+        if not (List.exists writes ss) || writes { st = SExpr test; sl = test.l } || List.length pre >= 4 then (pre, ss) else
+        let arr = Array.of_list ss in
+        let n = Array.length arr in
+        let first = ref n and last = ref (-1) in
+        Array.iteri (fun i s -> if writes s then (if i < !first then first := i; last := i)) arr;
+        let v = new_var "sq" prod.ty true VLocal in
+        let xv = { prod with e = XVar v } in
+        (* where it is computed again, always, after the last assignment *)
+        let late = ref None in
+        for i = n - 1 downto !last + 1 do
+          if snd (subst k xv ~uncond:true arr.(i)) > 0 then late := Some i
+        done;
+        let early_ok i = i < !first || (i = !first && match arr.(i).st with
+            | SAssign ({ via = None; path = []; _ }, e) -> not (writes { (arr.(i)) with st = SExpr e })
+            | _ -> false) in
+        let early = ref 0 in
+        let arr' = Array.mapi (fun i s -> if early_ok i then (let s', c = subst k xv ~uncond:false s in early := !early + c; s') else s) arr in
+        match !late with
+        | Some l when !early > 0 ->
+            let out = ref [] in
+            Array.iteri (fun i s ->
+                if i = l then begin
+                  let s', _ = subst k xv ~uncond:true s in
+                  out := s' :: { st = SAssign ({ root = v; via = None; path = []; pty = prod.ty }, prod); sl = s.sl } :: !out
+                end else out := s :: !out) arr';
+            ({ st = SVar (v, prod); sl = prod.l } :: pre, List.rev !out)
+        | _ -> (pre, ss)
+      in
+      let ss = match body.e with XBlock (ss, _) -> ss | _ -> assert false in
+      let pre, ss = List.fold_left carry ([], ss) (List.rev !prods) in
+      (List.rev pre, { body with e = XBlock (ss, unit_e) })
+  | _ -> ([], body)
+
+
 (* How many times over the C compiler is asked to write a loop with this body, as Rust's compiler
    does by itself: a loop of a few instructions is otherwise held up by its own test and jump.
    Four times for a body without a test, which then runs out of order across the copies; twice for
@@ -5735,6 +5871,9 @@ and stmt_at fc (s : tstmt) =
            drop_until fc (fun f -> f.fk = FLoop);
            line fc "continue;")
    | SWhile (c, body) ->
+       let body = flag_exit c body in
+       let pre, body = if Sys.getenv_opt "STN_NO_CARRY" = None then carry_products fc c body else ([], body) in
+       List.iter (stmt fc) pre;
        with_hoisted fc [ c; body ] @@ fun () ->
        let start = Buffer.length fc.b in
        line fc "for (;;) {";
