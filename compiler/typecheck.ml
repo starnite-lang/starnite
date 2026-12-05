@@ -2798,10 +2798,27 @@ and check_assign c l (lhs : Syntax.expr) op (rhs : Syntax.expr) : tstmt =
   end
   else begin
     let bop = String.sub op 0 1 in
+    (* the place is read, then written: an index that may do more than read is evaluated once,
+       before the right side, and its value used for both *)
+    let rec reads (e : texpr) = match e.e with
+      | XLit _ | XVar _ -> true
+      | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> reads a
+      | XBin (_, a, b) | XIndex (a, b) -> reads a && reads b
+      | _ -> false in
+    let lets = ref [] in
+    let path = List.map (function
+        | PIndex i when not (reads i) ->
+            let v = new_var "$index" i.ty false VLocal in
+            lets := { st = SLet (TPVar v, i); sl = l } :: !lets;
+            PIndex (mk (XVar v) i.ty i.l)
+        | x -> x) p.path in
+    let p = { p with path } in
     let cur = fix_place_types c (place_expr p l) in
     (* reuse binop typing on a synthetic tree whose left side is already typed *)
     let tr = infer_binop_typed c l bop cur rhs in
-    { st = SAssign (p, tr); sl = l }
+    let assign = { st = SAssign (p, tr); sl = l } in
+    if !lets = [] then assign
+    else { st = SExpr (mk (XBlock (List.rev !lets @ [ assign ], unit_e l)) TUnit l); sl = l }
   end
 
 (* m[k] = v puts the entry, in the place its key already has or at the end. m[k] += v starts from

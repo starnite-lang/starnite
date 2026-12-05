@@ -5788,8 +5788,13 @@ and stmt_at fc (s : tstmt) =
          let c = cell_ptr fc p.root in
          line fc "if (%s->busy) stn_trap(\"shared cell busy\", %s, \"a shared cell was assigned while it was lent out\");" c (loc_args s.sl)
        end;
+       (* owned while the place is found, whose index may fail; the place then takes it over *)
+       let home = List.hd fc.frames in
+       let counted = rc fc p.pty in
+       if counted then home.owned <- (nv, ts fc p.pty) :: home.owned;
        let lv = place_lvalue fc p in
-       if rc fc p.pty then line fc "%s" (drop_stmt st (ts fc p.pty) lv);
+       if counted then home.owned <- List.filter (fun (n, _) -> n <> nv) home.owned;
+       if counted then line fc "%s" (drop_stmt st (ts fc p.pty) lv);
        line fc "%s = %s;" lv nv;
        if boxy st (ts fc e.ty) then begin
          let fresh = u_is_fresh fc e in
