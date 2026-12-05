@@ -1896,17 +1896,23 @@ and comprehension fc t (body : texpr) (comps : tcomp list) ~region : string =
     | [ { ccond = None; csrc = IArray (_, m); _ } ] -> m <> MMut
     | _ -> false
   in
+  (* an array on the heap is owned by the scope around the comprehension from when it is made
+     until it is whole, so that an element that fails releases it; the caller then takes it *)
+  let home = List.hd fc.frames in
+  let hold () = if not region then home.owned <- (a, t) :: home.owned in
   let count = if counted then begin
       line fc "StnArray* %s;" a;
-      Some (fun n -> line fc "%s = %s;" a (make (Printf.sprintf "stn_comp_room(%s)" n)))
+      Some (fun n -> line fc "%s = %s;" a (make (Printf.sprintf "stn_comp_room(%s)" n)); hold ())
     end else begin
       line fc "StnArray* %s = %s;" a (make "4");
+      hold ();
       None
     end in
   comp_loops fc comps ?count (fun () ->
       let v = own fc (expr fc body) body.ty in
       let n = tmp fc elt v in
       line fc "%s(&%s, %s, %s);" (if region then "STN_VS_PUSH" else "STN_PUSH") a (cty st elt) n);
+  if not region then home.owned <- List.filter (fun (n, _) -> n <> a) home.owned;
   a
 
 (* the loops of a comprehension, with [sink] run for each element, in a statement frame of its own;
