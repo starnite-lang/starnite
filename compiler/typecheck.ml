@@ -196,6 +196,11 @@ let rec type_modules tb t : string list =
    names mean what they mean there. *)
 let default_modules : (Syntax.expr * string) list ref = ref []
 
+(* The arguments of a call, given by name in another order than the parameters, that are to be
+   evaluated before the call, in the order written (section 5.4): by the argument list of the
+   call, which is the same list for each attempt at checking it, the slots of those arguments. *)
+let in_written_order : (Syntax.arg list * int list) list ref = ref []
+
 let in_module tb m f =
   let saved = tb.cur in
   tb.cur <- m;
@@ -1189,7 +1194,34 @@ and check_or_infer c (e : Syntax.expr) (expected : ty option) : texpr =
       mk (XFStr ps) TStr l
   | Name n -> infer_name c l n exp
   | Field (b, f) -> infer_field c l b f exp
-  | Call (f, args) -> infer_call c l f args exp
+  | Call (f, args) -> (
+      let r = infer_call c l f args exp in
+      match List.assq_opt args !in_written_order, r.e with
+      | Some early, XCall (cl, targs, convs) when lend_of c.tb r = None ->
+          (* the arguments written before the last one that does more than read are bound first, in
+             the order written, and the call is given what they came to *)
+          let targs = Array.of_list targs in
+          let lets = ref [] in
+          let bound (e : texpr) =
+            let v = new_var "$arg" e.ty false VLocal in
+            lets := { st = SLet (TPVar v, e); sl = e.l } :: !lets;
+            mk (XVar v) e.ty e.l in
+          (* a mut argument stays the place it names; the indexes on the way to it are found here *)
+          let rec place (e : texpr) = match e.e with
+            | XIndex (b, i) -> let b = place b in { e with e = XIndex (b, (match i.e with XLit _ -> i | _ -> bound i)) }
+            | XField (b, i, f) -> { e with e = XField (place b, i, f) }
+            | XTupleGet (b, i) -> { e with e = XTupleGet (place b, i) }
+            | XCall (CBuiltin ("entry@Map", tys), [ m; k ], cv) ->
+                let m = { m with a = place m.a } in
+                XCall (CBuiltin ("entry@Map", tys), [ m; { k with a = (match k.a.e with XLit _ -> k.a | _ -> bound k.a) } ], cv) |> fun x -> { e with e = x }
+            | _ -> e in
+          List.iter (fun k ->
+              if k < Array.length targs then begin
+                let ta = targs.(k) in
+                targs.(k) <- { ta with a = (if ta.amode = MMut then place ta.a else bound ta.a) }
+              end) early;
+          mk (XBlock (List.rev !lets, { r with e = XCall (cl, Array.to_list targs, convs) })) r.ty l
+      | _ -> r)
   | Bracket (b, args) -> infer_bracket c l b args exp
   | Tuple es ->
       let ets = match exp with Some (TTuple ts) when List.length ts = List.length es -> List.map Option.some ts | _ -> List.map (fun _ -> None) es in
@@ -1630,8 +1662,36 @@ and args_check c l (st : args_state) (slots : int list) : targ list =
                 { amode = m; a = te }
             | None -> assert false))
   in
-  let rec go = function [] -> [] | i :: rest -> (let ta = slot i in ta :: go rest) in
-  go slots
+  (* the arguments are checked in the order they are written, which is the order they run in: a
+     variable read before a `take` of it is not read after it. The result is in the order asked *)
+  let order = written_slots c l st in
+  let rank i = let rec find r = function [] -> max_int | k :: rest -> if k = i then r else find (r + 1) rest in find 0 order in
+  let by_written = List.stable_sort (fun a b -> compare (rank a) (rank b)) slots in
+  let checked = List.map (fun i -> (i, slot i)) by_written in
+  List.map (fun i -> List.assoc i checked) slots
+
+(* The slots of the arguments as they are written: the receiver, the positional ones, then those
+   given by name. A slot left to its default is not among them. *)
+and written_slots c l (st : args_state) : int list =
+  let skip = match st.a_receiver with Some _ -> 1 | None -> 0 in
+  let npos = List.length (List.filter (fun (a : Syntax.arg) -> a.aname = None) st.a_args) in
+  if npos = List.length st.a_args then List.init (skip + npos) Fun.id
+  else
+    let matched = args_matched c l st in
+    let named = List.filter_map (fun (a : Syntax.arg) ->
+        match a.aname with
+        | None -> None
+        | Some n ->
+            let rec find i = function
+              | [] -> None
+              | (_, pn, _, _, _) :: rest -> if pn = n then Some (i + skip) else find (i + 1) rest in
+            find 0 matched) st.a_args in
+    List.init (skip + npos) Fun.id @ named
+
+(* whether the arguments are written in the order of the parameters *)
+and written_in_order c l st =
+  let rec ascending = function a :: (b :: _ as rest) -> a < b && ascending rest | _ -> true in
+  ascending (written_slots c l st)
 
 (* What follows the checking of all the arguments: the effects of the functions passed for
    effect-polymorphic parameters, and the exclusivity of the mut arguments. *)
@@ -1705,6 +1765,29 @@ and args_finish c l (st : args_state) (all : targ list) : targ list * eff list =
               all
         | None -> ())
     all;
+  (* named arguments run in the order they are written. The values the call gets are in the order of
+     its parameters, so when the two differ and an argument does more than read, every argument
+     written up to the last such one is evaluated first, in the order written (see infer) *)
+  let rec reads (e : texpr) = match e.e with
+    | XLit _ | XVar _ | XNone | XFnRef _ -> true
+    | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> reads a
+    | XBin (_, a, b) | XIndex (a, b) -> reads a && reads b
+    | _ -> false in
+  (* the slots of the arguments as they are written: the receiver, the positional ones, then those
+     given by name *)
+  let written = written_slots c l st in
+  (* a mut argument is a place: what it may do is find its indexes *)
+  let busy k = match List.nth_opt all k with Some ta -> not (reads ta.a) | None -> false in
+  in_written_order := List.filter (fun (a, _) -> a != st.a_args) !in_written_order;
+  if not (written_in_order c l st) && List.exists busy written then begin
+    let rec upto acc = function
+      | [] -> []
+      | k :: rest -> let acc = k :: acc in if busy k then List.rev_append acc (upto [] rest) else upto acc rest in
+    let early = List.filter (fun k -> match List.nth_opt all k with
+        | Some ta -> (match ta.a.e with XLit _ -> false | XVar _ -> ta.amode = MBorrow | _ -> true)
+        | None -> false) (upto [] written) in
+    if early <> [] then in_written_order := (st.a_args, early) :: !in_written_order
+  end;
   (all, !poly_effs)
 
 (* Check the arguments of a call against instantiated parameters. *)
@@ -1767,7 +1850,9 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
                against, and nothing it can bind, is touched by it. *)
             let independent (_, _, pt, _) = not (List.exists (fun r -> mentions r pt) bound) in
             let rec leading k = function p :: rest when independent p -> leading (k + 1) rest | _ -> k in
-            let j = if only_fresh then leading 0 ps else 0 in
+            (* the arguments are checked in the order written, so a prefix is kept only when that is
+               the order of the parameters *)
+            let j = if only_fresh && written_in_order c l st then leading 0 ps else 0 in
             let prefix = args_check c l st (List.init j Fun.id) in
             let others = List.init (n - j) (fun k -> j + k) in
             let plain () = finish (prefix @ args_check c l st others) in
@@ -2798,10 +2883,44 @@ and check_assign c l (lhs : Syntax.expr) op (rhs : Syntax.expr) : tstmt =
   end
   else begin
     let bop = String.sub op 0 1 in
+    (* the place is read, then written. Its indexes are found once, before the right side runs:
+       an index that may do more than read is evaluated once, and when the right side may do more
+       than read, an index that reads a var, which the right side may change, is held as it was *)
+    let rec reads (e : texpr) = match e.e with
+      | XLit _ | XVar _ -> true
+      | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> reads a
+      | XBin (_, a, b) | XIndex (a, b) -> reads a && reads b
+      | _ -> false in
     let cur = fix_place_types c (place_expr p l) in
     (* reuse binop typing on a synthetic tree whose left side is already typed *)
     let tr = infer_binop_typed c l bop cur rhs in
-    { st = SAssign (p, tr); sl = l }
+    let calm = match tr.e with XBin (_, a, b) when a == cur -> reads b | _ -> false in
+    (* a variable that is not declared var cannot change, wherever the right side goes *)
+    let rec fixed (e : texpr) = match e.e with
+      | XLit _ -> true
+      | XVar v -> not v.vmut
+      | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> fixed a
+      | XBin (_, a, b) | XIndex (a, b) -> fixed a && fixed b
+      | _ -> false in
+    let held (i : texpr) = not (reads i) || not (calm || fixed i) in
+    if not (List.exists (function PIndex i -> held i | _ -> false) p.path) then { st = SAssign (p, tr); sl = l }
+    else begin
+      let lets = ref [] in
+      let path = List.map (function
+          | PIndex i when held i ->
+              let v = new_var "$index" i.ty false VLocal in
+              lets := { st = SLet (TPVar v, i); sl = l } :: !lets;
+              PIndex (mk (XVar v) i.ty i.l)
+          | x -> x) p.path in
+      let p = { p with path } in
+      let cur' = fix_place_types c (place_expr p l) in
+      let tr = match tr.e with
+        | XBin (o, _, b) -> { tr with e = XBin (o, cur', b) }
+        | XCall (cl, a :: rest, cv) -> { tr with e = XCall (cl, { a with a = cur' } :: rest, cv) }
+        | _ -> assert false in
+      let assign = { st = SAssign (p, tr); sl = l } in
+      { st = SExpr (mk (XBlock (List.rev !lets @ [ assign ], unit_e l)) TUnit l); sl = l }
+    end
   end
 
 (* m[k] = v puts the entry, in the place its key already has or at the end. m[k] += v starts from
@@ -3476,8 +3595,8 @@ let make_sig ?(like : (ty list * ty) option) ?(like_local : bool list = []) tb ~
     | None -> (fd.fexport, no_eff)
   in
   (* `local` is a promise that a caller relies on, so it is taken only where the body is checked
-     against it (section 10.5): on a read-only parameter that is a function or a trait value, of a
-     function that does not yield. Anywhere else it would be trusted and never checked, a type
+     against it (section 10.5): on a read-only parameter that is a function, a trait value, an array,
+     a string or a value of a data type, of a function that does not yield. Anywhere else it would be trusted and never checked, a type
      parameter that a caller fills with a closure among them, so it is refused. *)
   let slocal =
     List.mapi
@@ -3488,12 +3607,13 @@ let make_sig ?(like : (ty list * ty) option) ?(like_local : bool list = []) tb ~
         let local = p.plocal || inherited in
         if local then begin
           let refuse why =
-            err "E0332" p.ploc "'local' cannot be promised of '%s'%s: %s. It is checked on a read-only parameter that is a function or a trait value, in a function that does not yield" p.pname (if inherited then " (the trait says it)" else "") why in
+            err "E0332" p.ploc "'local' cannot be promised of '%s'%s: %s. It is checked on a read-only parameter that is a function, a trait value, an array, a string or a value of a data type, in a function that does not yield" p.pname (if inherited then " (the trait says it)" else "") why in
           if List.mem "yield" fd.fmods then refuse "a function that yields keeps its parameters in its frame, which outlives the call";
           if m <> MBorrow then refuse (if m = MTake then "a parameter taken with 'take' is the function's to keep" else "a 'mut' parameter is a place of the caller's");
           (match repr ty with
-           | TFn _ | TAny _ -> ()
+           | TFn _ | TAny _ | TArray _ | TStr | TNamed _ -> ()
            | TParam n -> refuse (Printf.sprintf "its type is the type parameter %s, which a caller may fill with anything, and the promise is not checked for those yet" n)
+           | TInt _ | TFloat | TF32 | TBool | TChar | TUnit | TDur -> refuse (Printf.sprintf "a value of type %s is copied, and holds nothing that could outlive the call" (show_ty ty))
            | _ -> refuse (Printf.sprintf "its type is %s, and the promise is not checked for that yet" (show_ty ty)))
         end;
         local)

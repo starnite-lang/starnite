@@ -1,0 +1,9 @@
+85 true
+85 true
+85 true
+85 true
+85 true
+400 [a prefix long enough to be on the heap/3] 5
+a prefix long enough to be on the heap#400
+true
+exit 0

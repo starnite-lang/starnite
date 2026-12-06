@@ -1,0 +1,6 @@
+# expect: E0302 6:36
+fn use(n: Int, take xs: Array[Int]) -> Int:
+    len(xs) + n
+fn main():
+    let xs = [1, 2, 3]
+    print(f"{use(xs=take xs, n=len(xs))}")

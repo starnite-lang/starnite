@@ -37,7 +37,8 @@ check "no implicit copies" "$here/copies/unique.refused"
 # that a call hands a shared value keeps its test
 "$starnite" emit-c --release tests/run/unique_inferred.stn > "$tmp/inferred.c" 2>&1
 for f in double negate grown; do
-    body=$(awk "/^STN_HOT static inline .* [a-z_0-9]*${f}[a-z_0-9]*\\(/,/^}/" "$tmp/inferred.c")
+    # the function and its unrolled copies (_r1 and on), not the copy that builds in a region (__in)
+    body=$(awk "/^STN_HOT static inline .* [a-z_0-9]*${f}(_r[0-9]+)?\\(/,/^}/" "$tmp/inferred.c")
     echo "$f: $(printf '%s\n' "$body" | grep -c 'stn_unique(\|stn_array_make_unique') tested, $(printf '%s\n' "$body" | grep -c 'STN_ASSUME_UNIQUE') left out"
 done > "$tmp/out"
 check "inferred" "$here/copies/inferred.expected"

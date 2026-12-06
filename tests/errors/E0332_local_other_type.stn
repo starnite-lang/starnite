@@ -1,6 +1,6 @@
-# expect: E0332 2:9
-fn len2(xs: local Array[Int]) -> Int:
-    len(xs)
+# expect: E0332 2:10
+fn twice(n: local Int) -> Int:
+    n * 2
 
 fn main() ! io:
-    print(f"{len2([1, 2])}")
+    print(f"{twice(2)}")

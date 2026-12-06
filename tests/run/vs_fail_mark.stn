@@ -1,0 +1,39 @@
+# a string joined on the value stack, and a builder's result made in a region of it: when a part
+# or an argument fails, the error leaves the scope, and the scope's mark is released then too
+type Bad* = TooBig(n: Int)
+type Tree = Leaf | Node(l: Tree, v: Int, r: Tree)
+
+fn vet(x: Int) -> Int ! Bad:
+    if x > 5:
+        fail(TooBig(x))
+    x
+
+fn build(depth: Int) -> Tree:
+    if depth == 0:
+        return Leaf
+    Node(build(depth - 1), depth, build(depth - 1))
+
+fn size(t: Tree) -> Int:
+    match t:
+        Leaf -> 0
+        Node(l, _, r) -> size(l) + 1 + size(r)
+
+fn joined(n: Int) -> Int ! Bad:
+    let s = f"{n} and {vet(n)}"
+    len(s)
+
+fn sized(n: Int) -> Int ! Bad:
+    let pad = build(8)
+    let t = build(vet(n))
+    size(t) + size(pad)
+
+fn main():
+    var failed = 0
+    for n in 0..10:
+        match try joined(n):
+            Ok(k) -> failed += 0
+            Err(e) -> failed += 1
+        match try sized(n):
+            Ok(k) -> failed += 0
+            Err(e) -> failed += 1
+    print(f"{failed} failed")

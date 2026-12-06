@@ -1,0 +1,37 @@
+# An error is converted on propagation by a generic From impl, instantiated with the type arguments
+# it is found with: in a plain function, in a generic one, and for a payload that must be released.
+type Low[T] = Low(value: T)
+type High[T] = High(value: T)
+impl[T] From[Low[T]] for High[T]:
+    fn from(e: Low[T]) -> High[T]:
+        match e:
+            Low(x) -> High(x)
+type Tagged[T] = Tagged(tag: Str, value: T)
+impl[T] From[Low[T]] for Tagged[T]:
+    fn from(e: Low[T]) -> Tagged[T]:
+        match e:
+            Low(x) -> Tagged(f"converted {1}", x)
+fn stage() -> Int ! Low[Int]:
+    fail(Low(42))
+fn convert() -> Int ! High[Int]:
+    stage()
+fn stage_of[T](x: T) -> T ! Low[T]:
+    fail(Low(x))
+fn convert_of[T](x: T) -> T ! High[T]:
+    stage_of(x)
+fn tagged(s: Str) -> Str ! Tagged[Str]:
+    stage_of(f"a longer string to allocate {s}")
+fn main():
+    match try convert():
+        Ok(n) -> print(f"ok {n}")
+        Err(High(n)) -> print(f"error {n}")
+    match try convert_of("text"):
+        Ok(s) -> print(f"ok {s}")
+        Err(High(s)) -> print(f"error {s}")
+    match try convert_of([1, 2]):
+        Ok(xs) -> print(f"ok {xs}")
+        Err(High(xs)) -> print(f"error {xs}")
+    for i in 0..3:
+        match try tagged(f"{i}"):
+            Ok(s) -> print(f"ok {s}")
+            Err(Tagged(t, s)) -> print(f"{t}: {s}")
