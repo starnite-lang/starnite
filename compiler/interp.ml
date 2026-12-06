@@ -458,8 +458,11 @@ and apply_convs env (convs : conv list) f =
   with Failed (t, v) -> (
     match List.find_opt (fun cv -> ty_equal (tsub env cv.cfrom) t) convs with
     | Some cv ->
-        let v' = call_fn env cv.cfn [] [ v ] Syntax.noloc in
-        raise (Failed (tsub env cv.cto, v'))
+        (* found again for the types as they are here, with a generic impl's type arguments *)
+        let target = tsub env cv.cto in
+        let f, tys = match resolve env "From" [ t ] "from" target with Some r -> r | None -> (cv.cfn, []) in
+        let v' = call_fn env f tys [ v ] Syntax.noloc in
+        raise (Failed (target, v'))
     | None -> raise (Failed (t, v)))
 
 (* the function a lend callee runs, if it is a lend function *)

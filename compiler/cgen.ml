@@ -1310,13 +1310,18 @@ let apply_convs fc convs e =
       let from = ts fc cv.cfrom and target = ts fc cv.cto in
       let fid = err_id fc.st from in
       ignore (err_id fc.st target);
-      let fn = !request_instance fc.st cv.cfn [] in
+      (* the impl is found again for the types as they are here: a generic one is instantiated
+         with its own type arguments, which the conversion record does not carry *)
+      let cfn, tys = match Typecheck.impl_method_in (Typecheck.rtab_of_prog fc.st.prog) "From" [ from ] "from" target with
+        | Some (f, tys) -> (f, tys)
+        | None -> (cv.cfn, []) in
+      let fn = !request_instance fc.st cfn tys in
       let v = fresh fc.st "_cv" in
       (* `from` is handed the error where it is unless it takes it over: the error is released
          after the call either way, and a count raised for a parameter that is only read would
          never be lowered *)
-      let takes = match Hashtbl.find_opt fc.st.prog.fns cv.cfn with
-        | Some tf -> (match tf.fsig.sparams with (MTake, _, _, _) :: _ -> not (Hashtbl.mem fc.st.demoted (cv.cfn, 0)) | _ -> false)
+      let takes = match Hashtbl.find_opt fc.st.prog.fns cfn with
+        | Some tf -> (match tf.fsig.sparams with (MTake, _, _, _) :: _ -> not (Hashtbl.mem fc.st.demoted (cfn, 0)) | _ -> false)
         | None -> false in
       let arg = if takes then dup_expr fc.st from (err_val fc.st from e) else err_val fc.st from e in
       line fc "if (%s.type_id == %d) { %s %s = %s(%s); stn_error_drop(%s); %s = errmake_%s(%s); }" e fid (cty fc.st target) v fn
