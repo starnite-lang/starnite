@@ -196,6 +196,11 @@ let rec type_modules tb t : string list =
    names mean what they mean there. *)
 let default_modules : (Syntax.expr * string) list ref = ref []
 
+(* The arguments of a call, given by name in another order than the parameters, that are to be
+   evaluated before the call, in the order written (section 5.4): by the argument list of the
+   call, which is the same list for each attempt at checking it, the slots of those arguments. *)
+let in_written_order : (Syntax.arg list * int list) list ref = ref []
+
 let in_module tb m f =
   let saved = tb.cur in
   tb.cur <- m;
@@ -1189,7 +1194,23 @@ and check_or_infer c (e : Syntax.expr) (expected : ty option) : texpr =
       mk (XFStr ps) TStr l
   | Name n -> infer_name c l n exp
   | Field (b, f) -> infer_field c l b f exp
-  | Call (f, args) -> infer_call c l f args exp
+  | Call (f, args) -> (
+      let r = infer_call c l f args exp in
+      match List.assq_opt args !in_written_order, r.e with
+      | Some early, XCall (cl, targs, convs) when lend_of c.tb r = None ->
+          (* the arguments written by name before the last one that does more than read are bound
+             first, in the order written, and the call is given what they came to *)
+          let targs = Array.of_list targs in
+          let lets = List.filter_map (fun k ->
+              if k >= Array.length targs then None
+              else begin
+                let ta = targs.(k) in
+                let v = new_var "$arg" ta.a.ty false VLocal in
+                targs.(k) <- { ta with a = mk (XVar v) ta.a.ty ta.a.l };
+                Some { st = SLet (TPVar v, ta.a); sl = ta.a.l }
+              end) early in
+          mk (XBlock (lets, { r with e = XCall (cl, Array.to_list targs, convs) })) r.ty l
+      | _ -> r)
   | Bracket (b, args) -> infer_bracket c l b args exp
   | Tuple es ->
       let ets = match exp with Some (TTuple ts) when List.length ts = List.length es -> List.map Option.some ts | _ -> List.map (fun _ -> None) es in
@@ -1705,6 +1726,34 @@ and args_finish c l (st : args_state) (all : targ list) : targ list * eff list =
               all
         | None -> ())
     all;
+  (* named arguments run in the order they are written. The values the call gets are in the order of
+     its parameters, so when the two differ and an argument does more than read, every argument
+     written up to the last such one is evaluated first, in the order written (see infer) *)
+  let rec reads (e : texpr) = match e.e with
+    | XLit _ | XVar _ | XNone | XFnRef _ -> true
+    | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> reads a
+    | XBin (_, a, b) | XIndex (a, b) -> reads a && reads b
+    | _ -> false in
+  let named = List.filter_map (fun (a : Syntax.arg) ->
+      match a.aname with
+      | None -> None
+      | Some n ->
+          let rec find i = function
+            | [] -> None
+            | (_, pn, _, _, _) :: rest -> if pn = n then Some (i + skip) else find (i + 1) rest in
+          find 0 matched) st.a_args in
+  let rec ascending = function a :: (b :: _ as rest) -> a < b && ascending rest | _ -> true in
+  let busy k = match List.nth_opt all k with Some ta -> not (reads ta.a) | None -> false in
+  in_written_order := List.filter (fun (a, _) -> a != st.a_args) !in_written_order;
+  if not (ascending named) && List.exists busy named then begin
+    let rec upto acc = function
+      | [] -> []
+      | k :: rest -> let acc = k :: acc in if busy k then List.rev_append acc (upto [] rest) else upto acc rest in
+    let early = List.filter (fun k -> match List.nth_opt all k with
+        | Some ta -> ta.amode <> MMut && (match ta.a.e with XLit _ -> false | XVar _ -> ta.amode <> MTake | _ -> true)
+        | None -> false) (upto [] named) in
+    if early <> [] then in_written_order := (st.a_args, early) :: !in_written_order
+  end;
   (all, !poly_effs)
 
 (* Check the arguments of a call against instantiated parameters. *)
@@ -2798,27 +2847,44 @@ and check_assign c l (lhs : Syntax.expr) op (rhs : Syntax.expr) : tstmt =
   end
   else begin
     let bop = String.sub op 0 1 in
-    (* the place is read, then written: an index that may do more than read is evaluated once,
-       before the right side, and its value used for both *)
+    (* the place is read, then written. Its indexes are found once, before the right side runs:
+       an index that may do more than read is evaluated once, and when the right side may do more
+       than read, an index that reads a var, which the right side may change, is held as it was *)
     let rec reads (e : texpr) = match e.e with
       | XLit _ | XVar _ -> true
       | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> reads a
       | XBin (_, a, b) | XIndex (a, b) -> reads a && reads b
       | _ -> false in
-    let lets = ref [] in
-    let path = List.map (function
-        | PIndex i when not (reads i) ->
-            let v = new_var "$index" i.ty false VLocal in
-            lets := { st = SLet (TPVar v, i); sl = l } :: !lets;
-            PIndex (mk (XVar v) i.ty i.l)
-        | x -> x) p.path in
-    let p = { p with path } in
     let cur = fix_place_types c (place_expr p l) in
     (* reuse binop typing on a synthetic tree whose left side is already typed *)
     let tr = infer_binop_typed c l bop cur rhs in
-    let assign = { st = SAssign (p, tr); sl = l } in
-    if !lets = [] then assign
-    else { st = SExpr (mk (XBlock (List.rev !lets @ [ assign ], unit_e l)) TUnit l); sl = l }
+    let calm = match tr.e with XBin (_, a, b) when a == cur -> reads b | _ -> false in
+    (* a variable that is not declared var cannot change, wherever the right side goes *)
+    let rec fixed (e : texpr) = match e.e with
+      | XLit _ -> true
+      | XVar v -> not v.vmut
+      | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> fixed a
+      | XBin (_, a, b) | XIndex (a, b) -> fixed a && fixed b
+      | _ -> false in
+    let held (i : texpr) = not (reads i) || not (calm || fixed i) in
+    if not (List.exists (function PIndex i -> held i | _ -> false) p.path) then { st = SAssign (p, tr); sl = l }
+    else begin
+      let lets = ref [] in
+      let path = List.map (function
+          | PIndex i when held i ->
+              let v = new_var "$index" i.ty false VLocal in
+              lets := { st = SLet (TPVar v, i); sl = l } :: !lets;
+              PIndex (mk (XVar v) i.ty i.l)
+          | x -> x) p.path in
+      let p = { p with path } in
+      let cur' = fix_place_types c (place_expr p l) in
+      let tr = match tr.e with
+        | XBin (o, _, b) -> { tr with e = XBin (o, cur', b) }
+        | XCall (cl, a :: rest, cv) -> { tr with e = XCall (cl, { a with a = cur' } :: rest, cv) }
+        | _ -> assert false in
+      let assign = { st = SAssign (p, tr); sl = l } in
+      { st = SExpr (mk (XBlock (List.rev !lets @ [ assign ], unit_e l)) TUnit l); sl = l }
+    end
   end
 
 (* m[k] = v puts the entry, in the place its key already has or at the end. m[k] += v starts from

@@ -904,6 +904,10 @@ type r = { c : string; owned : bool }
    A variable is in [u_vars] when the value it holds has no other holder, at any depth: every
    place that uses this leaves out a test the runtime would have passed, and a build with
    STN_CHECK_UNIQUE makes that test again and traps if it fails. *)
+(* The lend mut call a place starts at, in the assignment being written: x op= e reads the place
+   and then writes it, and the call is made once, for both, the first time it is reached *)
+let lent_once : (loc * string option ref) list ref = ref []
+
 let u_vars : (int, unit) Hashtbl.t = Hashtbl.create 32
 (* a variable bound to a part of another's value, which it reads where it is: keeping it shares
    something inside the other *)
@@ -1333,13 +1337,18 @@ let apply_convs fc convs e =
       let from = ts fc cv.cfrom and target = ts fc cv.cto in
       let fid = err_id fc.st from in
       ignore (err_id fc.st target);
-      let fn = !request_instance fc.st cv.cfn [] in
+      (* the impl is found again for the types as they are here: a generic one is instantiated
+         with its own type arguments, which the conversion record does not carry *)
+      let cfn, tys = match Typecheck.impl_method_in (Typecheck.rtab_of_prog fc.st.prog) "From" [ from ] "from" target with
+        | Some (f, tys) -> (f, tys)
+        | None -> (cv.cfn, []) in
+      let fn = !request_instance fc.st cfn tys in
       let v = fresh fc.st "_cv" in
       (* `from` is handed the error where it is unless it takes it over: the error is released
          after the call either way, and a count raised for a parameter that is only read would
          never be lowered *)
-      let takes = match Hashtbl.find_opt fc.st.prog.fns cv.cfn with
-        | Some tf -> (match tf.fsig.sparams with (MTake, _, _, _) :: _ -> not (Hashtbl.mem fc.st.demoted (cv.cfn, 0)) | _ -> false)
+      let takes = match Hashtbl.find_opt fc.st.prog.fns cfn with
+        | Some tf -> (match tf.fsig.sparams with (MTake, _, _, _) :: _ -> not (Hashtbl.mem fc.st.demoted (cfn, 0)) | _ -> false)
         | None -> false in
       let arg = if takes then dup_expr fc.st from (err_val fc.st from e) else err_val fc.st from e in
       line fc "if (%s.type_id == %d) { %s %s = %s(%s); stn_error_drop(%s); %s = errmake_%s(%s); }" e fid (cty fc.st target) v fn
@@ -1603,7 +1612,13 @@ let rec expr fc (e : texpr) : r =
   if !(fc.st.marking) then touch_keys fc e;
   let looping = (match e.e with XComp _ -> true | _ -> false) in
   if looping then incr u_depth;
-  let r = expr_at fc e in
+  let once = match e.e with
+    | XCall _ when !lent_once <> [] -> (match List.assoc_opt e.l !lent_once with Some m when lend_sig fc e <> None -> Some m | _ -> None)
+    | _ -> None in
+  let r = match once with
+    | Some { contents = Some c } -> { c; owned = false }
+    | Some m -> let r = expr_at fc e in m := Some r.c; r
+    | None -> expr_at fc e in
   if looping then decr u_depth;
   note fc saved;
   (* whether the value has no other holder, from what its parts were when their code was written *)
@@ -1642,13 +1657,16 @@ and hold_source fc (a : texpr) (ar : r) (later : texpr) : string =
     h
   end
 
-and may_replace fc (a : texpr) (later : texpr) : bool =
+and may_replace fc (a : texpr) (later : texpr) : bool = rc fc a.ty && may_change a later
+
+(* whether running [later] may give the place [a] is read from another value *)
+and may_change (a : texpr) (later : texpr) : bool =
   let rec root (x : texpr) = match x.e with
     | XVar v -> Some v
     | XField (b, _, _) | XTupleGet (b, _) | XIndex (b, _) -> root b
     | _ -> None in
   let named v = let r = ref false in iter_vars (fun w -> if w.vid = v.vid then r := true) later; !r in
-  if writes_nothing later || not (rc fc a.ty) then false
+  if writes_nothing later then false
   else match root a with
     | Some v -> v.vcell || v.vcaptured || named v
     | None -> true
@@ -2426,11 +2444,12 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
              | MMut -> let finish = place_deferred_of_expr fc ta.a in hold_busy fc ta.a; `Addr (finish, ts fc ta.a.ty)
              | MTake -> `Arg (tmp fc ta.a.ty (own fc (expr fc ta.a) ta.a.ty))
              | MBorrow -> (
+                 (* a value with no count is copied as it is now *)
                  match to_place fc ta.a with
-                 | Some p when not (may_replace fc ta.a later) ->
+                 | Some p when not (may_change ta.a later) ->
                      `Addr (place_deferred ~write:false fc p, ts fc ta.a.ty)
-                 | Some _ -> `Arg ("&" ^ hold_source fc ta.a (expr fc ta.a) later)
-                 | None -> `Arg ("&" ^ tmp fc ta.a.ty (borrow fc (expr fc ta.a) ta.a.ty))))
+                 | Some _ when rc fc ta.a.ty -> `Arg ("&" ^ hold_source fc ta.a (expr fc ta.a) later)
+                 | _ -> `Arg ("&" ^ tmp fc ta.a.ty (borrow fc (expr fc ta.a) ta.a.ty))))
            (List.combine ps (after targs)) targs)
     in
     let p = fresh st "_lp" in
@@ -5856,6 +5875,9 @@ and stmt_at fc (s : tstmt) =
        let dst = var_read fc root in
        line fc "%s = stn_str_append(%s, %s);" dst dst bv
    | SAssign (p, e) ->
+       let saved = !lent_once in
+       (match p.via with Some call -> lent_once := (call.l, ref None) :: saved | None -> ());
+       Fun.protect ~finally:(fun () -> lent_once := saved) @@ fun () ->
        let x = expr fc e in
        let nv = tmp fc p.pty (own fc x e.ty) in
        if is_cell fc p.root then begin
