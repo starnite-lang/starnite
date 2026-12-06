@@ -1,0 +1,8 @@
+map caught
+set caught
+str map caught
+str set caught
+literal caught
+literal 2 caught
+fine 3
+exit 0

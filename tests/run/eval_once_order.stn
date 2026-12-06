@@ -49,6 +49,9 @@ fn digits(a: Int, b: Int, c: Int) -> Int:
 fn three(a: Int, b: Str, c: Int) -> Str:
     f"{a} {b} {c}"
 
+fn use_taken(take xs: Array[Int], n: Int) -> Int:
+    len(xs) + n
+
 fn main():
     # an index that only reads, and a right side that changes what it reads
     var i = 0
@@ -101,3 +104,5 @@ fn main():
     var cs = [Counter(0), Counter(100)]
     print(f"{add(mut cs[mark(1)], b=mark(2), a=mark(3))}")
     print(f"{mark(4).digits(c=mark(5), b=mark(6))}")
+    let taken = [1, 2, 3]
+    print(f"{use_taken(n=len(taken), xs=take taken)}")
