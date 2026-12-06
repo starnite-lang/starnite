@@ -1198,18 +1198,29 @@ and check_or_infer c (e : Syntax.expr) (expected : ty option) : texpr =
       let r = infer_call c l f args exp in
       match List.assq_opt args !in_written_order, r.e with
       | Some early, XCall (cl, targs, convs) when lend_of c.tb r = None ->
-          (* the arguments written by name before the last one that does more than read are bound
-             first, in the order written, and the call is given what they came to *)
+          (* the arguments written before the last one that does more than read are bound first, in
+             the order written, and the call is given what they came to *)
           let targs = Array.of_list targs in
-          let lets = List.filter_map (fun k ->
-              if k >= Array.length targs then None
-              else begin
+          let lets = ref [] in
+          let bound (e : texpr) =
+            let v = new_var "$arg" e.ty false VLocal in
+            lets := { st = SLet (TPVar v, e); sl = e.l } :: !lets;
+            mk (XVar v) e.ty e.l in
+          (* a mut argument stays the place it names; the indexes on the way to it are found here *)
+          let rec place (e : texpr) = match e.e with
+            | XIndex (b, i) -> let b = place b in { e with e = XIndex (b, (match i.e with XLit _ -> i | _ -> bound i)) }
+            | XField (b, i, f) -> { e with e = XField (place b, i, f) }
+            | XTupleGet (b, i) -> { e with e = XTupleGet (place b, i) }
+            | XCall (CBuiltin ("entry@Map", tys), [ m; k ], cv) ->
+                let m = { m with a = place m.a } in
+                XCall (CBuiltin ("entry@Map", tys), [ m; { k with a = (match k.a.e with XLit _ -> k.a | _ -> bound k.a) } ], cv) |> fun x -> { e with e = x }
+            | _ -> e in
+          List.iter (fun k ->
+              if k < Array.length targs then begin
                 let ta = targs.(k) in
-                let v = new_var "$arg" ta.a.ty false VLocal in
-                targs.(k) <- { ta with a = mk (XVar v) ta.a.ty ta.a.l };
-                Some { st = SLet (TPVar v, ta.a); sl = ta.a.l }
-              end) early in
-          mk (XBlock (lets, { r with e = XCall (cl, Array.to_list targs, convs) })) r.ty l
+                targs.(k) <- { ta with a = (if ta.amode = MMut then place ta.a else bound ta.a) }
+              end) early;
+          mk (XBlock (List.rev !lets, { r with e = XCall (cl, Array.to_list targs, convs) })) r.ty l
       | _ -> r)
   | Bracket (b, args) -> infer_bracket c l b args exp
   | Tuple es ->
@@ -1734,6 +1745,9 @@ and args_finish c l (st : args_state) (all : targ list) : targ list * eff list =
     | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> reads a
     | XBin (_, a, b) | XIndex (a, b) -> reads a && reads b
     | _ -> false in
+  (* the slots of the arguments as they are written: the receiver, the positional ones, then those
+     given by name *)
+  let npos = List.length (List.filter (fun (a : Syntax.arg) -> a.aname = None) st.a_args) in
   let named = List.filter_map (fun (a : Syntax.arg) ->
       match a.aname with
       | None -> None
@@ -1742,16 +1756,18 @@ and args_finish c l (st : args_state) (all : targ list) : targ list * eff list =
             | [] -> None
             | (_, pn, _, _, _) :: rest -> if pn = n then Some (i + skip) else find (i + 1) rest in
           find 0 matched) st.a_args in
+  let written = List.init (skip + npos) Fun.id @ named in
   let rec ascending = function a :: (b :: _ as rest) -> a < b && ascending rest | _ -> true in
+  (* a mut argument is a place: what it may do is find its indexes *)
   let busy k = match List.nth_opt all k with Some ta -> not (reads ta.a) | None -> false in
   in_written_order := List.filter (fun (a, _) -> a != st.a_args) !in_written_order;
-  if not (ascending named) && List.exists busy named then begin
+  if not (ascending written) && List.exists busy written then begin
     let rec upto acc = function
       | [] -> []
       | k :: rest -> let acc = k :: acc in if busy k then List.rev_append acc (upto [] rest) else upto acc rest in
     let early = List.filter (fun k -> match List.nth_opt all k with
-        | Some ta -> ta.amode <> MMut && (match ta.a.e with XLit _ -> false | XVar _ -> ta.amode <> MTake | _ -> true)
-        | None -> false) (upto [] named) in
+        | Some ta -> (match ta.a.e with XLit _ -> false | XVar _ -> ta.amode = MBorrow | _ -> true)
+        | None -> false) (upto [] written) in
     if early <> [] then in_written_order := (st.a_args, early) :: !in_written_order
   end;
   (all, !poly_effs)

@@ -17,4 +17,19 @@ pair 0 10
 mark 5
 mark 6
 6 text! 5
+mark 7
+mark 8
+mark 9
+four 7 9 8
+mark 0
+mark 1
+[11] [22]
+mark 1
+mark 2
+mark 3
+132
+mark 4
+mark 5
+mark 6
+465
 exit 0

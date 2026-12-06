@@ -30,6 +30,22 @@ fn mark(n: Int) -> Int:
 fn pair(a: Int, b: Int):
     print(f"pair {a} {b}")
 
+fn two(mut a: Int, mut b: Int):
+    a += 10
+    b += 20
+
+fn four(a: Int, b: Int, c: Int):
+    print(f"four {a} {b} {c}")
+
+type Counter = struct(n: Int)
+
+fn add(mut c: Counter, a: Int, b: Int) -> Int:
+    c.n += a * 10 + b
+    c.n
+
+fn digits(a: Int, b: Int, c: Int) -> Int:
+    a * 100 + b * 10 + c
+
 fn three(a: Int, b: Str, c: Int) -> Str:
     f"{a} {b} {c}"
 
@@ -77,3 +93,11 @@ fn main():
     print(f"{m}")
     var s = "text"
     print(three(c=mark(5), b=s + "!", a=mark(6)))
+    four(mark(7), c=mark(8), b=mark(9))
+    var as_ = [1]
+    var bs = [2]
+    two(b=mut bs[mark(0)], a=mut as_[mark(1) - 1])
+    print(f"{as_} {bs}")
+    var cs = [Counter(0), Counter(100)]
+    print(f"{add(mut cs[mark(1)], b=mark(2), a=mark(3))}")
+    print(f"{mark(4).digits(c=mark(5), b=mark(6))}")
