@@ -6387,15 +6387,23 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let step = if is_map then 2 else 1 in
       let n = List.length targs / step in
       let m = tmp fc mt (Printf.sprintf "stn_map_with_capacity(%s, %d)" (map_ops fc mt) n) in
-      own_in fc m mt;
+      (* owned by the frame while its entries are made, so that one that fails releases it and
+         those already in it; a key is held until its value is made and the table takes it *)
+      let home = List.hd fc.frames in
+      home.owned <- (m, ts fc mt) :: home.owned;
       for i = 0 to n - 1 do
         let k = o (i * step) in
         if is_map then begin
+          let kt = (arg (i * step)).a.ty in
+          let held = rc fc kt in
+          if held then home.owned <- (k, ts fc kt) :: home.owned;
           let v = o (i * step + 1) in
+          if held then home.owned <- List.filter (fun (x, _) -> x <> k) home.owned;
           line fc "stn_map_put(&%s, &%s, &%s);" m k v
         end else line fc "stn_map_put(&%s, &%s, NULL);" m k
       done;
-      { c = dup_expr st mt m; owned = true }
+      home.owned <- List.filter (fun (x, _) -> x <> m) home.owned;
+      { c = m; owned = true }
   | ("from_pairs@Map" | "from_items@Set")
     when (match (arg 0).a.e with XComp (body, _) -> (name = "from_items@Set" || (match body.e with XTuple [ _; _ ] -> true | _ -> false)) | _ -> false) ->
       (* a comprehension into a Map or a Set puts each element as it is made, with no array first *)
@@ -6404,15 +6412,24 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let body, comps = match (arg 0).a.e with XComp (b, cs) -> (b, cs) | _ -> assert false in
       let m = fresh st "_t" in
       line fc "StnMap* %s = stn_map_new(%s);" m (map_ops fc mt);
+      (* owned by the frame from here until it is whole: a source, a condition, a key or a value
+         that fails releases it and what is in it; a key is held until its value is made *)
+      let home = List.hd fc.frames in
+      home.owned <- (m, ts fc mt) :: home.owned;
       comp_loops fc comps (fun () ->
           match body.e with
           | XTuple [ ke; ve ] when is_map ->
               let k = tmp fc ke.ty (own fc (expr fc ke) ke.ty) in
+              let inner = List.hd fc.frames in
+              let held = rc fc ke.ty in
+              if held then inner.owned <- (k, ts fc ke.ty) :: inner.owned;
               let v = tmp fc ve.ty (own fc (expr fc ve) ve.ty) in
+              if held then inner.owned <- List.filter (fun (x, _) -> x <> k) inner.owned;
               line fc "stn_map_put(&%s, &%s, &%s);" m k v
           | _ ->
               let k = tmp fc body.ty (own fc (expr fc body) body.ty) in
               line fc "stn_map_put(&%s, &%s, NULL);" m k);
+      home.owned <- List.filter (fun (x, _) -> x <> m) home.owned;
       { c = m; owned = true }
   | "from_pairs@Map" | "from_items@Set" ->
       (* the array of the comprehension is owned here: its elements move into the table, and it is

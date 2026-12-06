@@ -1662,8 +1662,36 @@ and args_check c l (st : args_state) (slots : int list) : targ list =
                 { amode = m; a = te }
             | None -> assert false))
   in
-  let rec go = function [] -> [] | i :: rest -> (let ta = slot i in ta :: go rest) in
-  go slots
+  (* the arguments are checked in the order they are written, which is the order they run in: a
+     variable read before a `take` of it is not read after it. The result is in the order asked *)
+  let order = written_slots c l st in
+  let rank i = let rec find r = function [] -> max_int | k :: rest -> if k = i then r else find (r + 1) rest in find 0 order in
+  let by_written = List.stable_sort (fun a b -> compare (rank a) (rank b)) slots in
+  let checked = List.map (fun i -> (i, slot i)) by_written in
+  List.map (fun i -> List.assoc i checked) slots
+
+(* The slots of the arguments as they are written: the receiver, the positional ones, then those
+   given by name. A slot left to its default is not among them. *)
+and written_slots c l (st : args_state) : int list =
+  let skip = match st.a_receiver with Some _ -> 1 | None -> 0 in
+  let npos = List.length (List.filter (fun (a : Syntax.arg) -> a.aname = None) st.a_args) in
+  if npos = List.length st.a_args then List.init (skip + npos) Fun.id
+  else
+    let matched = args_matched c l st in
+    let named = List.filter_map (fun (a : Syntax.arg) ->
+        match a.aname with
+        | None -> None
+        | Some n ->
+            let rec find i = function
+              | [] -> None
+              | (_, pn, _, _, _) :: rest -> if pn = n then Some (i + skip) else find (i + 1) rest in
+            find 0 matched) st.a_args in
+    List.init (skip + npos) Fun.id @ named
+
+(* whether the arguments are written in the order of the parameters *)
+and written_in_order c l st =
+  let rec ascending = function a :: (b :: _ as rest) -> a < b && ascending rest | _ -> true in
+  ascending (written_slots c l st)
 
 (* What follows the checking of all the arguments: the effects of the functions passed for
    effect-polymorphic parameters, and the exclusivity of the mut arguments. *)
@@ -1747,21 +1775,11 @@ and args_finish c l (st : args_state) (all : targ list) : targ list * eff list =
     | _ -> false in
   (* the slots of the arguments as they are written: the receiver, the positional ones, then those
      given by name *)
-  let npos = List.length (List.filter (fun (a : Syntax.arg) -> a.aname = None) st.a_args) in
-  let named = List.filter_map (fun (a : Syntax.arg) ->
-      match a.aname with
-      | None -> None
-      | Some n ->
-          let rec find i = function
-            | [] -> None
-            | (_, pn, _, _, _) :: rest -> if pn = n then Some (i + skip) else find (i + 1) rest in
-          find 0 matched) st.a_args in
-  let written = List.init (skip + npos) Fun.id @ named in
-  let rec ascending = function a :: (b :: _ as rest) -> a < b && ascending rest | _ -> true in
+  let written = written_slots c l st in
   (* a mut argument is a place: what it may do is find its indexes *)
   let busy k = match List.nth_opt all k with Some ta -> not (reads ta.a) | None -> false in
   in_written_order := List.filter (fun (a, _) -> a != st.a_args) !in_written_order;
-  if not (ascending written) && List.exists busy written then begin
+  if not (written_in_order c l st) && List.exists busy written then begin
     let rec upto acc = function
       | [] -> []
       | k :: rest -> let acc = k :: acc in if busy k then List.rev_append acc (upto [] rest) else upto acc rest in
@@ -1832,7 +1850,9 @@ and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list
                against, and nothing it can bind, is touched by it. *)
             let independent (_, _, pt, _) = not (List.exists (fun r -> mentions r pt) bound) in
             let rec leading k = function p :: rest when independent p -> leading (k + 1) rest | _ -> k in
-            let j = if only_fresh then leading 0 ps else 0 in
+            (* the arguments are checked in the order written, so a prefix is kept only when that is
+               the order of the parameters *)
+            let j = if only_fresh && written_in_order c l st then leading 0 ps else 0 in
             let prefix = args_check c l st (List.init j Fun.id) in
             let others = List.init (n - j) (fun k -> j + k) in
             let plain () = finish (prefix @ args_check c l st others) in
