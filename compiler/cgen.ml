@@ -414,7 +414,7 @@ and drop_stmt st t e =
   | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
   (* the mark of a scope that put values on the value stack: they are all given back at once *)
   | TNamed ("__vs_mark", _) -> Printf.sprintf "stn_vs_release(%s);" e
-  | TNamed ("__stack_array", _) ->
+  | TNamed (("__stack_array" | "__grown_array"), _) ->
       if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"an array kept on the stack was kept\");" e else ""
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
@@ -980,6 +980,12 @@ let stacks_on () = (match !gen_mode with None -> true | Some _ -> false) && not 
 (* a placement on the value stack, which takes a mark *)
 let vs_on () = stacks_on () && not !region_entry
 
+(* the arrays that grow on the value stack in the code being written, by the vid: their pushes go
+   there, and none of the paths for an array on the heap is taken with them (section 10.2). The
+   declaration that is written last for a vid says which it is. *)
+let vs_grown : (int, unit) Hashtbl.t = Hashtbl.create 16
+let grows_on_vs (v : var) = Hashtbl.mem vs_grown v.vid
+
 let gen_hoist (g : gen) (whole : string) : string =
   let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
   let keywords = [ "return"; "goto"; "case"; "else"; "do"; "break"; "continue"; "static"; "typedef"; "if"; "while"; "for"; "switch"; "sizeof"; "default"; "extern" ] in
@@ -1183,7 +1189,12 @@ let loc_args (l : Syntax.loc) = Printf.sprintf "%s, %d, %d" (c_string l.file) l.
 
 let push fc fk = fc.frames <- { fk; owned = [] } :: fc.frames
 
-let emit_drops fc (f : frame) = List.iter (fun (n, t) -> line fc "%s" (drop_stmt fc.st t n)) f.owned
+(* The check of an array that grows on the value stack comes before anything else the frame gives
+   back: a mark of the same frame that was taken after the array was made, given back first, may
+   have room the array grew into (section 10.2), which a debug build poisons. *)
+let emit_drops fc (f : frame) =
+  let grown, rest = List.partition (fun (_, t) -> match t with TNamed ("__grown_array", _) -> true | _ -> false) f.owned in
+  List.iter (fun (n, t) -> line fc "%s" (drop_stmt fc.st t n)) (grown @ rest)
 
 let pop fc =
   match fc.frames with
@@ -4123,9 +4134,12 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       line fc "}"
   | IArray (a, _) ->
       let et = match repr (ts fc a.ty) with TArray et -> et | _ -> assert false in
-      (* the loop holds its own reference, so the body may change the variable freely *)
-      let av = tmp fc a.ty (own fc (expr fc a) a.ty) in
-      own_in fc av a.ty;
+      (* the loop holds its own reference, so the body may change the variable freely. An array
+         that grows on the value stack needs none: a push can only add after the elements the
+         loop reads, and what it moves from stays where it is until the scope ends *)
+      let grown = match a.e with XVar v -> grows_on_vs v | _ -> false in
+      let av = if grown then tmp fc a.ty (expr fc a).c else tmp fc a.ty (own fc (expr fc a) a.ty) in
+      if not grown then own_in fc av a.ty;
       let i = fresh st "_i" in
       let data = fresh st "_data" and len = fresh st "_length" in
       line fc "%s const* %s = (%s const*)%s->data; int64_t %s = stn_len(%s);"
@@ -4525,7 +4539,7 @@ and local_push_array fc body =
   walk_texpr (fun e -> match e.e with
     | XCall (CBuiltin (("push@Array" | "clear@Array"), _),
              { a = ({ e = XVar v; _ } as receiver); _ } :: _, _)
-      when not v.vcell && not v.vcaptured && v.vkind = VLocal
+      when not v.vcell && not v.vcaptured && v.vkind = VLocal && not (grows_on_vs v)
            && not (List.mem v.vid fc.unique_arrays)
            && (match Hashtbl.find_opt fc.vars v.vid with Some (VDirect _) -> true | _ -> false)
            && (match repr (ts fc v.vty) with TArray (TInt _ | TBool | TFloat | TF32 | TChar) -> true | _ -> false) ->
@@ -4571,7 +4585,7 @@ and single_array_call fc builtin body =
   walk_texpr (fun e ->
     match e.e with
     | XCall (CBuiltin (name, _), { a = ({ e = XVar v; _ } as receiver); _ } :: _, _)
-      when name = builtin && not v.vcell && not v.vcaptured && v.vkind = VLocal
+      when name = builtin && not v.vcell && not v.vcaptured && v.vkind = VLocal && not (grows_on_vs v)
            && (match Hashtbl.find_opt fc.vars v.vid with Some (VDirect _) -> true | _ -> false) ->
         (match !candidate with None -> candidate := Some (v, receiver) | Some _ -> allowed := false)
     | XLambda _ | XComp _ -> allowed := false
@@ -5686,7 +5700,23 @@ and stmt_at fc (s : tstmt) =
   let st = fc.st in
   note fc (s.sl, "this statement");
   push fc FStmt;
+  (match s.st with SVar (v, _) -> Hashtbl.remove vs_grown v.vid | _ -> ());
   (match s.st with
+   | SVar (v, ({ e = XArray []; _ } as e)) when Escape.array_grows v && vs_on () ->
+       (* an array that grows on the value stack: the end of its scope takes it back whole, and
+          a debug build checks there that nothing kept it *)
+       let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       own_around fc m (TNamed ("__vs_mark", []));
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       declare_var ~owned:false fc v (Printf.sprintf "stn_vs_array_new(%s, 8)" (elem_ops st elt));
+       Hashtbl.replace vs_grown v.vid ();
+       (* named apart from the variable, so that no use of it is taken for a move *)
+       own_in fc (Printf.sprintf "(%s)" (var_name v)) (TNamed ("__grown_array", [ elt ]));
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, ({ e = XArray es; _ } as e)) when Escape.array_stays v && stacks_on () ->
        (* an array that stays is built in the frame of its block (section 10.2) *)
        let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
@@ -6293,6 +6323,8 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let x = o 1 in
       let lv = fin () in
       (match (arg 0).a.e with
+       | XVar v when grows_on_vs v ->
+           line fc "STN_VS_PUSH(&%s, %s, %s);" lv (cty st (elt ())) x
        | XVar v when List.mem v.vid fc.unique_arrays ->
            line fc "STN_PUSH_UNIQUE(&%s, %s, %s);" lv (cty st (elt ())) x
        | _ -> line fc "STN_PUSH(&%s, %s, %s);" lv (cty st (elt ())) x);

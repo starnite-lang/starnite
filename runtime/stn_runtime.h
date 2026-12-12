@@ -552,7 +552,15 @@ extern stn_vstack stn_vs;
 void* stn_vs_alloc_slow(size_t n);
 void  stn_vs_unwind(stn_vmark m);
 static inline __attribute__((always_inline)) stn_vmark stn_vs_mark(void) { return (stn_vmark){ stn_vs.top, stn_vs.blk }; }
+#ifdef STN_DEBUG
+/* a debug build poisons what a mark gives back, so a value still read after its scope reads the
+   poison, as one read after it is freed from the heap does */
+void stn_vs_poison(stn_vmark m);
+#endif
 static inline __attribute__((always_inline)) void stn_vs_release(stn_vmark m) {
+#ifdef STN_DEBUG
+    stn_vs_poison(m);
+#endif
     if (__builtin_expect(m.blk == stn_vs.blk, 1)) stn_vs.top = m.top; else stn_vs_unwind(m);
 }
 /* n is a multiple of 16 */

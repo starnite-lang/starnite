@@ -1,0 +1,159 @@
+# Arrays that grow on the value stack (section 10.2): a `var` that starts empty, of elements that
+# hold nothing counted, and is then only pushed onto and read. Each case here must do what the same
+# program does with every array on the heap (tests/stack.sh builds it that way too).
+
+type Point = struct(x: Int, y: Int)
+
+fn sum(xs: Array[Int]) -> Int:
+    var s = 0
+    for x in xs:
+        s += x
+    s
+
+# grows past its first room many times, read by index and by a function that only reads it
+fn squares(n: Int) -> Int:
+    var xs: Array[Int] = []
+    for i in 0..n:
+        xs.push(i * i)
+    xs[n - 1] + sum(xs) + len(xs)
+
+# a loop that makes a new one each turn: the space is taken back at the end of each turn
+fn turns(n: Int) -> Int:
+    var total = 0
+    for k in 0..n:
+        var ys: Array[Int] = []
+        var i = 0
+        while i < k:
+            ys.push(i)
+            i += 1
+        total += len(ys) + sum(ys)
+    total
+
+# structs and floats, pushed from inside a branch and a match
+fn points(n: Int) -> Int:
+    var ps: Array[Point] = []
+    var fs: Array[Float] = []
+    for i in 0..n:
+        if i % 2 == 0:
+            ps.push(Point(i, i + 1))
+        match i % 3:
+            0 -> fs.push(Float(i) * 0.5)
+            _ -> ()
+    var s = 0
+    for p in ps:
+        s += p.x + p.y
+    s + len(fs)
+
+# a string that stays is put on the value stack inside the loop that pushes: the array then stays
+# on the heap, and the output is the same
+fn labels(n: Int) -> Int:
+    var lens: Array[Int] = []
+    for i in 0..n:
+        let s = f"item {i} of {n}"
+        lens.push(len(s))
+    sum(lens)
+
+# kept: returned, so it escapes and is on the heap as before
+fn kept(n: Int) -> Array[Int]:
+    var xs: Array[Int] = []
+    for i in 0..n:
+        xs.push(i)
+    xs
+
+# two that grow at once, each pushed in turn, so neither is the last thing on the stack
+fn twins(n: Int) -> Int:
+    var a: Array[Int] = []
+    var b: Array[Int] = []
+    for i in 0..n:
+        a.push(i)
+        b.push(i * 2)
+        b.push(i * 3)
+    sum(a) + sum(b) + a[n / 2] + b[len(b) - 1]
+
+# pushed onto while it is looped over: the loop sees the elements there were when it started
+fn doubles(n: Int) -> Int:
+    var xs: Array[Int] = []
+    for i in 0..n:
+        xs.push(i)
+    for x in xs:
+        xs.push(x * 2)
+        xs.push(x * 3)
+    var s = 0
+    for x in xs:
+        s += x
+    s + len(xs) + xs[len(xs) - 1]
+
+# a failure part way: the scope's mark is taken back on the way out
+type TooBig = struct(at: Int)
+
+fn until(n: Int, limit: Int) -> Int ! TooBig:
+    var xs: Array[Int] = []
+    for i in 0..n:
+        if i > limit:
+            fail(TooBig(i))
+        xs.push(i)
+    sum(xs)
+
+# pushed in a loop over an iterator, whose function puts nothing on the value stack between
+# the pushes: written into the loop, and walked by a function that yields from itself
+fn evens(n: Int) -> yield Int:
+    for i in 0..n:
+        if i % 2 == 0:
+            yield i
+
+fn from_iter(n: Int) -> Int:
+    var xs: Array[Int] = []
+    for x in evens(n):
+        xs.push(x)
+    sum(xs)
+
+type Tree = Leaf | Node(Tree, Int, Tree)
+
+fn walk(t: Tree) -> yield Int:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            for x in walk(l):
+                yield x
+            yield v
+            for x in walk(r):
+                yield x
+
+fn make(lo: Int, hi: Int) -> Tree:
+    if lo >= hi:
+        return Leaf
+    let mid = (lo + hi) / 2
+    Node(make(lo, mid), mid, make(mid + 1, hi))
+
+fn thirds(t: Tree) -> Int:
+    var xs: Array[Int] = []
+    for x in walk(t):
+        if x % 3 == 0:
+            xs.push(x)
+    sum(xs) + len(xs)
+
+# a comprehension that stays, in the array's own block, and a call that puts values on the value
+# stack and takes them back between the pushes
+fn mixed(n: Int) -> Int:
+    var xs: Array[Int] = []
+    let sq = [i * i for i in 0..n]
+    for s in sq:
+        xs.push(s)
+        xs.push(turns(3))
+    sum(xs) + sum(sq)
+
+fn main() ! io:
+    print(f"{squares(1000)} {squares(30000)}")
+    print(f"{from_iter(100)} {mixed(50)} {thirds(make(0, 1000))}")
+    print(f"{turns(60)}")
+    print(f"{points(100)}")
+    print(f"{labels(30)}")
+    let k = kept(10)
+    print(f"{len(k)} {k[9]}")
+    print(f"{twins(500)} {doubles(7)} {doubles(300)}")
+    match try until(100, 50):
+        Ok(v) -> print(f"ok {v}")
+        Err(TooBig(at)) -> print(f"too big at {at}")
+    match try until(10, 50):
+        Ok(v) -> print(f"ok {v}")
+        Err(TooBig(at)) -> print(f"too big at {at}")
