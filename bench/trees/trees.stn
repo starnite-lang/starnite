@@ -1,0 +1,38 @@
+# Binary trees: build a perfect tree, walk it, let it go, many times over. No tree outlives the turn
+# of the loop that makes it, so the loop makes each in a region of the value stack (section 10.4).
+
+type Tree = Leaf | Node(Tree, Int, Tree)
+
+fn build(depth: Int, v: Int) -> Tree:
+    if depth == 0:
+        return Leaf
+    Node(build(depth - 1, v * 2), v, build(depth - 1, v * 2 + 1))
+
+fn sum_tree(t: Tree) -> Int:
+    match t:
+        Leaf -> 0
+        Node(l, v, r) -> sum_tree(l) + 1 + (v % 3) + sum_tree(r)
+
+fn round(depth: Int, times: Int) -> Int:
+    var total = 0
+    for i in 0..times:
+        let t = build(depth, i)
+        total += sum_tree(t)
+    total
+
+fn pow2(n: Int) -> Int:
+    var r = 1
+    for _ in 0..n:
+        r *= 2
+    r
+
+fn main():
+    let depth = parse_int(unwrap(read_line()))
+    let start = clock_ns()
+    var total = 0
+    var d = 4
+    while d <= depth:
+        total += round(d, pow2(depth - d + 4))
+        d += 2
+    let elapsed = clock_ns() - start
+    print(f"{elapsed} {total}")

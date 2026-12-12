@@ -1,0 +1,11 @@
+# expect: E0332 6:26
+type Tree = Leaf | Node(Tree, Int, Tree)
+
+fn left(t: local Tree) -> Tree:
+    match t:
+        Node(l, _, _) -> l
+        Leaf -> Leaf
+
+fn main() ! io:
+    let t = Node(Leaf, 1, Leaf)
+    print(f"{left(t) == t}")

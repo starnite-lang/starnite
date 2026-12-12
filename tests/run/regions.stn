@@ -1,0 +1,65 @@
+# A builder's result that stays is made in a region of the value stack (section 10.4); one that is
+# kept, returned, or taken apart into a value that is kept is made on the heap as before, so the
+# program cannot tell the difference.
+
+type Tree = Leaf | Node(Tree, Int, Tree)
+type Expr = Num(Int) | Add(Expr, Expr) | Mul(Expr, Expr) | Neg(Expr)
+
+fn build(depth: Int, v: Int) -> Tree:
+    if depth == 0:
+        return Leaf
+    Node(build(depth - 1, v * 2), v, build(depth - 1, v * 2 + 1))
+
+fn sum_tree(t: Tree) -> Int:
+    match t:
+        Leaf -> 0
+        Node(l, v, r) -> sum_tree(l) + v + sum_tree(r)
+
+fn depth_of(t: Tree) -> Int:
+    match t:
+        Leaf -> 0
+        Node(l, _, r) -> 1 + max(depth_of(l), depth_of(r))
+
+# returns a part of what it is lent: what it is lent does not stay
+fn left(t: Tree) -> Tree:
+    match t:
+        Leaf -> Leaf
+        Node(l, _, _) -> l
+
+# a builder through a match, with a cell inside a cell
+fn poly(n: Int) -> Expr:
+    match n % 3:
+        0 -> Num(n)
+        1 -> Add(Num(n), poly(n - 1))
+        _ -> Mul(Neg(Num(n)), poly(n - 1))
+
+fn eval(e: Expr) -> Int:
+    match e:
+        Num(x) -> x
+        Add(a, b) -> eval(a) + eval(b)
+        Mul(a, b) -> eval(a) * eval(b) % 1000003
+        Neg(a) -> 0 - eval(a)
+
+# holds what it was given: not a builder
+fn wrap(t: Tree, v: Int) -> Tree:
+    Node(t, v, Leaf)
+
+fn grow(depth: Int) -> Tree:
+    build(depth, 1)
+
+fn main():
+    var total = 0
+    for i in 0..20:
+        let t = build(6, i)              # stays: in a region
+        total += sum_tree(t) + depth_of(t)
+        let e = poly(i + 5)              # stays
+        total += eval(e)
+    print(f"{total}")
+    var kept: Array[Tree] = []
+    for i in 0..3:
+        let t = build(3, i)              # kept: on the heap
+        kept.push(t)
+    let l = build(4, 7)                  # lent to a function that gives back a part
+    let part = left(l)
+    let w = wrap(grow(2), 5)
+    print(f"{len(kept)} {sum_tree(kept[2])} {sum_tree(part)} {sum_tree(w)} {depth_of(grow(5))}")
