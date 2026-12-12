@@ -1,0 +1,27 @@
+# Arrays that grow by push and are then only read (section 10.2): for each starting number, the
+# path of the Collatz sequence is pushed onto an array that starts empty, and then read for its
+# largest value and its length. The array is made and let go once per number.
+
+fn path_score(start: Int) -> Int:
+    var path: Array[Int] = []
+    var n = start
+    while n != 1:
+        path.push(n)
+        if n % 2 == 0:
+            n = n / 2
+        else:
+            n = 3 * n + 1
+    var top = 0
+    for x in path:
+        if x > top:
+            top = x
+    top % 1000 + len(path)
+
+fn main():
+    let count = parse_int(unwrap(read_line()))
+    let start = clock_ns()
+    var total = 0
+    for i in 1..count + 1:
+        total += path_score(i)
+    let elapsed = clock_ns() - start
+    print(f"{elapsed} {total}")

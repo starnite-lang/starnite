@@ -1,0 +1,78 @@
+# Handoff
+
+Where the work stands, for whoever picks it up next. The README says what the compiler does; this
+file says what is open and how to work on it.
+
+## State (2026-12-12)
+
+- `main` is at milestone 2 plus parts of milestone 3. Two pull requests are open and not merged:
+  #40 (`feat/m3-stays`, milestone 3 so far) and #41 (`fix/pr39-closures-marks`, fixes that #40
+  already contains). Both had CI green on 2026-12-06. Merging is the owner's call.
+- `claude/starnite-next-z8fn0z` (#42) is built on `feat/m3-stays` and adds arrays that grow by
+  `push` on the value stack, and the fixes from the security review (both below).
+
+## Building and testing
+
+You need OCaml 4.14+, dune 3 and a C compiler (on Ubuntu: `apt-get install ocaml-nox ocaml-dune`).
+
+```
+dune build
+SKIP_SELFTEST=1 tests/run.sh                        # the corpus with GCC
+CC=clang CORPUS_C_ONLY=1 SKIP_SELFTEST=1 tests/run.sh
+tests/deep.sh; tests/model.sh; tests/copies.sh; tests/yield.sh; tests/stack.sh; tests/portable.sh
+tests/fuzz/campaign.sh --count 500
+```
+
+A new corpus program goes in `tests/run/NAME.stn`; its golden output is what the interpreter
+prints, with `exit N` as the last line (`UPDATE=1 tests/run.sh` writes it). Do not rebuild the
+compiler while a suite is running: the scripts call `_build/default/compiler/main.exe` each time.
+
+## Code map (the parts milestone 3 touches)
+
+- `compiler/escape.ml`: what stays (section 10.1). `walk` says which uses keep a value;
+  `compute_arrays_in` picks the lets and vars placed off the heap; `pushes_safe` is the rule for
+  arrays that grow; `compute_builders` is allocator passing (section 10.4).
+- `compiler/cgen.ml`: `stmt_at` places them (search `Escape.array_grows`, `Escape.array_stays`,
+  `Escape.region_let`, `Escape.string_stays`); `vs_grown` and `grows_on_vs` route pushes to
+  `STN_VS_PUSH`; `emit_drops` puts the debug checks of grown arrays before the marks of their frame.
+- `runtime/stn_runtime.{h,c}`: the value stack (`stn_vs_*`); a debug build poisons what a mark gives
+  back (`stn_vs_poison`).
+
+## Arrays that grow on the value stack (this branch)
+
+A `var xs = []` of count-free elements that is only pushed onto and read is made on the value
+stack. The rule that keeps it sound: every push must find the array's own mark the innermost one
+open, or a push could move the array into room another scope's mark gives back. `pushes_safe`
+refuses a push in a block nested in the array's scope after a statement that opens a mark there,
+and any push inside a comprehension. Openers in the array's own block are fine, because they are
+given back with it; the debug check is ordered first for that reason. A loop over an iterator is
+fine: functions that yield put nothing on the value stack. With `pushes_safe` turned off, a push
+after an f-string `let` inside the loop crashes the program, so the rule is doing real work.
+
+## Security review (2026-12-12)
+
+A review of #41, #40 and #42 found three bugs, fixed on this branch with a test each:
+
+- `m[k] op= v` on a map that a `lend mut` call lends made the call twice, so the second call could
+  move what the first lent (use after free on main too). `map_assign` now finds the indexes on the
+  way to the map once, and `stmt_at` makes the lending call once. Test: `map_assign_lend_once`.
+- A closure or local function inside a builder counted its own `return`s as the builder's results,
+  so it built cells in a region with no mark of its own, under whatever mark its caller held.
+  `Escape.returned` leaves closure bodies out, and `closure` turns `region_entry` off. Test:
+  `builder_local_fn`.
+- A push in a later argument changed, in place, an array that grows on the value stack and that an
+  earlier argument had read. `pushes_safe` now takes only a push that stands as a statement (or a
+  branch of one). Test: `grow_push_in_args`.
+
+## Next work
+
+1. Arrays of structs that grow, and structs in arrays that stay: `Escape.count_free` takes numbers
+   and tuples only, so `Array[Point]` stays on the heap. A struct of count-free fields is just as
+   safe; widening `count_free` touches every placement, so test with `tests/stack.sh`.
+2. Data that is not made by a builder (a tree built in a loop), section 10.4.
+3. A region for a whole call (section 10.3), which the value stack's marks stand in for now.
+4. Then milestone 4 (resource types, typestate, `with`, effects and handlers, foreign functions).
+
+## Open decisions for the owner
+
+- Merge order of #41 and #40 (and then this branch). Suggested: #41, then #40, then this.

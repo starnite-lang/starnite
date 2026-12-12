@@ -3,7 +3,7 @@
 # Closures, cells, the boxes of trait values, arrays, strings and the results of builders off the heap (sections 10.1 to 10.4), checked beyond the corpus. The
 # corpus runs every program with the closures that stay built in the frame, which is what the
 # compiler does. Here each program of tests/run that has a closure, a local function, a trait value, a match,
-# a joined string or a comprehension is built again with STN_NO_STACK, which puts all of them on the heap, in debug and
+# a joined string, a comprehension or an array that starts empty is built again with STN_NO_STACK, which puts all of them on the heap, in debug and
 # release: the output must be the one in its .out file each time, so where a closure is kept
 # changes nothing a program can see.
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,7 +23,7 @@ f=$1
 name=$(basename "$f" .stn)
 res="$tmp/res/$name"
 # a program with nothing to check here still reports, so that a report missing is a worker lost
-if ! grep -q 'fn(\|^  *fn \|any \|local \|match \|= f"\|= \[.* for ' "$f" || [ -f "$here/run/$name.stdin-dir" ]; then : > "$res"; exit 0; fi
+if ! grep -q 'fn(\|^  *fn \|any \|local \|match \|= f"\|= \[.* for \|= \[\]$' "$f" || [ -f "$here/run/$name.stdin-dir" ]; then : > "$res"; exit 0; fi
 rel=${f#"$root/"}
 out="$tmp/out.$name"
 for mode in "" --release; do

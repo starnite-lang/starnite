@@ -1,0 +1,28 @@
+# An argument read before a push in a later argument keeps the value it had (section 4.4), so an
+# array pushed onto there is not grown on the value stack, where a push changes it in place.
+
+fn two(a: Array[Int], u: ()) -> Int:
+    var t = 0
+    for x in a:
+        t += x
+    t * 1000 + len(a)
+
+fn f(n: Int) -> Int:
+    var xs: Array[Int] = []
+    for i in 0..n:
+        xs.push(i)
+    let s = f"a string that is long enough {n} to be joined on the value stack"
+    let r = two(xs, xs.push(100))
+    r + len(xs) + len(s)
+
+fn g(n: Int) -> Int:
+    var xs: Array[Int] = []
+    for i in 0..n:
+        if i % 2 == 0:
+            xs.push(i)
+        else:
+            xs.push(i * 3)
+    two(xs, xs.push(len(xs)))
+
+fn main() ! io:
+    print(f"{f(3)} {f(8)} {f(16)} {g(5)} {g(40)}")

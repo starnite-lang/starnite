@@ -2930,6 +2930,23 @@ and map_assign c l (mp : place) (key : Syntax.expr) op (rhs : Syntax.expr) : tst
   let k, v = match repr mp.pty with TNamed ("Map", [ k; v ]) -> (k, v) | _ -> assert false in
   if List.mem_assoc mp.root.vid c.moved then err "E0302" l "'%s' is used after it was moved by 'take'" mp.root.vname;
   need_key c l k;
+  (* m[k] op= v reads the map and then puts into it, so its place is used twice: an index on the
+     way to the map that may do more than read, or reads a var, is found once, before the key *)
+  let rec fixed (e : texpr) = match e.e with
+    | XLit _ -> true
+    | XVar v -> not v.vmut
+    | XNeg a | XNot a | XConv a | XField (a, _, _) | XTupleGet (a, _) -> fixed a
+    | XBin (_, a, b) | XIndex (a, b) -> fixed a && fixed b
+    | _ -> false in
+  let index_lets = ref [] in
+  let mp =
+    if op = "=" then mp
+    else { mp with path = List.map (function
+        | PIndex i when not (fixed i) ->
+            let x = new_var "$index" i.ty false VLocal in
+            index_lets := { st = SLet (TPVar x, i); sl = l } :: !index_lets;
+            PIndex (mk (XVar x) i.ty i.l)
+        | x -> x) mp.path } in
   let map_place = fix_place_types c (place_expr mp l) in
   let var_of name (t : ty) = new_var name t false VLocal in
   let use (x : var) = mk (XVar x) x.vty l in
@@ -2953,7 +2970,7 @@ and map_assign c l (mp : place) (key : Syntax.expr) op (rhs : Syntax.expr) : tst
                    [ { amode = MBorrow; a = map_place }; { amode = MBorrow; a = use held }; { amode = MBorrow; a = start } ], [])) v l
       in
       let next = infer_binop_typed c l (String.sub op 0 1) cur rhs in
-      [ { st = SLet (TPVar held, tk); sl = l }; { st = SExpr (put (use held) next); sl = l } ]
+      List.rev !index_lets @ [ { st = SLet (TPVar held, tk); sl = l }; { st = SExpr (put (use held) next); sl = l } ]
     end
   in
   { st = SExpr (mk (XBlock (body, unit_e l)) TUnit l); sl = l }

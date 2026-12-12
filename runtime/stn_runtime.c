@@ -2945,6 +2945,18 @@ void* stn_vs_alloc_slow(size_t n) {
     return b->data;
 }
 
+#ifdef STN_DEBUG
+void stn_vs_poison(stn_vmark m) {
+    if (m.blk == stn_vs.blk) {
+        if (stn_vs.top > m.top) memset(m.top, 0xDB, (size_t)(stn_vs.top - m.top));
+        return;
+    }
+    /* the blocks above the mark's are given back whole, and its own from the mark to its end */
+    for (stn_vblock* b = stn_vs.blk; b && b != m.blk; b = b->prev) memset(b->data, 0xDB, b->size);
+    if (m.blk) memset(m.top, 0xDB, (size_t)(m.blk->data + m.blk->size - m.top));
+}
+#endif
+
 void stn_vs_unwind(stn_vmark m) {
     while (stn_vs.blk != m.blk) {
         stn_vblock* b = stn_vs.blk;

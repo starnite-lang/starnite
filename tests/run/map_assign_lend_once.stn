@@ -1,0 +1,34 @@
+# m[k] op= v reads the map and then puts into it. When the map comes from a `lend mut` call, the
+# call is made once (a second call could move what the first lent), and an index on the way to the
+# map that does more than read is found once.
+
+fn mslot(mut ms: Array[Map[Str, Int]]) -> lend mut Map[Str, Int]:
+    for i in 0..1000:
+        ms.push({f"k{i}": i})
+    lend mut ms[0]
+
+fn last(mut ms: Array[Map[Str, Int]]) -> lend mut Map[Str, Int]:
+    ms.push({f"k{1}": 1})
+    lend mut ms[len(ms) - 1]
+
+fn idx(mut k: Int) -> Int:
+    k += 1
+    k - 1
+
+fn main() ! io:
+    var ms: Array[Map[Str, Int]] = []
+    mslot(mut ms)[f"k{0}"] += 7
+    let other = [{f"x{i}": i} for i in 0..2000]
+    print(f"{len(ms)} {ms[0]} {len(other)}")
+
+    var ns: Array[Map[Str, Int]] = []
+    last(mut ns)[f"k{1}"] += 7
+    last(mut ns)["k2"] += 3
+    print(f"{ns}")
+
+    var gm: Array[Map[Str, Int]] = [{"a": 1}, {"a": 10}, {"a": 100}]
+    var k = 0
+    gm[idx(mut k)]["a"] += 5
+    gm[idx(mut k)]["b"] += 7
+    gm[k]["a"] += k
+    print(f"{gm} {k}")

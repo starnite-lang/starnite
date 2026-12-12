@@ -161,6 +161,9 @@ let rec pat_vars (p : tpat) : var list =
   | TPVariant (_, _, _, ps) | TPStruct (_, _, ps) | TPTuple ps | TPArray (ps, _) -> List.concat_map pat_vars ps
   | TPErrType (_, p) -> pat_vars p
 
+(* the variables that may be arrays that grow on the value stack (below), whose pushes [walk] allows *)
+let growing : (int, unit) Hashtbl.t = Hashtbl.create 16
+
 let rec walk tracked (e : texpr) : unit =
   let tracked v = tracked (root v) in
   let w = walk tracked in
@@ -173,6 +176,9 @@ let rec walk tracked (e : texpr) : unit =
           List.iter (fun (p : var) -> if not (count_free p.vty) && not p.vmut && not p.vcell then Hashtbl.replace parts_of p.vid s) (pat_vars a.pat);
           Option.iter w a.guard; w a.body) arms
   | XIndex (a, i) when is_array a.ty -> lent a; w i
+  (* a push onto an array that grows on the value stack, of an element that holds nothing counted *)
+  | XCall (CBuiltin ("push@Array", _), [ { a = { e = XVar v; _ }; amode = MMut; _ }; x ], _)
+    when tracked v && Hashtbl.mem growing (root v).vid -> w x.a
   | XSlice (a, lo, hi) when is_array a.ty -> lent a; w lo; w hi
   | XBin (_, a, b) when count_free e.ty -> lent a; lent b
   | XCall (callee, targs, _) when callee_inert callee && cannot_hold_array e.ty && callee_errs_inert callee && List.for_all (fun (ta : targ) -> ta.amode = MBorrow && inert ta.a.ty) targs ->
@@ -213,7 +219,7 @@ and lambda tracked l (lam : lambda) =
 
 and iter tracked = function
   | IRange (a, b) -> walk tracked a; walk tracked b
-  | IArray ({ e = XVar v; _ }, _) when tracked (root v) && is_array v.vty -> ()
+  | IArray ({ e = XVar v; _ }, m) when m <> MMut && tracked (root v) && is_array v.vty -> ()
   | IArray (a, _) -> walk tracked a
 
 and stmt tracked (s : tstmt) : unit =
@@ -573,8 +579,14 @@ let rec fresh (e : texpr) : bool =
 
 (* the results a function gives back from a return statement *)
 let returned (body : texpr) : texpr list =
+  (* a return in a closure or a local function is that closure's result, not the function's: a
+     closure can be called where it was passed, under a mark of the value stack taken there *)
+  let inner = ref [] in
+  let of_closure b = each_expr (fun s -> match s.st with SReturn e -> inner := e :: !inner | _ -> ()) (fun _ -> ()) b in
+  each_expr (fun s -> match s.st with SLocalFn (_, lam) -> of_closure lam.lbody | _ -> ())
+    (fun e -> match e.e with XLambda lam -> of_closure lam.lbody | _ -> ()) body;
   let found = ref [] in
-  each_expr (fun s -> match s.st with SReturn e -> found := e :: !found | _ -> ()) (fun _ -> ()) body;
+  each_expr (fun s -> match s.st with SReturn e when not (List.memq e !inner) -> found := e :: !found | _ -> ()) (fun _ -> ()) body;
   !found
 
 let rec mark (e : texpr) : unit =
@@ -613,12 +625,97 @@ let compute_builders (prog : tprog) : unit =
 let region_comp (e : texpr) =
   match e.e, repr e.ty with XComp _, TArray et -> count_free et | _ -> false
 
+(* ---------- arrays that grow on the value stack ---------- *)
+
+(* A `var` that starts as the empty array, of elements that hold nothing counted, and is then only
+   pushed onto and read in the ways [walk] allows, grows on the value stack (section 10.2): its
+   scope takes a mark before it is made, a push past its room moves it to twice the room at the
+   top of the value stack (in place when it is already there), and the end of the scope takes all
+   of it back. No allocation is freed one by one, and nothing is counted.
+
+   A push must find the array's own mark the innermost one still open below it, or the room it
+   takes at the top could be given back by another scope's mark while the array still uses it.
+   So no push may be inside a block nested in the array's scope after a statement there that puts
+   something on the value stack, nor inside a comprehension. What the array's own block puts on
+   the value stack after it is given back when the array is, so that is no matter. A function that
+   yields puts nothing on the value stack (its locals are not placed there), so a loop over one,
+   whether its body is written into the function, run by a walk of it, or handed values by `next`,
+   sees the mark it started with at every push; every other call takes back what it puts there
+   before it returns. By the vid. *)
+let grow_arrays : (int, unit) Hashtbl.t = Hashtbl.create 16
+let array_grows (v : var) = Hashtbl.mem grow_arrays v.vid
+
+let empty_array (e : texpr) =
+  match e.e, repr e.ty with XArray [], TArray et -> count_free et | _ -> false
+
+(* a statement that may put something on the value stack and keep it to the end of its block *)
+let opens_vs (s : tstmt) =
+  match s.st with
+  | SLet (TPVar _, x) -> region_comp x || joined_string x || builder_call x
+  | SVar (_, x) -> empty_array x
+  | _ -> false
+
+(* whether every push onto [v] in [body] finds the mark of [v] the innermost one open *)
+let pushes_safe (v : var) (body : texpr) : bool =
+  (* [held] is true inside an expression whose other parts may already hold the array: a push
+     there would change, in place, a value that an argument or an operand read before it, which
+     a copy on the heap would not (section 4.4). A push must stand as a statement of its own, or
+     as a branch of one, for the array to grow on the value stack. *)
+  let ok = ref true in
+  let rec ex opened held (e : texpr) =
+    let w = ex opened true in
+    match e.e with
+    | XCall (CBuiltin ("push@Array", _), ({ a = { e = XVar x; _ }; _ } :: _ as targs), _) when x.vid = v.vid ->
+        if opened || held then ok := false;
+        List.iter (fun (ta : targ) -> w ta.a) targs
+    | XVar _ | XLit _ | XFnRef _ | XNone -> ()
+    | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
+    | XCall (callee, targs, _) ->
+        (match callee with CClosure c -> w c | CFn _ | CBuiltin _ | CTrait _ -> ());
+        List.iter (fun (ta : targ) -> w ta.a) targs
+    | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
+    | XIndex (a, b) | XBin (_, a, b) -> w a; w b
+    | XSlice (a, b, c) -> w a; w b; w c
+    | XIf (a, b, c) -> w a; ex opened held b; ex opened held c
+    | XBlock (ss, r) ->
+        let own = ref false and local = ref opened in
+        List.iter (fun (s : tstmt) ->
+            (match s.st with SVar (x, _) when x.vid = v.vid -> own := true; local := false | _ -> ());
+            if opens_vs s && not !own then local := true;
+            stmt !local held s) ss;
+        ex !local held r
+    | XMatch (s, arms) -> w s; List.iter (fun (a : tarm) -> Option.iter w a.guard; ex opened held a.body) arms
+    | XLambda lam -> w lam.lbody
+    | XComp (body, comps) ->
+        ex true true body;
+        List.iter (fun (c : tcomp) -> iter true c.csrc; Option.iter (ex true true) c.ccond) comps
+  and iter opened = function
+    | IRange (a, b) -> ex opened true a; ex opened true b
+    | IArray (a, _) -> ex opened true a
+  and stmt opened held (s : tstmt) =
+    let w = ex opened true in
+    match s.st with
+    | SExpr e -> ex opened held e
+    | SLet (_, e) | SVar (_, e) | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
+    | SAssign (p, e) ->
+        Option.iter w p.via;
+        List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
+        w e
+    | SBreak | SContinue -> ()
+    | SWhile (c, b) -> w c; ex opened held b
+    | SFor (_, it, b) -> iter opened it; ex opened held b
+    | SLocalFn (_, lam) -> w lam.lbody
+  in
+  ex false false body;
+  !ok
+
 let compute_arrays_in (body : texpr) : unit =
   let found = ref [] in
   each_expr
     (fun s ->
       match s.st with
       | SLet (TPVar v, x) when (small_literal x || region_comp x || joined_string x || builder_call x) && not v.vmut && not v.vcell -> found := v :: !found
+      | SVar (v, x) when empty_array x && not v.vcell && not v.vcaptured -> Hashtbl.replace growing v.vid (); found := v :: !found
       | _ -> ())
     (fun e ->
       match e.e with
@@ -636,7 +733,10 @@ let compute_arrays_in (body : texpr) : unit =
      with Escapes (vid, _) -> Hashtbl.remove live vid; again := true)
   done;
   List.iter (fun (v : var) ->
-      if Hashtbl.mem live v.vid then
+      if Hashtbl.mem growing v.vid then begin
+        if Hashtbl.mem live v.vid && pushes_safe v body then Hashtbl.replace grow_arrays v.vid ()
+      end
+      else if Hashtbl.mem live v.vid then
         Hashtbl.replace (if repr v.vty = TStr then stack_strings else if is_data v.vty then region_lets else stack_arrays) v.vid ()) !found
 
 let compute_arrays (prog : tprog) : unit =
@@ -644,6 +744,8 @@ let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset stack_literals;
   Hashtbl.reset stack_strings;
   Hashtbl.reset region_lets;
+  Hashtbl.reset grow_arrays;
+  Hashtbl.reset growing;
   Hashtbl.iter (fun _ (f : tfn) -> if not (List.mem "yield" f.fsig.smods) then compute_arrays_in f.fbody) prog.fns;
   List.iter (fun (_, body, _, _, where) -> List.iter compute_arrays_in (body :: Option.to_list where)) prog.tests
 

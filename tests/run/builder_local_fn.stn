@@ -1,0 +1,44 @@
+# A builder (section 10.4) makes its results in its caller's region. A closure or local function
+# inside it is not part of that: its results are its own, made wherever it is called, here under
+# a mark of the value stack that `apply` holds and then gives back.
+
+type List = Nil | Cons(head: Int, tail: List)
+
+fn sum(l: List) -> Int:
+    match l:
+        Nil -> 0
+        Cons(v, t) -> v + sum(t)
+
+fn apply(f: fn(Int) -> List, n: Int) -> List:
+    let xs = [i * 2 for i in 0..n]
+    let r = f(len(xs))
+    r
+
+# writes over what the value stack gave back
+fn scribble(n: Int) -> Int:
+    let ys = [4702111234474983744 + 0 * i for i in 0..n]
+    len(ys)
+
+fn chain(n: Int) -> List:
+    fn mk(k: Int) -> List:
+        if k >= 0:
+            return Cons(k, Cons(k + 1, Nil))
+        Nil
+    let side = apply(mk, 5)
+    let w = scribble(64)
+    let k = sum(side)
+    if n == 0:
+        return Cons(k, Nil)
+    Cons(k + w, chain(n - 1))
+
+fn pairs(n: Int) -> List:
+    let side = apply(fn(k): Cons(k, Cons(n, Nil)), 3)
+    let w = scribble(32)
+    if n == 0:
+        return side
+    Cons(sum(side) + w, pairs(n - 1))
+
+fn main() ! io:
+    let l = chain(3)
+    let p = pairs(4)
+    print(f"{sum(l)} {sum(p)}")
