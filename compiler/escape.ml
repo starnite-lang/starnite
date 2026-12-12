@@ -88,6 +88,60 @@ let cannot_hold_array (t : ty) = count_free t || repr t = TStr
 (* a named function, a built-in, or a trait's method: not a closure, which may write what it captured *)
 let callee_inert = function CFn _ | CBuiltin _ | CTrait _ -> true | CClosure _ -> false
 
+(* the program's functions and type declarations, for what a callee can fail with *)
+let fns : (string, tfn) Hashtbl.t ref = ref (Hashtbl.create 1)
+let decls : (string, tdecl) Hashtbl.t ref = ref (Hashtbl.create 1)
+
+(* Can a value of the type hold an array? A type parameter, a function and a trait value can,
+   and so can a type that is not known here. Each instance of a generic type is looked at on its
+   own (Box[Int] holds none, Box[Array[Int]] does); one reached again inside itself adds nothing
+   to what its first visit finds, and one nested past any depth a program writes counts as
+   holding one, so that a type that grows its arguments as it recurses is not followed forever. *)
+let may_hold_array (t : ty) : bool =
+  let seen = Hashtbl.create 8 in
+  let rec go depth t =
+    let go = go (depth + 1) in
+    match repr t with
+    | TArray _ | TParam _ | TVar _ | TFn _ | TAny _ -> true
+    | TTuple ts | TErr ts -> List.exists go ts
+    | TNamed (n, args) as t ->
+        let key = show_ty t in
+        if depth > 64 then true
+        else if Hashtbl.mem seen key then false
+        else begin
+          Hashtbl.replace seen key ();
+          match Hashtbl.find_opt !decls n with
+          | None -> true
+          | Some d ->
+              let s = if List.length d.dparams = List.length args then List.combine d.dparams args else [] in
+              let go_f (f : field_info) = go (if s = [] then f.fty else subst s f.fty) in
+              (match d.dbody with
+               | DStruct fs -> List.exists go_f fs
+               | DData vs -> List.exists (fun (v : variant_info) -> List.exists go_f v.vfields) vs
+               | DAlias t -> go (subst s t)
+               | DBuiltin -> List.exists go args)
+        end
+    | _ -> false in
+  go 0 t
+
+(* Can the error a call fails with hold an array? A value lent to the callee can leave in it,
+   past the call (an error is a second way out besides the result). *)
+let errs_may_hold (e : eff) = e.poly || List.exists may_hold_array e.errs
+
+let callee_errs_inert = function
+  | CFn (g, _) -> (match Hashtbl.find_opt !fns g with Some f -> not (errs_may_hold f.fsig.seff) | None -> false)
+  | CBuiltin _ -> true
+  | CTrait (tr, _, m, _, _) ->
+      (match Hashtbl.find_opt !traits tr with
+       | Some info -> (match List.assoc_opt m info.trmethods_ with Some sg -> not (errs_may_hold sg.seff) | None -> false)
+       | None -> false)
+      && List.for_all
+           (fun methods -> match List.assoc_opt m methods with
+              | Some g -> (match Hashtbl.find_opt !fns g with Some f -> not (errs_may_hold f.fsig.seff) | None -> false)
+              | None -> true)
+           (match Hashtbl.find_opt impls_of tr with Some l -> l | None -> [])
+  | CClosure _ -> false
+
 (* Walks [e]. [tracked v] says whether v is a value whose uses are being judged; a use that
    is not one of those allowed raises. Besides the uses of a function or a trait value above,
    an array may have an element read, be looped over, be sliced (a slice is a copy), be compared,
@@ -101,7 +155,7 @@ let rec walk tracked (e : texpr) : unit =
   | XIndex (a, i) when is_array a.ty -> lent a; w i
   | XSlice (a, lo, hi) when is_array a.ty -> lent a; w lo; w hi
   | XBin (_, a, b) when count_free e.ty -> lent a; lent b
-  | XCall (callee, targs, _) when callee_inert callee && cannot_hold_array e.ty && List.for_all (fun (ta : targ) -> ta.amode = MBorrow && inert ta.a.ty) targs ->
+  | XCall (callee, targs, _) when callee_inert callee && cannot_hold_array e.ty && callee_errs_inert callee && List.for_all (fun (ta : targ) -> ta.amode = MBorrow && inert ta.a.ty) targs ->
       List.iter (fun (ta : targ) -> lent ta.a) targs
   | XLit _ | XFnRef _ | XNone -> ()
   | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
@@ -165,6 +219,8 @@ let eligible (f : tfn) : bool array =
 let compute (prog : tprog) : unit =
   Hashtbl.reset summaries;
   traits := prog.traits;
+  fns := prog.fns;
+  decls := prog.decls;
   Hashtbl.reset impls_of;
   List.iter
     (fun (im : impl_info) ->

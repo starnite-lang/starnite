@@ -2906,6 +2906,12 @@ void stn_runtime_exit(int status) {
                 (long long)stn_live_objects);
         exit(3);
     }
+    /* every scope that put something on the value stack took it back at its end, on every way
+       out of it, an error among them */
+    if ((status == 0 || status == 1) && stn_vs.top != NULL && getenv("STN_ALLOW_LEAKS") == NULL) {
+        fprintf(stderr, "debug runtime: the value stack is not empty at exit; a mark was not released\n");
+        exit(3);
+    }
 #endif
     exit(status);
 }

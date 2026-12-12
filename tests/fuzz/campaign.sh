@@ -21,6 +21,8 @@ while [ $# -gt 0 ]; do
         *) rest="$rest $1"; shift ;;
     esac
 done
+# each fuzzer makes only its own DIR/<worker>, so DIR itself must be there
+[ -z "$keep" ] || mkdir -p "$keep"
 [ -n "$seed" ] || seed=$(od -An -N3 -tu4 /dev/urandom | tr -d ' ')
 per=$(( (count + jobs - 1) / jobs ))
 tmp=$(mktemp -d)

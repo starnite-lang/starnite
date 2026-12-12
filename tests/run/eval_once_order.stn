@@ -1,0 +1,108 @@
+# A compound assignment finds its place once, before its right side runs, and a call's
+# arguments run in the order written, whatever parameters they are given to.
+fn bump(mut i: Int) -> Int:
+    i = 1
+    5
+
+fn slot(mut xs: Array[Int], mut calls: Int) -> lend mut Int:
+    let i = calls
+    calls += 1
+    lend mut xs[i]
+
+type Pair = struct(a: Int, b: Str)
+
+fn cell(mut ps: Array[Pair], mut calls: Int) -> lend mut Pair:
+    let i = calls
+    calls += 1
+    lend mut ps[i]
+
+fn pick(n: Int, ignored: Int) -> lend Int:
+    lend n
+
+fn change(mut n: Int) -> Int:
+    n = 90
+    0
+
+fn mark(n: Int) -> Int:
+    print(f"mark {n}")
+    n
+
+fn pair(a: Int, b: Int):
+    print(f"pair {a} {b}")
+
+fn two(mut a: Int, mut b: Int):
+    a += 10
+    b += 20
+
+fn four(a: Int, b: Int, c: Int):
+    print(f"four {a} {b} {c}")
+
+type Counter = struct(n: Int)
+
+fn add(mut c: Counter, a: Int, b: Int) -> Int:
+    c.n += a * 10 + b
+    c.n
+
+fn digits(a: Int, b: Int, c: Int) -> Int:
+    a * 100 + b * 10 + c
+
+fn three(a: Int, b: Str, c: Int) -> Str:
+    f"{a} {b} {c}"
+
+fn use_taken(take xs: Array[Int], n: Int) -> Int:
+    len(xs) + n
+
+fn main():
+    # an index that only reads, and a right side that changes what it reads
+    var i = 0
+    var xs = [10, 20, 30]
+    xs[i] += bump(mut i)
+    print(f"{xs} {i}")
+    var grid = [[1, 2], [3, 4]]
+    var r = 0
+    var k = 1
+    grid[r][k] *= 10 + bump(mut r) + bump(mut k)
+    print(f"{grid} {r} {k}")
+    for j in 0..3:
+        xs[j] += j
+    print(f"{xs}")
+
+    # a lend mut call as the place, made once
+    var calls = 0
+    var ys = [10, 20, 30]
+    slot(mut ys, mut calls) += 5
+    print(f"{ys} {calls}")
+    slot(mut ys, mut calls) = 7
+    print(f"{ys} {calls}")
+    var ps = [Pair(1, "x"), Pair(2, "y")]
+    var pc = 0
+    cell(mut ps, mut pc).b += "!"
+    cell(mut ps, mut pc).a *= 21
+    print(f"{ps[0].b} {ps[1].a} {pc}")
+    var round = 0
+    while round < 3:
+        slot(mut ys, mut round) += 100
+    print(f"{ys} {round}")
+
+    # a scalar lent from must keep the value it was read with
+    var n = 10
+    print(f"{pick(n, change(mut n))} {n}")
+
+    # named arguments in the order written
+    pair(b=mark(1), a=mark(2))
+    pair(a=mark(3), b=mark(4))
+    var m = 10
+    pair(b=m, a=change(mut m))
+    print(f"{m}")
+    var s = "text"
+    print(three(c=mark(5), b=s + "!", a=mark(6)))
+    four(mark(7), c=mark(8), b=mark(9))
+    var as_ = [1]
+    var bs = [2]
+    two(b=mut bs[mark(0)], a=mut as_[mark(1) - 1])
+    print(f"{as_} {bs}")
+    var cs = [Counter(0), Counter(100)]
+    print(f"{add(mut cs[mark(1)], b=mark(2), a=mark(3))}")
+    print(f"{mark(4).digits(c=mark(5), b=mark(6))}")
+    let taken = [1, 2, 3]
+    print(f"{use_taken(n=len(taken), xs=take taken)}")

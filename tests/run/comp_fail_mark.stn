@@ -1,0 +1,28 @@
+# a comprehension that stays is built on the value stack; when making one of its elements fails,
+# the error leaves the scope, and the scope's mark is released on that way out too
+type Bad* = TooBig(n: Int)
+
+fn vet(x: Int) -> Int ! Bad:
+    if x > 900:
+        fail(TooBig(x))
+    x
+
+fn total(limit: Int) -> Int ! Bad:
+    let xs = [vet(i) for i in 0..limit]
+    var s = 0
+    for x in xs:
+        s += x
+    s
+
+fn main():
+    var failed = 0
+    for round in 0..100:
+        match try total(1000 + round):
+            Ok(s) -> print(f"{s}")
+            Err(e) -> failed += 1
+    print(f"{failed} failed, {total_ok()}")
+
+fn total_ok() -> Int:
+    match try total(10):
+        Ok(s) -> s
+        Err(e) -> -1

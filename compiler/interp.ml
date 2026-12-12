@@ -85,6 +85,15 @@ let busy : value ref list ref = ref []
 let busy_from : value ref list ref = ref []
 let is_busy r = List.memq r !busy || List.memq r !busy_from
 
+(* The lend mut call a place starts at, in the assignment being run: x op= e reads the place and
+   then writes it, and the call is made once, for both, the first time it is reached *)
+let lent_once : (Syntax.loc * ((unit -> value) * (value -> unit)) option ref) list ref = ref []
+let lend_once l (f : unit -> (unit -> value) * (value -> unit)) =
+  match List.assoc_opt l !lent_once with
+  | Some { contents = Some p } -> p
+  | Some m -> let p = f () in m := Some p; p
+  | None -> f ()
+
 let cell_busy_trap l what = trap "shared cell busy" l ("a shared cell was " ^ what ^ " while it was lent out")
 
 (* The C backend gives a condition, an operand of and/or, the value of a branch, an arm or a
@@ -458,8 +467,11 @@ and apply_convs env (convs : conv list) f =
   with Failed (t, v) -> (
     match List.find_opt (fun cv -> ty_equal (tsub env cv.cfrom) t) convs with
     | Some cv ->
-        let v' = call_fn env cv.cfn [] [ v ] Syntax.noloc in
-        raise (Failed (tsub env cv.cto, v'))
+        (* found again for the types as they are here, with a generic impl's type arguments *)
+        let target = tsub env cv.cto in
+        let f, tys = match resolve env "From" [ t ] "from" target with Some r -> r | None -> (cv.cfn, []) in
+        let v' = call_fn env f tys [ v ] Syntax.noloc in
+        raise (Failed (target, v'))
     | None -> raise (Failed (t, v)))
 
 (* the function a lend callee runs, if it is a lend function *)
@@ -527,7 +539,7 @@ and eval_args env ~hold (targs : targ list) : ((unit -> value) * (value -> unit)
 
 and eval_call env (cl : callee) (targs : targ list) convs loc : value =
   match lend_target env cl with
-  | Some target -> fst (lend_place env target targs) ()
+  | Some target -> fst (lend_once loc (fun () -> lend_place env target targs)) ()
   | None ->
   apply_convs env convs (fun () ->
       let fval = match cl with CClosure f -> Some (eval env f) | _ -> None in
@@ -643,7 +655,7 @@ and place_of_expr env (e : texpr) : (unit -> value) * (value -> unit) =
       in
       ( (fun () -> let es, i = find () in snd es.(i)),
         fun x -> let es, i = find () in let es = Array.copy es in es.(i) <- (fst es.(i), x); set (VMap es) )
-  | XCall (cl, targs, _) when lend_target env cl <> None -> lend_place env (Option.get (lend_target env cl)) targs
+  | XCall (cl, targs, _) when lend_target env cl <> None -> lend_once e.l (fun () -> lend_place env (Option.get (lend_target env cl)) targs)
   | _ ->
   (match cell_root env e with
    | Some (r, l) when is_busy r -> cell_busy_trap l "accessed"
@@ -919,9 +931,16 @@ and exec_ env (s : tstmt) : unit =
       if not (match_pat env p v) then trap "pattern mismatch" s.sl "the value does not match the let pattern"
   | SVar (v, e) -> bind env v (eval env e)
   | SAssign (p, e) ->
-      let x = eval env e in
-      if p.root.vcell && is_busy (get_var env p.root) then cell_busy_trap s.sl "assigned";
-      assign env p x
+      let run () =
+        let x = eval env e in
+        if p.root.vcell && is_busy (get_var env p.root) then cell_busy_trap s.sl "assigned";
+        assign env p x in
+      (match p.via with
+       | None -> run ()
+       | Some call ->
+           let saved = !lent_once in
+           lent_once := (call.l, ref None) :: saved;
+           Fun.protect ~finally:(fun () -> lent_once := saved) run)
   | SExpr e -> ignore (eval env e)
   | SReturn e -> raise (Return (eval env e))
   | SBreak -> raise Break

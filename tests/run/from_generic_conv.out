@@ -1,0 +1,7 @@
+error 42
+error text
+error [1, 2]
+converted 1: a longer string to allocate 0
+converted 1: a longer string to allocate 1
+converted 1: a longer string to allocate 2
+exit 0

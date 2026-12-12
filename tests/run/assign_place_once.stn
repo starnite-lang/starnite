@@ -1,0 +1,29 @@
+# A compound assignment evaluates an index of its place once, and an assignment whose place fails
+# to be found releases the value it was to store.
+type Bad = Oops
+fn pick(mut n: Int) -> Int:
+    let i = n
+    n += 1
+    i
+fn index() -> Int ! Bad:
+    fail(Oops)
+fn update(mut xs: Array[Str]) ! Bad:
+    xs[index()] = f"a longer string to allocate {42}"
+fn main():
+    var n = 0
+    var xs = [10, 20, 30]
+    xs[pick(mut n)] += 5
+    print(f"{xs} {n}")
+    var g = [[1, 2], [3, 4]]
+    var m = 0
+    g[pick(mut m)][pick(mut m)] += 100
+    print(f"{g} {m}")
+    var ss = ["a", "b"]
+    var k = 1
+    ss[pick(mut k) % 2] += "!"
+    print(f"{ss} {k}")
+    var ys = ["old"]
+    match try update(mut ys):
+        Ok(_) -> print("ok")
+        Err(_) -> print("caught")
+    print(f"{ys}")

@@ -1,0 +1,57 @@
+# a Map or Set that fails while it is built releases what it holds: the partial table of a
+# comprehension, and a Map literal's key whose value fails
+type Bad = Oops
+
+fn vet(i: Int) -> Int ! Bad:
+    if i == 3:
+        fail(Oops)
+    i
+
+fn name(i: Int) -> Str ! Bad:
+    if i == 3:
+        fail(Oops)
+    f"a long allocated key {i}"
+
+fn map_comp() -> Map[Int, Int] ! Bad:
+    {i: vet(i) for i in 0..5}
+
+fn set_comp() -> Set[Int] ! Bad:
+    {vet(i) for i in 0..5}
+
+fn str_comp() -> Map[Str, Int] ! Bad:
+    {f"a long allocated key {i}": vet(i) for i in 0..5}
+
+fn str_set() -> Set[Str] ! Bad:
+    {name(i) for i in 0..5}
+
+fn map_lit() -> Map[Str, Int] ! Bad:
+    {f"a long allocated key {0}": vet(3)}
+
+fn map_lit2() -> Map[Str, Int] ! Bad:
+    {f"first long allocated key {0}": 1, f"a long allocated key {1}": vet(3)}
+
+fn fine() -> Map[Str, Int] ! Bad:
+    {f"a long allocated key {i}": vet(i) for i in 0..3}
+
+fn main():
+    match try map_comp():
+        Ok(_) -> print("map ok")
+        Err(_) -> print("map caught")
+    match try set_comp():
+        Ok(_) -> print("set ok")
+        Err(_) -> print("set caught")
+    match try str_comp():
+        Ok(_) -> print("str map ok")
+        Err(_) -> print("str map caught")
+    match try str_set():
+        Ok(_) -> print("str set ok")
+        Err(_) -> print("str set caught")
+    match try map_lit():
+        Ok(_) -> print("literal ok")
+        Err(_) -> print("literal caught")
+    match try map_lit2():
+        Ok(_) -> print("literal 2 ok")
+        Err(_) -> print("literal 2 caught")
+    match try fine():
+        Ok(m) -> print(f"fine {len(m)}")
+        Err(_) -> print("fine caught")

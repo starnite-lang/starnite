@@ -1,0 +1,26 @@
+# A recursive function given a closure it wraps in a new one at each call: the instance written
+# for the first closure must not ask for another for the one it writes, and so on without end.
+fn chain(n: Int, f: fn(Int) -> Int) -> Int:
+    if n == 0:
+        return f(1)
+    chain(n - 1, fn(x: Int): f(x) + 1)
+
+# the same through two functions
+fn ping(n: Int, f: fn(Int) -> Int) -> Int:
+    if n == 0:
+        return f(0)
+    pong(n - 1, fn(x: Int): f(x) * 2)
+fn pong(n: Int, g: fn(Int) -> Int) -> Int:
+    if n == 0:
+        return g(1)
+    ping(n - 1, fn(x: Int): g(x) + 3)
+
+# one that passes its closure on keeps the instance written for it
+fn pass(n: Int, f: fn(Int) -> Int) -> Int:
+    if n == 0:
+        return f(n)
+    pass(n - 1, f)
+
+fn main():
+    let k = 5
+    print(f"{chain(3, fn(x: Int): x)} {ping(5, fn(x: Int): x + 1)} {pass(10, fn(x: Int): x + k)}")
