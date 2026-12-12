@@ -63,11 +63,25 @@ let trait_stays (tr : string) (m : string) (i : int) : bool =
 (* A value of this type holds nothing that is counted: dropping it releases nothing but itself.
    An array of such elements can be placed in a frame (section 10.2) with nothing to release
    inside it, and what is read out of it is a plain value, which cannot keep the array. *)
-let rec count_free (t : ty) : bool =
-  match repr t with
-  | TInt _ | TFloat | TF32 | TBool | TChar | TUnit | TNever | TDur | TBytes -> true
-  | TTuple ts -> List.for_all count_free ts
-  | _ -> false
+let decls : (string, tdecl) Hashtbl.t ref = ref (Hashtbl.create 1)
+
+let count_free (t : ty) : bool =
+  (* a struct is held by value, so one whose fields hold nothing counted holds nothing counted
+     (a struct cannot hold itself by value, section 3.3; the depth only bounds a generic one) *)
+  let rec go depth t =
+    match repr t with
+    | TInt _ | TFloat | TF32 | TBool | TChar | TUnit | TNever | TDur | TBytes -> true
+    | TTuple ts -> List.for_all (go depth) ts
+    | TNamed (n, args) when depth < 64 -> (
+        match Hashtbl.find_opt !decls n with
+        | Some ({ dbody = DStruct fs; _ } as d) when List.length d.dparams = List.length args ->
+            let s = List.combine d.dparams args in
+            List.for_all (fun (f : field_info) -> go (depth + 1) (if s = [] then f.fty else subst s f.fty)) fs
+        | Some ({ dbody = DAlias a; _ } as d) when List.length d.dparams = List.length args ->
+            go (depth + 1) (subst (List.combine d.dparams args) a)
+        | _ -> false)
+    | _ -> false in
+  go 0 t
 
 let is_array (t : ty) = match repr t with TArray _ -> true | _ -> false
 
@@ -90,7 +104,6 @@ let callee_inert = function CFn _ | CBuiltin _ | CTrait _ -> true | CClosure _ -
 
 (* the program's functions and type declarations, for what a callee can fail with *)
 let fns : (string, tfn) Hashtbl.t ref = ref (Hashtbl.create 1)
-let decls : (string, tdecl) Hashtbl.t ref = ref (Hashtbl.create 1)
 
 (* Can a value of the type hold an array? A type parameter, a function and a trait value can,
    and so can a type that is not known here. Each instance of a generic type is looked at on its
