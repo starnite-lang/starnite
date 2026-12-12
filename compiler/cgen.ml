@@ -3620,7 +3620,13 @@ and match_general ?tail fc t (s : texpr) arms : r =
 
 (* ---------- closures (section 13) ---------- *)
 
-and closure ?(on_stack = false) ?(register = true) fc (lam : lambda) : string =
+and closure ?on_stack ?register fc (lam : lambda) : string =
+  (* a closure's code runs wherever the closure is called, so it never builds in a builder's region *)
+  let saved = !region_entry in
+  region_entry := false;
+  Fun.protect ~finally:(fun () -> region_entry := saved) (fun () -> closure_code ?on_stack ?register fc lam)
+
+and closure_code ?(on_stack = false) ?(register = true) fc (lam : lambda) : string =
   let st = fc.st in
   let name = fresh st ("clo_" ^ c_ident lam.lname ^ "_") in
   last_closure := name ^ "_code";
@@ -5991,6 +5997,19 @@ and stmt_at fc (s : tstmt) =
        pop fc;
        fc.ind <- fc.ind - 1;
        line fc "}"
+   | SExpr ({ e = XBlock ((_ :: _ as ss), _); _ } as e)
+     when (match List.rev ss with
+           | { st = SExpr { e = XCall (CBuiltin ("put@Map", _), mp :: _, _); _ }; _ } :: _ :: _ ->
+               (match to_place fc mp.a with Some { via = Some _; _ } -> true | _ -> false)
+           | _ -> false) ->
+       (* m[k] op= v on a Map a lend mut call lends: the call is made once, for the read and the put *)
+       let call = match List.rev ss with
+         | { st = SExpr { e = XCall (_, mp :: _, _); _ }; _ } :: _ ->
+             (match to_place fc mp.a with Some { via = Some c; _ } -> c | _ -> assert false)
+         | _ -> assert false in
+       let saved = !lent_once in
+       lent_once := (call.l, ref None) :: saved;
+       Fun.protect ~finally:(fun () -> lent_once := saved) (fun () -> discard_value fc e)
    | SExpr e -> discard_value fc e
    | SReturn e when (match !(st.dps) with Some (_, b, _) -> b == fc.b | None -> false) ->
        (* in a function that runs as a loop (section 9.5), what is returned is in tail position *)

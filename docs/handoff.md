@@ -8,8 +8,8 @@ file says what is open and how to work on it.
 - `main` is at milestone 2 plus parts of milestone 3. Two pull requests are open and not merged:
   #40 (`feat/m3-stays`, milestone 3 so far) and #41 (`fix/pr39-closures-marks`, fixes that #40
   already contains). Both had CI green on 2026-12-06. Merging is the owner's call.
-- `claude/starnite-next-z8fn0z` is built on `feat/m3-stays` and adds arrays that grow by `push`
-  on the value stack (below). Its draft pull request targets `feat/m3-stays`.
+- `claude/starnite-next-z8fn0z` (#42) is built on `feat/m3-stays` and adds arrays that grow by
+  `push` on the value stack, and the fixes from the security review (both below).
 
 ## Building and testing
 
@@ -48,6 +48,21 @@ and any push inside a comprehension. Openers in the array's own block are fine, 
 given back with it; the debug check is ordered first for that reason. A loop over an iterator is
 fine: functions that yield put nothing on the value stack. With `pushes_safe` turned off, a push
 after an f-string `let` inside the loop crashes the program, so the rule is doing real work.
+
+## Security review (2026-12-12)
+
+A review of #41, #40 and #42 found three bugs, fixed on this branch with a test each:
+
+- `m[k] op= v` on a map that a `lend mut` call lends made the call twice, so the second call could
+  move what the first lent (use after free on main too). `map_assign` now finds the indexes on the
+  way to the map once, and `stmt_at` makes the lending call once. Test: `map_assign_lend_once`.
+- A closure or local function inside a builder counted its own `return`s as the builder's results,
+  so it built cells in a region with no mark of its own, under whatever mark its caller held.
+  `Escape.returned` leaves closure bodies out, and `closure` turns `region_entry` off. Test:
+  `builder_local_fn`.
+- A push in a later argument changed, in place, an array that grows on the value stack and that an
+  earlier argument had read. `pushes_safe` now takes only a push that stands as a statement (or a
+  branch of one). Test: `grow_push_in_args`.
 
 ## Next work
 

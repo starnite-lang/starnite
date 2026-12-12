@@ -579,8 +579,14 @@ let rec fresh (e : texpr) : bool =
 
 (* the results a function gives back from a return statement *)
 let returned (body : texpr) : texpr list =
+  (* a return in a closure or a local function is that closure's result, not the function's: a
+     closure can be called where it was passed, under a mark of the value stack taken there *)
+  let inner = ref [] in
+  let of_closure b = each_expr (fun s -> match s.st with SReturn e -> inner := e :: !inner | _ -> ()) (fun _ -> ()) b in
+  each_expr (fun s -> match s.st with SLocalFn (_, lam) -> of_closure lam.lbody | _ -> ())
+    (fun e -> match e.e with XLambda lam -> of_closure lam.lbody | _ -> ()) body;
   let found = ref [] in
-  each_expr (fun s -> match s.st with SReturn e -> found := e :: !found | _ -> ()) (fun _ -> ()) body;
+  each_expr (fun s -> match s.st with SReturn e when not (List.memq e !inner) -> found := e :: !found | _ -> ()) (fun _ -> ()) body;
   !found
 
 let rec mark (e : texpr) : unit =
@@ -651,12 +657,16 @@ let opens_vs (s : tstmt) =
 
 (* whether every push onto [v] in [body] finds the mark of [v] the innermost one open *)
 let pushes_safe (v : var) (body : texpr) : bool =
+  (* [held] is true inside an expression whose other parts may already hold the array: a push
+     there would change, in place, a value that an argument or an operand read before it, which
+     a copy on the heap would not (section 4.4). A push must stand as a statement of its own, or
+     as a branch of one, for the array to grow on the value stack. *)
   let ok = ref true in
-  let rec ex opened (e : texpr) =
-    let w = ex opened in
+  let rec ex opened held (e : texpr) =
+    let w = ex opened true in
     match e.e with
     | XCall (CBuiltin ("push@Array", _), ({ a = { e = XVar x; _ }; _ } :: _ as targs), _) when x.vid = v.vid ->
-        if opened then ok := false;
+        if opened || held then ok := false;
         List.iter (fun (ta : targ) -> w ta.a) targs
     | XVar _ | XLit _ | XFnRef _ | XNone -> ()
     | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
@@ -665,36 +675,38 @@ let pushes_safe (v : var) (body : texpr) : bool =
         List.iter (fun (ta : targ) -> w ta.a) targs
     | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
     | XIndex (a, b) | XBin (_, a, b) -> w a; w b
-    | XSlice (a, b, c) | XIf (a, b, c) -> w a; w b; w c
+    | XSlice (a, b, c) -> w a; w b; w c
+    | XIf (a, b, c) -> w a; ex opened held b; ex opened held c
     | XBlock (ss, r) ->
         let own = ref false and local = ref opened in
         List.iter (fun (s : tstmt) ->
             (match s.st with SVar (x, _) when x.vid = v.vid -> own := true; local := false | _ -> ());
             if opens_vs s && not !own then local := true;
-            stmt !local s) ss;
-        ex !local r
-    | XMatch (s, arms) -> w s; List.iter (fun (a : tarm) -> Option.iter w a.guard; w a.body) arms
+            stmt !local held s) ss;
+        ex !local held r
+    | XMatch (s, arms) -> w s; List.iter (fun (a : tarm) -> Option.iter w a.guard; ex opened held a.body) arms
     | XLambda lam -> w lam.lbody
     | XComp (body, comps) ->
-        ex true body;
-        List.iter (fun (c : tcomp) -> iter true c.csrc; Option.iter (ex true) c.ccond) comps
+        ex true true body;
+        List.iter (fun (c : tcomp) -> iter true c.csrc; Option.iter (ex true true) c.ccond) comps
   and iter opened = function
-    | IRange (a, b) -> ex opened a; ex opened b
-    | IArray (a, _) -> ex opened a
-  and stmt opened (s : tstmt) =
-    let w = ex opened in
+    | IRange (a, b) -> ex opened true a; ex opened true b
+    | IArray (a, _) -> ex opened true a
+  and stmt opened held (s : tstmt) =
+    let w = ex opened true in
     match s.st with
-    | SLet (_, e) | SVar (_, e) | SExpr e | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
+    | SExpr e -> ex opened held e
+    | SLet (_, e) | SVar (_, e) | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
     | SAssign (p, e) ->
         Option.iter w p.via;
         List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
         w e
     | SBreak | SContinue -> ()
-    | SWhile (c, b) -> w c; w b
-    | SFor (_, it, b) -> iter opened it; w b
+    | SWhile (c, b) -> w c; ex opened held b
+    | SFor (_, it, b) -> iter opened it; ex opened held b
     | SLocalFn (_, lam) -> w lam.lbody
   in
-  ex false body;
+  ex false false body;
   !ok
 
 let compute_arrays_in (body : texpr) : unit =
