@@ -717,6 +717,37 @@ let cstmt g ind : string list =
         sprintf "%slet %s = h_keep(fn(x): x +%% %s)" p k n; sprintf {|%sprint(f"{h_each(%s, %s)} {%s(1)}")|} p (xs ()) f k ]
   | _ -> [ sprintf {|%sprint(f"{h_apply(fn(x): h_apply(fn(y): y +%% x, x), %s)}")|} p (small g) ]
 
+(* Data a function builds itself (section 10.4). A list built in a loop, one cell in front of the
+   last, is made on the value stack when its name stays; so is one made once by a let. A loop that
+   leaves a cell behind on each turn, or a cell made after a nested block put a string or an array
+   on the value stack, keeps the heap. Either way the program must do what the interpreter does,
+   also when it leaves the loop early and when the value stack is written over after the scope. *)
+let dstmt g ind : string list =
+  let p = String.make (4 * ind) ' ' in
+  let ln fmt = Printf.ksprintf (fun x -> p ^ x) fmt in
+  let b = fresh g "d" and i = fresh g "i" and w = fresh g "w" in
+  let e () = expr g "Int" 1 in
+  let start = match int g 3 with 0 -> "UNil" | 1 -> sprintf "UCons(%s, UNil)" (e ()) | _ -> sprintf "u_list(%d)" (range g 0 3) in
+  let next () =
+    match int g 5 with
+    | 0 -> sprintf "UCons(%s +%% %s, %s)" i (e ()) b
+    | 1 -> sprintf "if %s %% 2 == 0: UCons(%s, %s) else: UCons(%s, UCons(%s, %s))" i i b (e ()) i b
+    | 2 -> sprintf "UCons(%s, UCons(u_sum(%s), %s))" i b b
+    | 3 -> sprintf "UCons(%s, UNil)" i                     (* leaves the old one behind *)
+    | _ -> sprintf "UCons(%s, %s)" i b in
+  let body =
+    (if chance g 0.25 then [ ln {|    let %s = f"<{%s}>"|} w i ] else [])
+    @ (if chance g 0.2 then [ ln "    let %s = [%s * 2 for %s in 0..%d]" (w ^ "a") i i (range g 0 3) ] else [])
+    @ [ ln "    %s = %s" b (next ()) ]
+    @ (if chance g 0.3 then [ ln "    if u_sum(%s) > %d:" b (range g 0 30); ln "        break" ] else [])
+  in
+  match int g 4 with
+  | 0 -> [ ln "let %s = UCons(%s, if %s > 0: UCons(%s, UNil) else: UNil)" b (e ()) (e ()) (e ()); ln {|print(f"{u_sum(%s)}")|} b ]
+  | _ ->
+      [ ln "var %s = %s" b start; ln "for %s in 0..%d:" i (range g 0 8) ] @ body
+      @ (if chance g 0.5 then [ ln "let %s = [%s for %s in 0..%d]" (w ^ "s") (e ()) i (range g 0 40) ] else [])
+      @ [ ln {|print(f"{u_sum(%s)}")|} b ]
+
 (* A statement that takes values from an iterator. *)
 let ystmt g ind d ~stmts : string list =
   let p = String.make (4 * ind) ' ' in
@@ -778,6 +809,7 @@ and stmt g ind d =
   let fallback () = [ sprintf "%sprint(%s)" p (leaf g "Str") ] in
   if d > 0 && chance g 0.12 then ystmt g ind d ~stmts
   else if chance g 0.08 then cstmt g ind
+  else if chance g 0.05 then dstmt g ind
   else if k <= 1 || d <= 0 then begin
     let t = choice g all_types in
     let n = fresh g "v" in

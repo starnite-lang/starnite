@@ -1635,6 +1635,8 @@ let rec expr fc (e : texpr) : r =
   (* whether the value has no other holder, from what its parts were when their code was written *)
   if boxy fc.st (ts fc e.ty) then begin
     let fresh = match e.e with
+      (* a cell built on the value stack is not counted, and is never the only holder's to change *)
+      | (XVariant _ | XCall _) when vs_on () && Escape.local_site e -> false
       | XVar v -> r.owned && Hashtbl.mem u_vars v.vid && not v.vcell
       | XArray _ when Escape.literal_stays e -> false
       | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.for_all (u_is_fresh fc) es
@@ -1789,7 +1791,7 @@ and expr_at fc (e : texpr) : r =
       let inits = List.map2 (fun (n, _) v -> Printf.sprintf ".%s = %s" (fname n) v) fs vs in
       let inits = if inits = [] then [ "._empty = 0" ] else inits in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " inits)); owned = true }
-  | XVariant (_, _, i, es) -> construct ~region:(!region_entry && Escape.region_site e) fc t i (parts fc es)
+  | XVariant (_, _, i, es) -> construct ~region:((!region_entry && Escape.region_site e) || (vs_on () && Escape.local_site e)) fc t i (parts fc es)
   | XIf (c, a, b) -> (
       let cv = cond fc c in
       match repr t with
@@ -2436,7 +2438,8 @@ and call_instance fc (e : texpr) uname tys (sg : fsig) targs convs : r =
       if not (Hashtbl.mem st.entries name) then Hashtbl.replace st.entries name ("", "");
       entry_name name
     end else name in
-  let in_region = tys = [] && Escape.is_builder uname && ((!region_entry && Escape.region_site e) || (match !region_next with Some x -> x == e | None -> false)) in
+  let in_region = tys = [] && Escape.is_builder uname
+                  && ((!region_entry && Escape.region_site e) || (vs_on () && Escape.local_site e) || (match !region_next with Some x -> x == e | None -> false)) in
   if in_region && not !region_entry then region_taken := true;
   let name = if in_region then lazy (region_instance st uname) else lazy (entry (!request_instance st uname tys)) in
   let s = List.combine (List.map fst sg.stparams) tys in
@@ -5762,6 +5765,21 @@ and stmt_at fc (s : tstmt) =
        emit_drops fc f;
        (* a call written some other way made its result on the heap, and it is owned as usual *)
        if taken then declare_var ~owned:false fc v c else declare_var fc v c;
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | (SLet (TPVar v, e) | SVar (v, e)) when Escape.built_here v && vs_on () ->
+       (* data the function builds itself, bound to a name that stays: every cell of it, and of
+          each value a var is given after, is made on the value stack above this mark, which the
+          end of the scope takes back whole (section 10.4) *)
+       let m = fresh st "_vm" in
+       line fc "stn_vmark %s = stn_vs_mark();" m;
+       own_around fc m (TNamed ("__vs_mark", []));
+       let x = expr fc e in
+       let c = tmp fc e.ty (own fc x e.ty) in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       declare_var ~owned:false fc v c;
+       u_declare fc v;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, ({ e = (XFStr _ | XBin (Add, _, _)) as x; _ } as e)) when Escape.string_stays v && vs_on () ->
        (* a string that stays is joined on the value stack, as a view: the end of the scope takes
