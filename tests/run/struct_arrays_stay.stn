@@ -1,0 +1,83 @@
+# Arrays of structs that hold nothing counted stay off the heap, as arrays of numbers do
+# (section 10.2): a struct is held by value, so one of numbers is a plain value. A struct with a
+# string in it, or a generic one given a string, is counted and stays on the heap.
+
+type Point = struct(x: Int, y: Int)
+type Seg = struct(a: Point, b: Point, w: Float)
+type Pair[T] = struct(first: T, second: T)
+type Named = struct(name: Str, at: Point)
+
+fn len2(p: Point) -> Int:
+    p.x * p.x + p.y * p.y
+
+fn walk(n: Int) -> Int:
+    var ps: Array[Point] = []
+    for i in 0..n:
+        ps.push(Point(x = i, y = n - i))
+    var t = 0
+    for p in ps:
+        t += len2(p)
+    t + len(ps)
+
+fn segs(n: Int) -> Float:
+    let ss = [Seg(a = Point(x = i, y = 0), b = Point(x = 0, y = i), w = 0.5 * Float(i)) for i in 0..n]
+    var t = 0.0
+    for s in ss:
+        t += s.w * Float(s.a.x + s.b.y)
+    t
+
+fn pairs(n: Int) -> Int:
+    var ps: Array[Pair[Int]] = []
+    for i in 0..n:
+        if i % 3 == 0:
+            ps.push(Pair(first = i, second = i * i))
+    var t = 0
+    for p in ps:
+        t += p.second - p.first
+    t
+
+fn texts(n: Int) -> Int:
+    var ps: Array[Pair[Str]] = []
+    for i in 0..n:
+        ps.push(Pair(first = f"a{i}", second = f"b{i}"))
+    var t = 0
+    for p in ps:
+        t += len(p.first) + len(p.second)
+    t
+
+fn named(n: Int) -> Str:
+    var ns: Array[Named] = []
+    for i in 0..n:
+        ns.push(Named(name = f"n{i}", at = Point(x = i, y = i)))
+    ns[n - 1].name
+
+fn corners() -> Int:
+    let cs = [Point(x = 0, y = 0), Point(x = 3, y = 0), Point(x = 3, y = 4)]
+    var t = 0
+    for c in cs:
+        t += len2(c)
+    t + cs[2].y
+
+fn kept(n: Int) -> Array[Point]:
+    var ps: Array[Point] = []
+    for i in 0..n:
+        ps.push(Point(x = i, y = 2 * i))
+    ps
+
+fn tuples(n: Int) -> Int:
+    var ts: Array[(Point, Int)] = []
+    for i in 0..n:
+        ts.push((Point(x = i, y = 1), i * 10))
+    var t = 0
+    for (p, k) in ts:
+        t += p.x * p.y + k
+    t
+
+fn main() ! io:
+    print(f"{walk(10)} {walk(5000)}")
+    print(f"{segs(100)}")
+    print(f"{pairs(30)} {texts(200)} {named(40)}")
+    print(f"{corners()}")
+    let k = kept(50)
+    print(f"{len(k)} {k[49].y}")
+    print(f"{tuples(1000)}")

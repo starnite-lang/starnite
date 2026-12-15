@@ -5,11 +5,11 @@ file says what is open and how to work on it.
 
 ## State (2026-12-12)
 
-- `main` is at milestone 2 plus parts of milestone 3. Two pull requests are open and not merged:
-  #40 (`feat/m3-stays`, milestone 3 so far) and #41 (`fix/pr39-closures-marks`, fixes that #40
-  already contains). Both had CI green on 2026-12-06. Merging is the owner's call.
-- `claude/starnite-next-z8fn0z` (#42) is built on `feat/m3-stays` and adds arrays that grow by
-  `push` on the value stack, and the fixes from the security review (both below).
+- `main` has milestone 2 and milestone 3 so far: #41 (fixes), #40 (strings and data that stay,
+  allocator passing) and #42 (arrays that grow on the value stack, security fixes), merged in that
+  order on 2026-12-12.
+- `claude/starnite-next-z8fn0z` restarts from that `main` and adds structs in arrays that stay
+  (below), in its own pull request.
 
 ## Building and testing
 
@@ -64,15 +64,27 @@ A review of #41, #40 and #42 found three bugs, fixed on this branch with a test 
   earlier argument had read. `pushes_safe` now takes only a push that stands as a statement (or a
   branch of one). Test: `grow_push_in_args`.
 
+## Structs in arrays that stay
+
+`Escape.count_free` now takes a struct whose fields are all count-free (through generic arguments
+and aliases, to a depth of 64), so arrays of such structs are placed like arrays of numbers.
+A review found two things, both fixed: an element written through `mut` (`f(mut xs[i])`,
+`ps[i].bump()`) now makes the array escape, as an assignment to the element does (before, an array
+that is not counted was copied to the heap and leaked in release, and written in place in debug;
+this was true of `Array[Int]` already); and `small_literal` bounds a literal by its elements' size
+(`bytes_of`), not by 16 bytes each. A large struct in a function that recursed without end
+crashed under clang -O0 and AddressSanitizer instead of trapping: the backend now passes
+`-fstack-clash-protection` where the compiler takes it, and the runtime takes the top of the stack
+from `__builtin_frame_address` (`trap_stack_overflow_large`). Variants (`DData`) are still left out: an inline data type of plain fields would be the next
+widening, and a boxed one never can be.
+
 ## Next work
 
-1. Arrays of structs that grow, and structs in arrays that stay: `Escape.count_free` takes numbers
-   and tuples only, so `Array[Point]` stays on the heap. A struct of count-free fields is just as
-   safe; widening `count_free` touches every placement, so test with `tests/stack.sh`.
-2. Data that is not made by a builder (a tree built in a loop), section 10.4.
-3. A region for a whole call (section 10.3), which the value stack's marks stand in for now.
-4. Then milestone 4 (resource types, typestate, `with`, effects and handlers, foreign functions).
+1. Data that is not made by a builder (a tree built in a loop), section 10.4.
+2. A region for a whole call (section 10.3), which the value stack's marks stand in for now.
+3. Then milestone 4 (resource types, typestate, `with`, effects and handlers, foreign functions).
 
 ## Open decisions for the owner
 
-- Merge order of #41 and #40 (and then this branch). Suggested: #41, then #40, then this.
+- None. #41, #40 and #42 were merged on 2026-12-12 after a security review; merging later work is
+  still the owner's call.

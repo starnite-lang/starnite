@@ -1,0 +1,66 @@
+# Writing through `mut` into an element of an array that stays (`f(mut xs[i])`, `ps[i].bump()`)
+# writes the array, as an assignment to the element does, so the array stays on the heap: a loop
+# over it reads the elements it started with. And a literal of large structs is not taken for a
+# small one: the frame holds a literal only while its elements fit in it.
+
+type P = struct(x: Int, y: Int)
+
+fn bump(mut p: P):
+    p.x += 1000
+
+fn inc(mut n: Int):
+    n += 1000
+
+fn s(n: Int) -> Str:
+    var ps: Array[P] = []
+    for i in 0..n:
+        ps.push(P(i, i))
+    var seen = 0
+    for p in ps:
+        bump(mut ps[len(ps) - 1])
+        seen += p.x
+    f"{seen} {ps[n - 1].x}"
+
+fn t(n: Int) -> Str:
+    var xs: Array[Int] = []
+    for i in 0..n:
+        xs.push(i)
+    var seen = 0
+    for x in xs:
+        inc(mut xs[len(xs) - 1])
+        seen += x
+    f"{seen} {xs[n - 1]}"
+
+fn total(n: Int) -> Int:
+    var ps: Array[P] = []
+    for i in 0..n:
+        ps.push(P(i, i))
+    var seen = 0
+    for p in ps:
+        ps[len(ps) - 1].bump()
+        seen += p.x
+    seen + ps[n - 1].x
+
+type A = struct(a0: Int = 0, a1: Int = 1, a2: Int = 2, a3: Int = 3, a4: Int = 4, a5: Int = 5, a6: Int = 6, a7: Int = 7)
+type B = struct(b0: A = A(), b1: A = A(), b2: A = A(), b3: A = A(), b4: A = A(), b5: A = A(), b6: A = A(), b7: A = A())
+type C = struct(c0: B = B(), c1: B = B(), c2: B = B(), c3: B = B(), c4: B = B(), c5: B = B(), c6: B = B(), c7: B = B())
+
+fn deep(n: Int, d: C) -> Int:
+    if n == 0:
+        return 0
+    let cs = [d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d]
+    var t = 0
+    for c in cs:
+        t += c.c1.b7.a7
+    t + deep(n - 1, d)
+
+
+fn main() ! io:
+    print(s(4))
+    print(t(4))
+    var all = 0
+    for k in 0..200:
+        all += total(100)
+    print(f"{all}")
+    let d = C()
+    print(f"{deep(5, d)}")

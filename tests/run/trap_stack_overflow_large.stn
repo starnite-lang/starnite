@@ -1,0 +1,21 @@
+# A stack that runs out in a function with a large frame is a trap too, not a crash. Here each call
+# holds a struct of 32 KB and copies of it, so at -O0 its frame is far larger than a page: the
+# compiler is asked to touch its pages one by one, so that the fault lands just past the end of the
+# stack, where the runtime knows it for what it is (and under AddressSanitizer, whose locals are not
+# on the stack, the runtime finds the stack by its frame).
+type A = struct(a0: Int = 0, a1: Int = 1, a2: Int = 2, a3: Int = 3, a4: Int = 4, a5: Int = 5, a6: Int = 6, a7: Int = 7)
+type B = struct(b0: A = A(), b1: A = A(), b2: A = A(), b3: A = A(), b4: A = A(), b5: A = A(), b6: A = A(), b7: A = A())
+type C = struct(c0: B = B(), c1: B = B(), c2: B = B(), c3: B = B(), c4: B = B(), c5: B = B(), c6: B = B(), c7: B = B())
+type D = struct(d0: C = C(), d1: C = C(), d2: C = C(), d3: C = C(), d4: C = C(), d5: C = C(), d6: C = C(), d7: C = C())
+
+fn forever(n: Int, d: D) -> Int:
+    let ds = [d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d]
+    var t = 0
+    for x in ds:
+        t += x.d1.c7.b7.a7
+    t + forever(n + 1, d)
+
+fn main():
+    print("start")
+    print(f"{forever(0, D())}")
+    print("not reached")
