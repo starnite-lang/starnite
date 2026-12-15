@@ -177,6 +177,10 @@ let rec pat_vars (p : tpat) : var list =
 (* the variables that may be arrays that grow on the value stack (below), whose pushes [walk] allows *)
 let growing : (int, unit) Hashtbl.t = Hashtbl.create 16
 
+(* the variables that may hold data built in the function's own body on the value stack (below),
+   whose assignments [walk] allows: by the vid *)
+let rebuilding : (int, unit) Hashtbl.t = Hashtbl.create 16
+
 (* the variable a place is in: an element, a field or a part of a tuple of it, at any depth *)
 let rec place_root (e : texpr) : var option =
   match e.e with
@@ -252,6 +256,9 @@ and stmt tracked (s : tstmt) : unit =
   let w = walk tracked in
   match s.st with
   | SLet (_, e) | SVar (_, e) | SExpr e | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
+  (* a new value for data built on the value stack, which may hold the old one *)
+  | SAssign (p, e) when p.path = [] && p.via = None && Hashtbl.mem rebuilding p.root.vid && tracked p.root ->
+      rebuilt tracked p.root e
   | SAssign (p, e) ->
       if tracked (root p.root) then raise (Escapes ((root p.root).vid, s.sl));
       Option.iter w p.via;
@@ -261,6 +268,22 @@ and stmt tracked (s : tstmt) : unit =
   | SWhile (c, b) -> w c; w b
   | SFor (_, it, b) -> iter tracked it; w b
   | SLocalFn (_, lam) -> lambda tracked s.sl lam
+
+(* [e], given to [v] when [v] holds data built on the value stack: what it builds goes there too,
+   so the old value of [v] may be a field of it, at any depth of what it builds; every other use
+   of [v] in it is judged as usual *)
+and rebuilt tracked (v : var) (e : texpr) : unit =
+  let w = walk tracked in
+  let mine (x : texpr) = match x.e with XVar u -> u.vid = v.vid | _ -> false in
+  match e.e with
+  | XVariant (_, _, _, es) -> List.iter (fun (x : texpr) -> if not (mine x) then rebuilt tracked v x) es
+  | XIf (c, a, b) -> w c; rebuilt tracked v a; rebuilt tracked v b
+  | XMatch (sc, arms) ->
+      (* the scrutinee and the guards as a match is judged, the arms' results as built here *)
+      w { e with e = XMatch (sc, List.map (fun (a : tarm) -> { a with body = { a.body with e = XNone } }) arms) };
+      List.iter (fun (a : tarm) -> rebuilt tracked v a.body) arms
+  | XBlock (ss, r) -> List.iter (stmt tracked) ss; rebuilt tracked v r
+  | _ -> w e
 
 let eligible (f : tfn) : bool array =
   let yields = List.mem "yield" f.fsig.smods in
@@ -631,16 +654,18 @@ let returned (body : texpr) : texpr list =
   each_expr (fun s -> match s.st with SReturn e when not (List.memq e !inner) -> found := e :: !found | _ -> ()) (fun _ -> ()) body;
   !found
 
-let rec mark (e : texpr) : unit =
+let rec mark_in tbl (e : texpr) : unit =
   let key c = (e.l.file, e.l.line, e.l.col, c) in
+  let mark = mark_in tbl in
   match e.e with
   | _ when repr e.ty = TNever -> ()
-  | XVariant (_, _, _, es) -> Hashtbl.replace region_sites (key false) (); List.iter (fun (x : texpr) -> if not (count_free x.ty) then mark x) es
-  | XCall _ -> Hashtbl.replace region_sites (key true) ()
+  | XVariant (_, _, _, es) -> Hashtbl.replace tbl (key false) (); List.iter (fun (x : texpr) -> if not (count_free x.ty) then mark x) es
+  | XCall _ -> Hashtbl.replace tbl (key true) ()
   | XIf (_, a, b) -> mark a; mark b
   | XMatch (_, arms) -> List.iter (fun (a : tarm) -> mark a.body) arms
   | XBlock (_, r) -> mark r
   | _ -> ()
+let mark = mark_in region_sites
 
 let compute_builders (prog : tprog) : unit =
   Hashtbl.reset builders;
@@ -661,6 +686,70 @@ let compute_builders (prog : tprog) : unit =
       (Hashtbl.copy builders)
   done;
   Hashtbl.iter (fun name () -> let f = Hashtbl.find prog.fns name in List.iter mark (f.fbody :: returned f.fbody)) builders
+
+(* ---------- data built in a function's own body (section 10.4) ---------- *)
+
+(* What a function builds itself, with its constructors, goes on the value stack too, when the
+   name it is bound to stays: a `let` of a value made fresh as a builder's result is (`fresh`
+   above), and a `var` that starts as one and is only ever given others, each of which may hold
+   the value the `var` had before (a tree or a list built in a loop). The scope of the name takes
+   a mark before the first cell is made, and the end of the scope takes every cell back at once:
+   no count, no free. A cell is never taken back while the name is in scope, so a new value that
+   leaves the old one behind leaves it on the value stack until then; inside a loop, where that
+   would pile up a cell or more on every turn, each new value must hold the old one (`keeps`),
+   so that what the stack holds is what the heap would have held.
+
+   Every new value is made at the top of the value stack, so the mark of the name must be the
+   innermost one open where it is made, as for an array that grows (below): no assignment may
+   come after a statement of a nested block that puts something on the value stack, nor be inside
+   a comprehension. By the vid of the name, and the sites by where they start, as for builders. *)
+let built_here_vars : (int, unit) Hashtbl.t = Hashtbl.create 16
+let local_sites : (string * int * int * bool, unit) Hashtbl.t = Hashtbl.create 64
+let built_here (v : var) = Hashtbl.mem built_here_vars v.vid
+let local_site (e : texpr) = Hashtbl.mem local_sites (e.l.file, e.l.line, e.l.col, (match e.e with XCall _ -> true | _ -> false))
+
+(* whether [e] is made fresh, as [fresh] says, where [v], when given, may also be a field: its old
+   value, given a new one. A block on the way must put nothing on the value stack, since its
+   mark would be taken back, with what is built above it, before the value is used. *)
+let rec spine (v : var option) (e : texpr) : bool =
+  let mine (x : texpr) = match x.e, v with XVar u, Some v -> u.vid = v.vid | _ -> false in
+  match e.e with
+  | _ when repr e.ty = TNever -> true
+  | XVariant (_, _, _, es) -> List.for_all (fun (x : texpr) -> count_free x.ty || mine x || spine v x) es
+  | XCall _ -> builder_call e
+  | XIf (_, a, b) -> spine v a && spine v b
+  | XMatch (_, arms) -> List.for_all (fun (a : tarm) -> spine v a.body) arms
+  | XBlock (ss, r) -> List.for_all (fun (s : tstmt) -> not (opens_data s)) ss && spine v r
+  | _ -> false
+
+(* a statement that may put data built here on the value stack, and keep it to the end of its
+   block: judged by its form alone, before the analysis says which names stay *)
+and opens_data (s : tstmt) =
+  match s.st with
+  | SLet (TPVar _, x) -> is_data x.ty && not (builder_call x) && builds x && spine None x
+  | SVar (_, x) -> is_data x.ty && not (builder_call x) && spine None x
+  | _ -> false
+
+(* whether [e] makes a cell, or calls a builder *)
+and builds (e : texpr) : bool =
+  match e.e with
+  | XVariant (_, _, _, _ :: _) | XCall _ -> true
+  | XVariant _ -> false
+  | XIf (_, a, b) -> builds a || builds b
+  | XMatch (_, arms) -> List.exists (fun (a : tarm) -> builds a.body) arms
+  | XBlock (_, r) -> builds r
+  | _ -> false
+
+(* whether every value [e] can give holds the old value of [v] *)
+let rec keeps (v : var) (e : texpr) : bool =
+  match e.e with
+  | _ when repr e.ty = TNever -> true
+  | XVariant (_, _, _, es) ->
+      List.exists (fun (x : texpr) -> (match x.e with XVar u -> u.vid = v.vid | _ -> false) || ((not (count_free x.ty)) && keeps v x)) es
+  | XIf (_, a, b) -> keeps v a && keeps v b
+  | XMatch (_, arms) -> List.for_all (fun (a : tarm) -> keeps v a.body) arms
+  | XBlock (_, r) -> keeps v r
+  | _ -> false
 
 (* A comprehension of count-free elements: what it makes is built on the value stack of the
    runtime when it stays, and the space is taken back at the end of the binding's scope. *)
@@ -693,8 +782,8 @@ let empty_array (e : texpr) =
 (* a statement that may put something on the value stack and keep it to the end of its block *)
 let opens_vs (s : tstmt) =
   match s.st with
-  | SLet (TPVar _, x) -> region_comp x || joined_string x || builder_call x
-  | SVar (_, x) -> empty_array x
+  | SLet (TPVar _, x) -> region_comp x || joined_string x || builder_call x || opens_data s
+  | SVar (_, x) -> empty_array x || opens_data s
   | _ -> false
 
 (* whether every push onto [v] in [body] finds the mark of [v] the innermost one open *)
@@ -751,13 +840,81 @@ let pushes_safe (v : var) (body : texpr) : bool =
   ex false false body;
   !ok
 
+(* whether every new value given to [v], data built on the value stack, is made where the mark of
+   [v] is the innermost one open, and, inside a loop that [v] was declared outside of, holds the
+   old value; the same walk as [pushes_safe]'s, with [looped] for the second *)
+let assigns_safe (v : var) (body : texpr) : bool =
+  let ok = ref true in
+  let rec ex opened looped (e : texpr) =
+    let w = ex opened looped in
+    match e.e with
+    | XVar _ | XLit _ | XFnRef _ | XNone -> ()
+    | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
+    | XCall (callee, targs, _) ->
+        (match callee with CClosure c -> w c | CFn _ | CBuiltin _ | CTrait _ -> ());
+        List.iter (fun (ta : targ) -> w ta.a) targs
+    | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
+    | XIndex (a, b) | XBin (_, a, b) -> w a; w b
+    | XSlice (a, b, c) | XIf (a, b, c) -> w a; w b; w c
+    | XBlock (ss, r) ->
+        let own = ref false and local = ref opened and lp = ref looped in
+        List.iter (fun (s : tstmt) ->
+            (match s.st with SVar (x, _) when x.vid = v.vid -> own := true; local := false; lp := false | _ -> ());
+            if opens_vs s && not !own then local := true;
+            stmt !local !lp s) ss;
+        ex !local !lp r
+    | XMatch (sc, arms) -> w sc; List.iter (fun (a : tarm) -> Option.iter w a.guard; w a.body) arms
+    | XLambda lam -> w lam.lbody
+    | XComp (b, comps) ->
+        ex true true b;
+        List.iter (fun (c : tcomp) -> iter true true c.csrc; Option.iter (ex true true) c.ccond) comps
+  and iter opened looped = function
+    | IRange (a, b) -> ex opened looped a; ex opened looped b
+    | IArray (a, _) -> ex opened looped a
+  and stmt opened looped (s : tstmt) =
+    let w = ex opened looped in
+    match s.st with
+    | SAssign (p, e) when p.root.vid = v.vid ->
+        if opened || (looped && not (keeps v e)) then ok := false;
+        w e
+    | SExpr e | SLet (_, e) | SVar (_, e) | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
+    | SAssign (p, e) ->
+        Option.iter w p.via;
+        List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
+        w e
+    | SBreak | SContinue -> ()
+    | SWhile (c, b) -> ex opened true c; ex opened true b
+    | SFor (_, it, b) -> iter opened looped it; ex opened true b
+    | SLocalFn (_, lam) -> w lam.lbody
+  in
+  ex false false body;
+  !ok
+
+(* the new values a body gives [v]: None when one of them is given some other way than whole *)
+let assigned (v : var) (body : texpr) : texpr list option =
+  let found = ref (Some []) in
+  each_expr
+    (fun s -> match s.st, !found with
+       | SAssign (p, e), Some l when p.root.vid = v.vid -> found := if p.path = [] && p.via = None then Some (e :: l) else None
+       | _ -> ())
+    (fun _ -> ()) body;
+  !found
+
 let compute_arrays_in (body : texpr) : unit =
   let found = ref [] in
+  (* data built here: the names, and what each is given *)
+  let here = ref [] in
   each_expr
     (fun s ->
       match s.st with
       | SLet (TPVar v, x) when (small_literal x || region_comp x || joined_string x || builder_call x) && not v.vmut && not v.vcell -> found := v :: !found
       | SVar (v, x) when empty_array x && not v.vcell && not v.vcaptured -> Hashtbl.replace growing v.vid (); found := v :: !found
+      | SLet (TPVar v, x) when is_data v.vty && builds x && spine None x && not v.vmut && not v.vcell -> here := (v, [ x ]) :: !here
+      | SVar (v, x) when is_data v.vty && spine None x && not v.vcell && not v.vcaptured -> (
+          match assigned v body with
+          | Some xs when List.for_all (spine (Some v)) xs && List.exists builds (x :: xs) ->
+              Hashtbl.replace rebuilding v.vid (); here := (v, x :: xs) :: !here
+          | _ -> ())
       | _ -> ())
     (fun e ->
       match e.e with
@@ -768,7 +925,8 @@ let compute_arrays_in (body : texpr) : unit =
     body;
   let live = Hashtbl.create 8 in
   List.iter (fun (v : var) -> Hashtbl.replace live v.vid ()) !found;
-  let again = ref (!found <> []) in
+  List.iter (fun ((v : var), _) -> Hashtbl.replace live v.vid ()) !here;
+  let again = ref (!found <> [] || !here <> []) in
   while !again do
     again := false;
     (try walk (fun v -> Hashtbl.mem live v.vid) body
@@ -779,7 +937,12 @@ let compute_arrays_in (body : texpr) : unit =
         if Hashtbl.mem live v.vid && pushes_safe v body then Hashtbl.replace grow_arrays v.vid ()
       end
       else if Hashtbl.mem live v.vid then
-        Hashtbl.replace (if repr v.vty = TStr then stack_strings else if is_data v.vty then region_lets else stack_arrays) v.vid ()) !found
+        Hashtbl.replace (if repr v.vty = TStr then stack_strings else if is_data v.vty then region_lets else stack_arrays) v.vid ()) !found;
+  List.iter (fun ((v : var), xs) ->
+      if Hashtbl.mem live v.vid && ((not (Hashtbl.mem rebuilding v.vid)) || assigns_safe v body) then begin
+        Hashtbl.replace built_here_vars v.vid ();
+        List.iter (mark_in local_sites) xs
+      end) !here
 
 let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset stack_arrays;
@@ -788,6 +951,9 @@ let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset region_lets;
   Hashtbl.reset grow_arrays;
   Hashtbl.reset growing;
+  Hashtbl.reset rebuilding;
+  Hashtbl.reset built_here_vars;
+  Hashtbl.reset local_sites;
   Hashtbl.iter (fun _ (f : tfn) -> if not (List.mem "yield" f.fsig.smods) then compute_arrays_in f.fbody) prog.fns;
   List.iter (fun (_, body, _, _, where) -> List.iter compute_arrays_in (body :: Option.to_list where)) prog.tests
 
