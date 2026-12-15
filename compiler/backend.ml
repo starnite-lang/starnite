@@ -49,6 +49,30 @@ let is_clang =
         Hashtbl.replace memo cc b;
         b
 
+(* Whether the C compiler takes -fstack-clash-protection, asked once of the compiler by compiling an
+   empty file with it. *)
+let takes_stack_probes =
+  let memo = Hashtbl.create 2 in
+  fun o ->
+    let cc = cc_cmd o in
+    match Hashtbl.find_opt memo cc with
+    | Some b -> b
+    | None ->
+        let b =
+          try
+            let dir = Filename.get_temp_dir_name () in
+            let src = Filename.temp_file ~temp_dir:dir "stn_probe" ".c" in
+            let obj = Filename.chop_suffix src ".c" ^ ".o" in
+            Out_channel.with_open_bin src (fun oc -> output_string oc "int stn_probe;\n");
+            let ok = Sys.command (Printf.sprintf "%s -fstack-clash-protection -c %s -o %s >/dev/null 2>&1" cc (Filename.quote src) (Filename.quote obj)) = 0 in
+            (try Sys.remove src with _ -> ());
+            (try Sys.remove obj with _ -> ());
+            ok
+          with _ -> false
+        in
+        Hashtbl.replace memo cc b;
+        b
+
 (* The runtime as the C compiler is to see it: its source, or, when STN_RUNTIME_CACHE names a
    directory, an object compiled from it once for this source, compiler and set of flags and kept
    there. The runtime is most of what a small program compiles (1.3 s of 1.5 at -O2), so a test
@@ -91,6 +115,12 @@ let build o (prog : Types.tprog) (exe : string) =
      the count after each copy of the body; with this it unrolls such a loop as GCC does, with the
      leftover iterations in a loop of their own. *)
   let flags = if o.release && is_clang o then flags ^ " -mllvm -unroll-runtime-multi-exit=true" else flags in
+  (* A function whose frame is larger than a page (a struct of 32 KB held by value, say, or one of
+     its copies at -O0) touches the pages of its frame one by one, from the top, so that a stack that
+     runs out faults on the page just past its end, where the runtime reports a stack overflow,
+     instead of on an address the frame jumped to far below it, where the fault looks like any other
+     and the program dies of the signal. GCC does this by default on most systems; clang does not. *)
+  let flags = if takes_stack_probes o then flags ^ " -fstack-clash-protection" else flags in
   (* the runtime counts copies only when it is compiled to *)
   let flags = if o.profile then flags ^ " -DSTN_PROFILE_COPIES" else flags in
   let flags = if o.counters then flags ^ " -DSTN_COUNTERS" else flags in

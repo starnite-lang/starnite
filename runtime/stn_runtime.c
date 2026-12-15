@@ -2795,7 +2795,7 @@ void stn_runtime_flush_for_error(void) { stn_flush(); }
    ways a program can be wrong, with the status of one, instead of ending in a signal. The handler runs on a
    stack of its own, and only code that is safe in a handler runs in it. A fault anywhere else is a bug, and
    ends the process as it would have. */
-static uintptr_t stn_stack_high; /* an integer: the address of a local of start-up, taken while it lived */
+static uintptr_t stn_stack_high; /* an integer: the address of the frame of start-up, taken while it lived */
 static size_t stn_stack_size;
 static void stn_on_fault(int sig, siginfo_t* si, void* ctx) {
     (void)ctx;
@@ -2817,8 +2817,9 @@ void stn_runtime_init(void) {
     stn_hash_init();
     stn_release_setup();
     struct rlimit rl;
-    char here;
-    stn_stack_high = (uintptr_t)&here;
+    /* the frame of start-up, which is on the stack itself: a local's address is not, where a build
+       with AddressSanitizer keeps locals on a stack of its own to find uses after return */
+    stn_stack_high = (uintptr_t)__builtin_frame_address(0);
     stn_stack_size = (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) ? (size_t)rl.rlim_cur : (size_t)8 << 20;
     size_t alt_size = 64 * 1024;
     void* alt = malloc(alt_size);
