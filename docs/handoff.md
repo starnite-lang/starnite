@@ -68,7 +68,11 @@ A review of #41, #40 and #42 found three bugs, fixed on this branch with a test 
 
 `Escape.count_free` now takes a struct whose fields are all count-free (through generic arguments
 and aliases, to a depth of 64), so arrays of such structs are placed like arrays of numbers.
-Variants (`DData`) are still left out: an inline data type of plain fields would be the next
+A review found two things, both fixed: an element written through `mut` (`f(mut xs[i])`,
+`ps[i].bump()`) now makes the array escape, as an assignment to the element does (before, an array
+that is not counted was copied to the heap and leaked in release, and written in place in debug;
+this was true of `Array[Int]` already); and `small_literal` bounds a literal by its elements' size
+(`bytes_of`), not by 16 bytes each. Variants (`DData`) are still left out: an inline data type of plain fields would be the next
 widening, and a boxed one never can be.
 
 ## Next work

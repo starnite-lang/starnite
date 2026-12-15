@@ -177,6 +177,13 @@ let rec pat_vars (p : tpat) : var list =
 (* the variables that may be arrays that grow on the value stack (below), whose pushes [walk] allows *)
 let growing : (int, unit) Hashtbl.t = Hashtbl.create 16
 
+(* the variable a place is in: an element, a field or a part of a tuple of it, at any depth *)
+let rec place_root (e : texpr) : var option =
+  match e.e with
+  | XVar v -> Some v
+  | XIndex (a, _) | XField (a, _, _) | XTupleGet (a, _) -> place_root a
+  | _ -> None
+
 let rec walk tracked (e : texpr) : unit =
   let tracked v = tracked (root v) in
   let w = walk tracked in
@@ -213,6 +220,12 @@ let rec walk tracked (e : texpr) : unit =
             when i = 0 && tracked v && (match repr self, repr v.vty with TAny _, TAny _ -> true | _ -> false) -> ()
           (* a parameter that the trait's method declares local, or that stays in every impl *)
           | CTrait (tr, _, m, _, _), MBorrow, XVar v when tracked v && trait_stays tr m i -> ()
+          (* a place inside it handed over to be written (`f(mut xs[i])`, `xs[i].bump()`) writes
+             it, as an assignment to the place does: the write first makes the array its own,
+             which an array that is not counted cannot be *)
+          | _, (MMut | MTake), _ when (match place_root ta.a with Some v -> tracked v | None -> false) ->
+              let v = Option.get (place_root ta.a) in
+              raise (Escapes ((root v).vid, ta.a.l))
           | _ -> w ta.a)
         targs
   | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
@@ -535,9 +548,25 @@ let stack_literals : (string * int * int, unit) Hashtbl.t = Hashtbl.create 64   
 
 let max_frame_bytes = 4096
 
+(* an upper bound on the bytes a count-free value takes in C (a field or a part takes at least 8,
+   at most 16 with its padding), so that a literal of large structs is not taken for a small one *)
+let rec bytes_of (t : ty) : int =
+  match repr t with
+  | TTuple ts -> List.fold_left (fun a t -> a + max 16 (bytes_of t)) 0 ts
+  | TNamed (n, args) -> (
+      match Hashtbl.find_opt !decls n with
+      | Some ({ dbody = DStruct fs; _ } as d) when List.length d.dparams = List.length args ->
+          let s = List.combine d.dparams args in
+          List.fold_left (fun a (f : field_info) -> a + max 16 (bytes_of (if s = [] then f.fty else subst s f.fty))) 16 fs
+      | Some ({ dbody = DAlias a; _ } as d) when List.length d.dparams = List.length args ->
+          bytes_of (subst (List.combine d.dparams args) a)
+      | _ -> max_frame_bytes)
+  | _ -> 16
+
 let small_literal (e : texpr) =
   match e.e, repr e.ty with
-  | XArray es, TArray et -> count_free et && es <> [] && 16 * (List.length es + 2) <= max_frame_bytes
+  | XArray es, TArray et ->
+      count_free et && es <> [] && (let n = List.length es in n <= max_frame_bytes / 16 && 32 + n * bytes_of et <= max_frame_bytes)
   | _ -> false
 
 let array_stays (v : var) = Hashtbl.mem stack_arrays v.vid
