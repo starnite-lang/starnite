@@ -89,8 +89,8 @@ any other use is judged as before. A `var` must also pass `assigns_safe`, the wa
 `pushes_safe` with a `looped` flag: no assignment after a nested block opened the value stack or
 inside a comprehension, and inside a loop it was declared outside of, every new value must hold
 the old one (`keeps`), or the value stack would grow by a cell a turn where the heap would not.
-The sites of what is chosen go in `local_sites`; `cgen` builds them with `construct ~region` and
-the `__in` copies of builders, takes a mark at the `let` or `var`, and never counts such a cell
+`cgen` builds the cells of each value given to such a name with `construct ~region` and the
+`__in` copies of builders (see the second pass below), takes a mark at the `let` or `var`, and never counts such a cell
 as unique, so no reuse token or in-place write can take one for a heap cell. `opens_vs` counts
 these statements, by their form, for arrays that grow. Not taken: data that a non-builder
 function rebuilds (`t = insert(t, x)`), where the old path would pile up on the value stack while
@@ -106,6 +106,18 @@ let) passed `spine`, which looked only for data built here: it now refuses any s
 builder's result, which is placed as data built here with a mark of its own, was not counted by
 `opens_vs`, so `assigns_safe` and `pushes_safe` missed its mark: `opens_data` now counts it.
 `tests/run/built_here_marks.stn` holds each case, and the fuzzer builds both (`u_pair`).
+
+A second pass the same day found that the cells were chosen by where they are written
+(`local_sites`, keyed by file, line and column, as builders' `region_sites` are). A constant of
+the module is one expression used wherever it is named, and the default of a variant's field is
+checked again, with its own place, at each use: once a name built here held one, every other use
+of it, in any function, went on the value stack with no mark to answer for it, and a value kept
+past its scope was overwritten. Cells are now chosen while the value is written: `stmt_at` gives
+the expressions of the value (`Escape.spine_nodes`, by physical identity) to `expr`, which builds
+one on the value stack only when it is reached from the value through others of them, and never
+inside a statement of a block on the way. `tests/run/built_here_shared.stn` holds the cases, and
+`tests/stack.sh` now checks which functions of `tests/run/built_here.stn` place cells and which do
+not, since the corpus alone would pass a change that stopped placing anything.
 
 ## Next work
 

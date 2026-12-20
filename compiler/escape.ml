@@ -711,11 +711,25 @@ let empty_array (e : texpr) =
    Every new value is made at the top of the value stack, so the mark of the name must be the
    innermost one open where it is made, as for an array that grows (below): no assignment may
    come after a statement of a nested block that puts something on the value stack, nor be inside
-   a comprehension. By the vid of the name, and the sites by where they start, as for builders. *)
+   a comprehension. By the vid of the name. *)
 let built_here_vars : (int, unit) Hashtbl.t = Hashtbl.create 16
-let local_sites : (string * int * int * bool, unit) Hashtbl.t = Hashtbl.create 64
 let built_here (v : var) = Hashtbl.mem built_here_vars v.vid
-let local_site (e : texpr) = Hashtbl.mem local_sites (e.l.file, e.l.line, e.l.col, (match e.e with XCall _ -> true | _ -> false))
+
+(* The parts of [e], a value given to a name of [built_here_vars], that are built where the name's
+   mark is: [e] itself and, down the way [spine] goes, what it is made of, as the very expressions
+   (by physical identity, not by where they start: a constant of the module, or the default of a
+   variant's field, is one expression, or many with one place, used wherever it is named, and
+   only this use of it is the name's). Code generation places a cell or calls a builder's `__in`
+   copy only for an expression of this list reached from the value through others of it. *)
+let rec spine_nodes (e : texpr) : texpr list =
+  match e.e with
+  | _ when repr e.ty = TNever -> []
+  | XVariant (_, _, _, es) -> e :: List.concat_map (fun (x : texpr) -> if count_free x.ty then [] else spine_nodes x) es
+  | XCall _ -> [ e ]
+  | XIf (_, a, b) -> e :: (spine_nodes a @ spine_nodes b)
+  | XMatch (_, arms) -> e :: List.concat_map (fun (a : tarm) -> spine_nodes a.body) arms
+  | XBlock (_, r) -> e :: spine_nodes r
+  | _ -> []
 
 (* whether [e] is made fresh, as [fresh] says, where [v], when given, may also be a field: its old
    value, given a new one. A block on the way must put nothing on the value stack, since its
@@ -943,11 +957,9 @@ let compute_arrays_in (body : texpr) : unit =
       end
       else if Hashtbl.mem live v.vid then
         Hashtbl.replace (if repr v.vty = TStr then stack_strings else if is_data v.vty then region_lets else stack_arrays) v.vid ()) !found;
-  List.iter (fun ((v : var), xs) ->
-      if Hashtbl.mem live v.vid && ((not (Hashtbl.mem rebuilding v.vid)) || assigns_safe v body) then begin
-        Hashtbl.replace built_here_vars v.vid ();
-        List.iter (mark_in local_sites) xs
-      end) !here
+  List.iter (fun ((v : var), _) ->
+      if Hashtbl.mem live v.vid && ((not (Hashtbl.mem rebuilding v.vid)) || assigns_safe v body) then
+        Hashtbl.replace built_here_vars v.vid ()) !here
 
 let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset stack_arrays;
@@ -958,7 +970,6 @@ let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset growing;
   Hashtbl.reset rebuilding;
   Hashtbl.reset built_here_vars;
-  Hashtbl.reset local_sites;
   Hashtbl.iter (fun _ (f : tfn) -> if not (List.mem "yield" f.fsig.smods) then compute_arrays_in f.fbody) prog.fns;
   List.iter (fun (_, body, _, _, where) -> List.iter compute_arrays_in (body :: Option.to_list where)) prog.tests
 
