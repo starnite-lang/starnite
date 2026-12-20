@@ -45,5 +45,17 @@ while read -r f; do
     pass=$((pass + $(grep -c '^pass$' "$r")))
     fail=$((fail + $(grep -c '^FAILED$' "$r")))
 done < "$tmp/list"
+# Where data built here is placed (section 10.4): the corpus shows only that a program does the
+# same either way, so a change that stopped placing anything would pass it. The functions of
+# tests/run/built_here.stn that should build on the value stack, and the ones that should not.
+(cd "$root" && "$starnite" emit-c --release tests/run/built_here.stn) > "$tmp/built_here.c" 2>&1
+placed=$(awk '/^(STN_HOT )?static [^;]*\) \{$/ { fn = $0 } /stn_vs_alloc\(STN_VS_ROUND\(sizeof\(struct box_/ { print fn }' "$tmp/built_here.c" \
+    | sed -n 's/.*fn_built_here__\([a-z_]*[a-z]\).*/\1/p' | sed 's/__n[0-9_]*$//' | sort -u | tr '\n' ' ')
+for f in count_down zigzag with_builder one_let first_over in_branches; do
+    case " $placed " in *" $f "*) pass=$((pass + 1));; *) echo "FAIL stack/built_here: $f is not built on the value stack"; fail=$((fail + 1));; esac
+done
+for f in last_only after_string kept; do
+    case " $placed " in *" $f "*) echo "FAIL stack/built_here: $f is built on the value stack"; fail=$((fail + 1));; *) pass=$((pass + 1));; esac
+done
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
