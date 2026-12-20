@@ -687,6 +687,15 @@ let compute_builders (prog : tprog) : unit =
   done;
   Hashtbl.iter (fun name () -> let f = Hashtbl.find prog.fns name in List.iter mark (f.fbody :: returned f.fbody)) builders
 
+(* A comprehension of count-free elements: what it makes is built on the value stack of the
+   runtime when it stays, and the space is taken back at the end of the binding's scope. *)
+let region_comp (e : texpr) =
+  match e.e, repr e.ty with XComp _, TArray et -> count_free et | _ -> false
+
+(* a var that starts as an empty array of elements that hold nothing counted (arrays that grow, below) *)
+let empty_array (e : texpr) =
+  match e.e, repr e.ty with XArray [], TArray et -> count_free et | _ -> false
+
 (* ---------- data built in a function's own body (section 10.4) ---------- *)
 
 (* What a function builds itself, with its constructors, goes on the value stack too, when the
@@ -719,15 +728,26 @@ let rec spine (v : var option) (e : texpr) : bool =
   | XCall _ -> builder_call e
   | XIf (_, a, b) -> spine v a && spine v b
   | XMatch (_, arms) -> List.for_all (fun (a : tarm) -> spine v a.body) arms
-  | XBlock (ss, r) -> List.for_all (fun (s : tstmt) -> not (opens_data s)) ss && spine v r
+  | XBlock (ss, r) -> List.for_all (fun (s : tstmt) -> not (opens_vs s)) ss && spine v r
   | _ -> false
 
 (* a statement that may put data built here on the value stack, and keep it to the end of its
-   block: judged by its form alone, before the analysis says which names stay *)
+   block: judged by its form alone, before the analysis says which names stay. A var given a
+   builder's result is one: it is placed as data built here, not as a builder's let. *)
 and opens_data (s : tstmt) =
   match s.st with
-  | SLet (TPVar _, x) -> is_data x.ty && not (builder_call x) && builds x && spine None x
-  | SVar (_, x) -> is_data x.ty && not (builder_call x) && spine None x
+  | SLet (TPVar _, x) -> is_data x.ty && builds x && spine None x
+  | SVar (_, x) -> is_data x.ty && spine None x
+  | _ -> false
+
+(* a statement that may put something on the value stack and keep it to the end of its block,
+   whatever it puts there: an array or a string that stays, a builder's result, data built here.
+   A block that holds one takes it back at its end, so nothing made inside the block may be kept
+   past it on the value stack. *)
+and opens_vs (s : tstmt) =
+  match s.st with
+  | SLet (TPVar _, x) -> region_comp x || joined_string x || builder_call x || opens_data s
+  | SVar (_, x) -> empty_array x || opens_data s
   | _ -> false
 
 (* whether [e] makes a cell, or calls a builder *)
@@ -751,11 +771,6 @@ let rec keeps (v : var) (e : texpr) : bool =
   | XBlock (_, r) -> keeps v r
   | _ -> false
 
-(* A comprehension of count-free elements: what it makes is built on the value stack of the
-   runtime when it stays, and the space is taken back at the end of the binding's scope. *)
-let region_comp (e : texpr) =
-  match e.e, repr e.ty with XComp _, TArray et -> count_free et | _ -> false
-
 (* ---------- arrays that grow on the value stack ---------- *)
 
 (* A `var` that starts as the empty array, of elements that hold nothing counted, and is then only
@@ -775,16 +790,6 @@ let region_comp (e : texpr) =
    before it returns. By the vid. *)
 let grow_arrays : (int, unit) Hashtbl.t = Hashtbl.create 16
 let array_grows (v : var) = Hashtbl.mem grow_arrays v.vid
-
-let empty_array (e : texpr) =
-  match e.e, repr e.ty with XArray [], TArray et -> count_free et | _ -> false
-
-(* a statement that may put something on the value stack and keep it to the end of its block *)
-let opens_vs (s : tstmt) =
-  match s.st with
-  | SLet (TPVar _, x) -> region_comp x || joined_string x || builder_call x || opens_data s
-  | SVar (_, x) -> empty_array x || opens_data s
-  | _ -> false
 
 (* whether every push onto [v] in [body] finds the mark of [v] the innermost one open *)
 let pushes_safe (v : var) (body : texpr) : bool =

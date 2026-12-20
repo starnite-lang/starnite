@@ -97,6 +97,16 @@ function rebuilds (`t = insert(t, x)`), where the old path would pile up on the 
 the heap reuses its cells in place; a `match` arm's part of the old value as a field (`t = Node(l, x)`);
 comparing or printing such a value, which `walk` still counts as an escape, as for builders.
 
+A review on 2026-12-20 found two places where another mark could sit above a value being built,
+so that its cells were given back while it still held them; both crashed or read memory that had
+been reused, in debug and release. A block inside the value whose statements put something on the
+value stack (named arguments given out of order become such a block, holding each argument in a
+let) passed `spine`, which looked only for data built here: it now refuses any statement that
+`opens_vs` counts, and `opens_vs` moved into the same group of functions. And a `var` given a
+builder's result, which is placed as data built here with a mark of its own, was not counted by
+`opens_vs`, so `assigns_safe` and `pushes_safe` missed its mark: `opens_data` now counts it.
+`tests/run/built_here_marks.stn` holds each case, and the fuzzer builds both (`u_pair`).
+
 ## Next work
 
 1. A region for a whole call (section 10.3), which the value stack's marks stand in for now; with

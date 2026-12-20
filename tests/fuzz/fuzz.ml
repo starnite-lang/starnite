@@ -309,6 +309,9 @@ fn u_list(n: Int) -> unique UList:
         i -= 1
     out
 
+fn u_pair(a: Int, s: Str) -> UList:
+    UCons(a +% len(s), UCons(a, UNil))
+
 inplace fn u_inc(take xs: UList) -> unique UList:
     match xs:
         UNil -> UNil
@@ -729,20 +732,25 @@ let dstmt g ind : string list =
   let e () = expr g "Int" 1 in
   let start = match int g 3 with 0 -> "UNil" | 1 -> sprintf "UCons(%s, UNil)" (e ()) | _ -> sprintf "u_list(%d)" (range g 0 3) in
   let next () =
-    match int g 5 with
+    match int g 6 with
     | 0 -> sprintf "UCons(%s +%% %s, %s)" i (e ()) b
     | 1 -> sprintf "if %s %% 2 == 0: UCons(%s, %s) else: UCons(%s, UCons(%s, %s))" i i b (e ()) i b
     | 2 -> sprintf "UCons(%s, UCons(u_sum(%s), %s))" i b b
     | 3 -> sprintf "UCons(%s, UNil)" i                     (* leaves the old one behind *)
+    (* a builder called with its arguments out of order: a block holds them, a string among them *)
+    | 4 -> sprintf {|UCons(u_sum(u_pair(s = f"<{%s}>", a = %s)), %s)|} i i b
     | _ -> sprintf "UCons(%s, %s)" i b in
   let body =
     (if chance g 0.25 then [ ln {|    let %s = f"<{%s}>"|} w i ] else [])
     @ (if chance g 0.2 then [ ln "    let %s = [%s * 2 for %s in 0..%d]" (w ^ "a") i i (range g 0 3) ] else [])
+    (* a builder's result given to a var of the loop's own: a mark of its own *)
+    @ (if chance g 0.2 then [ ln "    var %s = u_pair(%s, \"ab\")" (w ^ "v") i; ln "    %s = UCons(u_sum(%s), %s)" (w ^ "v") (w ^ "v") (w ^ "v") ] else [])
     @ [ ln "    %s = %s" b (next ()) ]
     @ (if chance g 0.3 then [ ln "    if u_sum(%s) > %d:" b (range g 0 30); ln "        break" ] else [])
   in
-  match int g 4 with
+  match int g 5 with
   | 0 -> [ ln "let %s = UCons(%s, if %s > 0: UCons(%s, UNil) else: UNil)" b (e ()) (e ()) (e ()); ln {|print(f"{u_sum(%s)}")|} b ]
+  | 1 -> [ ln {|let %s = UCons(1, u_pair(s = f"<{%s}>", a = %s))|} b (e ()) (e ()); ln {|print(f"{u_sum(%s)}")|} b ]
   | _ ->
       [ ln "var %s = %s" b start; ln "for %s in 0..%d:" i (range g 0 8) ] @ body
       @ (if chance g 0.5 then [ ln "let %s = [%s for %s in 0..%d]" (w ^ "s") (e ()) i (range g 0 40) ] else [])
