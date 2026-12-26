@@ -78,6 +78,16 @@ crashed under clang -O0 and AddressSanitizer instead of trapping: the backend no
 from `__builtin_frame_address` (`trap_stack_overflow_large`). Variants (`DData`) are still left out: an inline data type of plain fields would be the next
 widening, and a boxed one never can be.
 
+## Uniqueness and loops written as functions
+
+A loop over a function that yields from itself is written as a function of its own (`each_loop`),
+which reaches the variables around it through their addresses and so moves none of them. Its
+read-ahead (`u_scan` before `each_loop`) ran in the function around it, where they could move,
+so `outer = Cons(x, outer)` left `outer` unique for the loop's code, which then shared it, and
+the compiler's own check (`STN_CHECK_UNIQUE`) stopped the build. The read-ahead now pins the
+variables the body names (`each_caught`) while it runs. No benchmark's C changed.
+`tests/run/each_loop_unique.stn`.
+
 ## Next work
 
 1. Data that is not made by a builder (a tree built in a loop), section 10.4.

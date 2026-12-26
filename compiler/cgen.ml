@@ -5381,17 +5381,14 @@ and each_wanted fc (u : string) (tys : ty list) (wb : texpr) : bool =
           (not !yields) && ((not !returns) || plain) && fc.lend = None
       | None -> false)
 
-and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv list) (p : tpat) (body : texpr) =
-  let st = fc.st in
-  let tf = Hashtbl.find st.prog.fns u in
-  let sub = List.combine (List.map fst tf.fsig.stparams) tys in
-  let item_ty = match repr (subst sub tf.fsig.sret) with TNamed ("Iter", t :: _) -> t | _ -> assert false in
-  (* the variables of this function that the body names, each reached through its address *)
+(* the variables of this function that the body of a loop written as a function of its own names,
+   each reached through its address: those it reads, those it only assigns to, whole or in part,
+   and those its closures capture, in the order first named *)
+and each_caught fc (body : texpr) : var list =
   let seen = Hashtbl.create 16 in
   let caught = ref [] in
   let catch (v : var) =
     if Hashtbl.mem fc.vars v.vid && not (Hashtbl.mem seen v.vid) then (Hashtbl.replace seen v.vid (); caught := v :: !caught) in
-  (* those it reads, those it only assigns to, whole or in part, and those its closures capture *)
   walk_texpr (fun (x : texpr) -> match x.e with
       | XVar v -> catch v
       | XLambda lam -> List.iter catch lam.lcaps
@@ -5400,7 +5397,14 @@ and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv l
        | SAssign (p, _) -> catch p.root
        | SLocalFn (_, lam) -> List.iter catch lam.lcaps
        | _ -> ()) body;
-  let caught = List.rev !caught in
+  List.rev !caught
+
+and each_loop fc (u : string) (tys : ty list) (args : targ list) (convs : conv list) (p : tpat) (body : texpr) =
+  let st = fc.st in
+  let tf = Hashtbl.find st.prog.fns u in
+  let sub = List.combine (List.map fst tf.fsig.stparams) tys in
+  let item_ty = match repr (subst sub tf.fsig.sret) with TNamed ("Iter", t :: _) -> t | _ -> assert false in
+  let caught = each_caught fc body in
   let id = fresh st "_each" in
   let rt = ts fc fc.ret in
   let returns = ref false in
@@ -5962,7 +5966,15 @@ and stmt_at fc (s : tstmt) =
    | SExpr { e = XBlock ([ { st = SVar (iv, { e = XCall (CFn (u, tys), args, []); _ }); _ }; ({ st = SWhile (_, wb); _ } as loop) ], _); _ }
      when String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_" && for_parts wb <> None && each_wanted fc u tys wb ->
        let p, body = Option.get (for_parts wb) in
-       u_scan fc ~deep:false ~stmt:loop None;
+       (* The body is written as a function of its own, which reaches the variables of this one
+          through their addresses, and moves none of them (see moves). Read ahead here, where they
+          are this function's own, an occurrence that would move one could leave it unique for the
+          code of the loop, which then makes it shared: so they are read ahead as they will be
+          written, pinned, and none of them is taken to move. *)
+       let reached = List.filter (fun (v : var) -> not (Hashtbl.mem st.pinned v.vid)) (each_caught fc body) in
+       List.iter (fun (v : var) -> Hashtbl.replace st.pinned v.vid ()) reached;
+       Fun.protect ~finally:(fun () -> List.iter (fun (v : var) -> Hashtbl.remove st.pinned v.vid) reached)
+         (fun () -> u_scan fc ~deep:false ~stmt:loop None);
        incr u_depth;
        each_loop fc u (List.map (ts fc) tys) args (for_convs wb) p body;
        decr u_depth
