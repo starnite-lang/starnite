@@ -1,0 +1,63 @@
+# A loop over a function that yields from itself is written as a function of its own, which reaches
+# the variables of the function around it through their addresses and moves none of them (section
+# 9.2). The compiler reads such a loop ahead of its code to know what stays unique on every turn
+# (section 6.2); it must read it as it will be written. Before, it took `outer = Cons(x, outer)`
+# to move `outer`, left it unique, and then stopped when the loop's code made it shared (seen with
+# the compiler's own check of what it takes to be unique, which the corpus runs with).
+
+type List = Nil | Cons(head: Int, tail: List)
+type Tree = Leaf | Node(left: Tree, key: Int, right: Tree)
+
+fn sum(l: List) -> Int:
+    match l:
+        Nil -> 0
+        Cons(v, t) -> v + sum(t)
+
+fn keys(t: Tree) -> yield Int:
+    match t:
+        Leaf -> ()
+        Node(l, k, r) ->
+            for x in keys(l):
+                yield x
+            yield k
+            for x in keys(r):
+                yield x
+
+fn tree(lo: Int, hi: Int) -> Tree:
+    if lo > hi:
+        return Leaf
+    let mid = (lo + hi) / 2
+    Node(tree(lo, mid - 1), mid, tree(mid + 1, hi))
+
+fn as_list(t: Tree) -> List:
+    var outer = Nil
+    for x in keys(t):
+        outer = Cons(x, outer)
+    outer
+
+fn as_array(t: Tree) -> Array[Int]:
+    var xs: Array[Int] = []
+    for x in keys(t):
+        xs.push(x * 10)
+    xs[0] = -1
+    xs
+
+fn as_text(t: Tree) -> Str:
+    var s = ""
+    for x in keys(t):
+        s = s + f"{x},"
+    s
+
+fn kept(t: Tree) -> Int:
+    var outer = Cons(0, Nil)
+    let first = outer
+    for x in keys(t):
+        outer = Cons(x, outer)
+    sum(first) + sum(outer)
+
+fn main():
+    let t = tree(1, 9)
+    print(f"{sum(as_list(t))}")
+    print(f"{as_array(t)}")
+    print(as_text(t))
+    print(f"{kept(t)}")
