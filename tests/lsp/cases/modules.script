@@ -1,0 +1,26 @@
+# What one document knows of another that changes.
+open user.stn
+open lib.stn
+diagnostics user.stn
+hover user.stn 5:9
+# a name in the braces of an f-string, and the same letters in its text
+hover user.stn 6:20
+hover user.stn 6:26
+hover user.stn 6:13
+# the module now gives a Str: the program that imports it is checked again
+edit lib.stn 6:15-6:18 "Str"
+edit lib.stn 7:5-7:6 "\"7\""
+diagnostics lib.stn
+diagnostics user.stn
+hover user.stn 5:9
+# the module replaced by a shorter text with an error: the program has no answers, and says so
+edit lib.stn 1:1-8:1 "fn make*() -> Int:\n    nope\n"
+diagnostics lib.stn
+hover user.stn 5:17
+definition user.stn 5:17
+hover user.stn 5:9
+symbols user.stn
+# a bench block is not in the outline
+open bench.stn
+diagnostics bench.stn
+symbols bench.stn

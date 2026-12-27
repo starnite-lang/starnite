@@ -175,9 +175,6 @@ let continuation_table : (string, unit) Hashtbl.t =
   List.iter (fun o -> Hashtbl.replace t o ()) Lexer.continuation_ops;
   t
 
-(* words that are keywords only at the start of a statement, where a value follows them *)
-let statement_words = [ "assert"; "assert_snapshot"; "catch" ]
-
 (* Does a `->` stand outside brackets on this line? Then a `-` that starts it starts a match arm
    with a negative pattern, and the line continues nothing (Lexer.arm_follows). *)
 let arm_follows (toks : tok array) =
@@ -197,6 +194,7 @@ let render (toks : tok array) ~(first : bool) ~(depth : int) ~(after_operand : b
   let n = Array.length toks in
   let roles = Array.make n Plain in
   let b = Buffer.create 80 in
+  let fails_at = ref (-1) in
   (* a keyword of the language where it stands: after `.` or `fn` any word is a name (section 2.1) *)
   let kw j = keyword toks.(j) && not (j > 0 && (is_op toks.(j - 1) "." || is_word toks.(j - 1) "fn")) in
   let operand_end j =
@@ -205,25 +203,59 @@ let render (toks : tok array) ~(first : bool) ~(depth : int) ~(after_operand : b
     match t.k with
     | Word -> not (kw j) || t.text = "true" || t.text = "false"
     | Num | Str -> true
-    | Op -> closer t || roles.(j) = Suffix || roles.(j) = Export in
+    | Op -> (closer t && j <> !fails_at) || roles.(j) = Suffix || roles.(j) = Export in
   (* the brackets open before each token, and whether the token stands in the result type of a
      function's head: after its `->`, before the `:` of its body *)
   let depths = Array.make (n + 1) depth in
   Array.iteri (fun j t -> depths.(j + 1) <- depths.(j) + (if opener t then 1 else if closer t then -1 else 0)) toks;
+  (* the `fn` that starts the head of a function: the first word of a statement, after the words
+     that may stand before it (inplace, noalloc and the rest) *)
+  let head_fn =
+    let rec go k = if k >= n then -1 else if is_word toks.(k) "fn" then k else if toks.(k).k = Word && not (keyword toks.(k)) then go (k + 1) else -1 in
+    if first then go 0 else -1 in
   let in_result j =
-    let head = ref false and arrow = ref false and seen_paren = ref false in
+    let head = ref false and arrow = ref false in
     for k = 0 to j - 1 do
       let t = toks.(k) in
       if depths.(k) = depth then begin
-        if is_word t "fn" && not !seen_paren then head := true;
-        if is_op t "(" then seen_paren := true;
+        if k = head_fn then head := true;
         if is_op t "->" && !head then arrow := true;
         if is_op t ":" && !arrow then (arrow := false; head := false)
       end
     done;
     !arrow in
-  let statement_word j = j = 0 && first && toks.(0).k = Word && List.mem toks.(0).text statement_words
-                         && not (n > 1 && (is_op toks.(1) "=" || is_op toks.(1) ".")) in
+  (* the type of an impl written `Type: Trait` (section 3.4): only the names of types so far *)
+  let in_impl_type j =
+    first && depth = 0 && n > 0 && ((toks.(0).k = Word && is_upper toks.(0).text) || is_op toks.(0) "[")
+    && (let ok = ref true in
+        for k = 0 to j - 1 do
+          let t = toks.(k) in
+          if not ((t.k = Word && (is_upper t.text || t.text = "any")) || (t.k = Op && List.mem t.text [ "["; "]"; ","; "."; "?"; ":"; "+"; "("; ")" ])) then ok := false
+        done;
+        !ok) in
+  (* A word that is a keyword only where a statement starts, with a value after it: at the start
+     of a line, or of a block written on the line of its `:` or `->`. *)
+  let statement_word j =
+    j >= 0 && j < n && toks.(j).k = Word
+    && ((j = 0 && first) || (j > 0 && depths.(j) = depth && (is_op toks.(j - 1) ":" || is_op toks.(j - 1) "->")))
+    && (match toks.(j).text with
+        | "assert" | "assert_snapshot" -> not (j + 1 < n && (is_op toks.(j + 1) "=" || is_op toks.(j + 1) "."))
+        | "assert_fails" -> j + 1 < n && is_op toks.(j + 1) "["
+        (* `catch PATTERN:` after the block of a try; a call of a function named catch is no such line *)
+        | "catch" -> j = 0 && is_op toks.(n - 1) ":"
+        | _ -> false) in
+  (* the bracket that closes the type of `assert_fails[T] e`: a value follows it *)
+  let fails_close =
+    let found = ref (-1) in
+    for k = 0 to n - 2 do
+      if !found < 0 && is_word toks.(k) "assert_fails" && statement_word k then begin
+        let m = ref (k + 2) in
+        while !m < n && depths.(!m + 1) > depths.(k + 1) do incr m done;
+        if !m < n then found := !m
+      end
+    done;
+    !found in
+  fails_at := fails_close;
   for j = 0 to n - 1 do
     let t = toks.(j) in
     let p = if j > 0 then Some toks.(j - 1) else None in
@@ -249,14 +281,14 @@ let render (toks : tok array) ~(first : bool) ~(depth : int) ~(after_operand : b
            (match next with
             | Some nx when is_op nx ":" ->
                 (* `-> Int?:` ends the head of a function or of a test; `a ?: b` gives b where a holds nothing *)
-                let suffix = (j + 2 = n && depths.(j) = 0) || in_result j in
+                let suffix = (j + 2 = n && depths.(j) = 0) || in_result j || in_impl_type j in
                 roles.(j) <- (if suffix then Suffix else Elvis)
             | _ -> roles.(j) <- Suffix)
        | "!" ->
            (match p with Some p when is_op p ":" || is_op p "," -> roles.(j) <- Prefix_bang | _ -> ())
        | "{" ->
            (* `Book: Priced { price = .cents }`: the table of an impl, after the name of its trait *)
-           let table = match p with Some p -> (p.k = Word && not (kw (j - 1))) || is_op p "]" | None -> false in
+           let table = match p with Some p -> (p.k = Word && not (kw (j - 1)) && not (statement_word (j - 1))) || is_op p "]" | None -> false in
            tables := table :: !tables;
            if table then roles.(j) <- Table_open
        | "}" ->
@@ -277,12 +309,15 @@ let render (toks : tok array) ~(first : bool) ~(depth : int) ~(after_operand : b
           else if is_op t "}" then roles.(j) = Table_close
           else if is_op t "," || is_op t ";" || is_op t ":" then false
           else if is_op p "," || is_op p ";" || is_op p ":" then true
+          else if j - 1 = fails_close then true
           else if is_op p "." || is_op p ".." then false
           else if pr = Unary || pr = Prefix_bang then false
           else if is_op t "." then
             if operand_end (j - 1) then
               (* `Signed: Priced, Show via .book` *)
-              is_word p "via" && (match pp with Some pp -> (pp.k = Word && is_upper pp.text) || is_op pp "]" | None -> false)
+              (is_word p "via" && (match pp with Some pp -> (pp.k = Word && is_upper pp.text) || is_op pp "]" | None -> false))
+              (* `t.0 .1`, a part of a part of a tuple: written together, 0.1 would be a number *)
+              || (p.k = Num && (match next with Some nx -> nx.k = Num | None -> false))
             else true
           else if is_op t ".." then not (operand_end (j - 1))
           else if roles.(j) = Suffix then false
@@ -296,7 +331,7 @@ let render (toks : tok array) ~(first : bool) ~(depth : int) ~(after_operand : b
             else not (operand_end (j - 1))
           else if is_op t "[" then
             if p.k = Word then
-              if statement_word (j - 1) then true
+              if statement_word (j - 1) then p.text <> "assert_fails"
               else kw (j - 1) && p.text <> "impl"
             else not (operand_end (j - 1))
           else if is_op t "{" then true
@@ -536,6 +571,8 @@ let rec files_under (path : string) : string list =
     |> List.concat_map (fun name ->
            let p = Filename.concat path name in
            if name = "" || name.[0] = '.' || name = "_build" then []
+           (* a link to a directory is not followed: it may lead back to where the walk started *)
+           else if (try (Unix.lstat p).Unix.st_kind = Unix.S_LNK && Sys.is_directory p with Unix.Unix_error _ -> true) then []
            else if Sys.is_directory p then files_under p
            else if Filename.check_suffix name ".stn" then [ p ]
            else [])
@@ -549,7 +586,9 @@ let write_file (file : string) (text : string) =
   let tmp = Printf.sprintf "%s.%d.fmt.tmp" target (Unix.getpid ()) in
   let perm = try (Unix.stat target).Unix.st_perm with Unix.Unix_error _ -> 0o644 in
   (try
-     Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_excl; Open_binary ] perm tmp (fun oc -> output_string oc text);
+     Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_excl; Open_binary ] 0o600 tmp (fun oc -> output_string oc text);
+     (* the permissions the file had, whatever the mask of the process *)
+     Unix.chmod tmp perm;
      Unix.rename tmp target
    with e -> (try Sys.remove tmp with Sys_error _ -> ()); raise e)
 

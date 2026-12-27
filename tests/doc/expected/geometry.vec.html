@@ -10,8 +10,6 @@
 <nav><a href="index.html">All modules</a></nav>
 <main>
 <h1>Module <code>geometry.vec</code></h1>
-<p>Vectors in three dimensions.</p>
-<p>Every operation gives a new vector; none changes the one it is given.</p>
 <h2>Functions</h2>
 <section id="fn.add">
 <h3><code>fn add*(a: Vec3, b: Vec3) -&gt; Vec3</code></h3>
@@ -24,6 +22,13 @@
 <h3><code>fn parse*(text: Str) -&gt; Float ! ParseError</code></h3>
 <p class="fx">Effects: can fail with <code>ParseError</code>.</p>
 <p>Reads the first part of a vector from <code>text</code>, as <code>parse_float</code> reads a number.</p>
+</section>
+<section id="fn.ones">
+<h3><code>fn ones*() -&gt; Vec3</code></h3>
+<p class="fx">Effects: none.</p>
+<p>The vector with every part one.</p>
+<pre>&gt;&gt;&gt; ones().y
+1.0</pre>
 </section>
 <h2>Types</h2>
 <section id="type.Vec3">

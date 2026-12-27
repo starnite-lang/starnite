@@ -429,20 +429,22 @@ let () =
        exit (Lsp.main
                { Lsp.parse = (fun file -> syntax_only file (read_file file));
                  check = (fun ?root file -> let user, imported, prog = front_end ?root file in { Lsp.user; imported; prog });
+                 check_examples = (fun ?root file -> ignore (front_end ?root ~docs:true file));
                  verify = Cgen.check ?explain:None;
                  copies = (fun prog -> let found = ref [] in Cgen.check ~explain:found prog; !found);
                  prelude = (fun () -> (load_prelude (), Runtime_src.prelude)) }
                rest)
    | "doc" :: rest ->
        (* the examples of a module's doc comments, run as its doc tests (section 20.2) *)
-       let doc_tests file =
-         let user, imported, prog = front_end ~docs:true file in
+       let doc_tests ~root file =
+         let user, imported, prog = front_end ~root ~docs:true file in
          let is_doc name = String.length name > 9 && String.sub name 0 9 = "doc line " in
          run_tests_interp ~only:is_doc ~cases:100 ~seed:None ~update:false file user imported prog in
        (try exit (Doc.main ~front_end:(fun file -> front_end file) ~doc_tests rest) with
         | Error (code, l, msg) -> report code l msg; exit 1
         | Unsupported (msg, l) -> report "" l ("not supported yet: " ^ msg); exit 1
-        | Sys_error m -> Printf.eprintf "error: %s\n" m; exit 1)
+        | Sys_error m -> Printf.eprintf "error: %s\n" m; exit 1
+        | Unix.Unix_error (e, _, what) -> Printf.eprintf "error: %s: %s\n" what (Unix.error_message e); exit 1)
    | _ -> ());
   let interp = ref false and release = ref false and out = ref None and cc = ref None and keep = ref false and explain = ref None and profile = ref false in
   let update = ref false and cases = ref 100 and seed = ref None in

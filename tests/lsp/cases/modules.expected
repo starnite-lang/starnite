@@ -1,0 +1,30 @@
+diagnostics user.stn
+  []
+hover user.stn 5:9
+  "```starnite\nv: Int\n```"
+hover user.stn 6:20
+  "```starnite\nv: Int\n```"
+hover user.stn 6:26
+  null
+hover user.stn 6:13
+  null
+diagnostics lib.stn
+  []
+diagnostics user.stn
+  []
+hover user.stn 5:9
+  "```starnite\nv: Str\n```"
+diagnostics lib.stn
+  [{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":8}},"severity":1,"source":"starnite","message":"unknown name 'nope'","code":"E0101"}]
+hover user.stn 5:17
+  null
+definition user.stn 5:17
+  null
+hover user.stn 5:9
+  "```starnite\nv\n```"
+symbols user.stn
+  [{"name":"main","kind":12,"range":{"start":{"line":3,"character":0},"end":{"line":5,"character":28}},"selectionRange":{"start":{"line":3,"character":3},"end":{"line":3,"character":7}}}]
+diagnostics bench.stn
+  []
+symbols bench.stn
+  [{"name":"work","kind":12,"range":{"start":{"line":2,"character":0},"end":{"line":3,"character":9}},"selectionRange":{"start":{"line":2,"character":3},"end":{"line":2,"character":7}}},{"name":"main","kind":12,"range":{"start":{"line":9,"character":0},"end":{"line":10,"character":23}},"selectionRange":{"start":{"line":9,"character":3},"end":{"line":9,"character":7}}}]

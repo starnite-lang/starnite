@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A bench block is no function of the program's.
+fn work(n: Int) -> Int:
+    n * 2
+
+bench "work" for n in [10, 100]:
+    measure:
+        work(n)
+
+fn main():
+    print(f"{work(1)}")

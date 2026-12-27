@@ -2,6 +2,7 @@
 ## Vectors in three dimensions.
 ##
 ## Every operation gives a new vector; none changes the one it is given.
+import geometry.unit
 
 ## A point or a direction.
 type Vec3* = struct(x: Float, y: Float, z: Float)
@@ -23,6 +24,13 @@ fn helper(text: Str) -> Float:
 
 ## How many parts a vector has.
 let PARTS* = 3
+
+## The vector with every part one.
+##
+##     >>> ones().y
+##     1.0
+fn ones*() -> Vec3:
+    Vec3(unit.ONE, unit.ONE, unit.ONE)
 
 ## Anything with a size: a <b>tag</b> in a comment is text, not markup.
 trait Sized*:

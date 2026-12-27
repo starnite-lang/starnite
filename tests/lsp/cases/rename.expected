@@ -38,5 +38,17 @@ rename names.stn 5:4 extent
   {"error":"'size' is also written at names.stn:3, where it is not a call of this function that the checker knows; rename it by hand"}
 rename app.stn 10:4 load
   {"error":"'load' is already written in the program (app.stn:13)"}
+diagnostics lib.stn
+  []
+rename lib.stn 6:4 build
+  {"error":"'make' is exported, and only its own module is open: open a program that imports it too, so that its calls there are renamed with it"}
+diagnostics user.stn
+  []
+rename lib.stn 6:4 build
+  {"changes":{"$ROOT/lib.stn":[{"range":{"start":{"line":3,"character":11},"end":{"line":3,"character":15}},"newText":"build"},{"range":{"start":{"line":5,"character":3},"end":{"line":5,"character":7}},"newText":"build"}],"$ROOT/user.stn":[{"range":{"start":{"line":4,"character":16},"end":{"line":4,"character":20}},"newText":"build"}]}}
+rename user.stn 5:17 build
+  {"changes":{"$ROOT/lib.stn":[{"range":{"start":{"line":3,"character":11},"end":{"line":3,"character":15}},"newText":"build"},{"range":{"start":{"line":5,"character":3},"end":{"line":5,"character":7}},"newText":"build"}],"$ROOT/user.stn":[{"range":{"start":{"line":4,"character":16},"end":{"line":4,"character":20}},"newText":"build"}]}}
+rename user.stn 4:4 start
+  {"error":"main is where a program starts; it keeps its name"}
 rename app.stn 16:5 doubled
   {"error":"the program has an error; a rename is checked against a program that compiles"}

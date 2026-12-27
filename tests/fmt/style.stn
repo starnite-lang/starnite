@@ -42,6 +42,21 @@ fn area*[T:Show+Eq](s:Shape,k:Int=-1)->Float!ParseError,io:
   x.or(0).fn(1)
       # the last comment of the block
 
+fn parts(t:((Int,Int),Int),g:fn()->Int?)->Int?:
+    let a=t.0 .1
+    let cb:fn()->Int?=g ?: other
+    if a>0:assert -1<0
+    if a>0: assert(a>0)
+    if a>0: assert[1,2]==xs
+    assert{1,2,3}==s
+    assert_fails[ParseError]-parse(x)
+    match a:
+        1->assert -a<0
+        _->assert_snapshot(a)
+    catch(1)
+    g()?:0
+Int?:Show:
+    fn show(x): "opt"
 fn opt(x:Int?,f:fn(Int)->Int!pure)->Int?:
     lend mut x.items[ 0 ]
     for (i,x) in pairs:

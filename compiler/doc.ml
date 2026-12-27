@@ -43,7 +43,8 @@ let doc_above (lines : string array) (line : int) : string list =
       Some (if r <> "" && r.[0] = ' ' then String.sub r 1 (String.length r - 1) else r)
     else None in
   let rec up i acc = if i < 0 then acc else match body i with Some t -> up (i - 1) (t :: acc) | None -> acc in
-  up (line - 2) []
+  (* a place may be that of an earlier text of the file, past the end of this one *)
+  if line - 2 >= Array.length lines then [] else up (line - 2) []
 
 (* The doc comment of a module: a block of `##` lines at the top of the file with an empty line
    after it, so that it is not the comment of the first item. *)
@@ -204,6 +205,8 @@ let entries_of ~(all : bool) (file : Syntax.file) (src : string) (prog : Types.t
   let entries =
     List.filter_map (fun it ->
         match it with
+        (* a bench block is read as a function with a name of the compiler's own *)
+        | IFn fd when String.length fd.fname >= 2 && String.sub fd.fname 0 2 = "__" -> None
         | IFn fd when all || fd.fexport ->
             let doc = doc_above lines fd.floc.line in
             let head = head_of scanned fd.floc.line in
@@ -271,7 +274,7 @@ let usage = {|usage: starnite doc <file.stn> [-o <directory>] [--all] [--no-test
    form; [doc_tests file] runs the examples of the doc comments of one module and says whether any
    failed. Returns the exit status. *)
 let main ~(front_end : string -> Syntax.file * (string * Syntax.file) list * Types.tprog)
-    ~(doc_tests : string -> bool) (args : string list) : int =
+    ~(doc_tests : root:string -> string -> bool) (args : string list) : int =
   let out = ref "doc" and all = ref false and test = ref true and files = ref [] and bad = ref false in
   let rec opts = function
     | "-o" :: d :: rest -> out := d; opts rest
@@ -286,7 +289,8 @@ let main ~(front_end : string -> Syntax.file * (string * Syntax.file) list * Typ
       let entry_name = Filename.remove_extension (Filename.basename file) in
       let modules = (entry_name, user) :: imported in
       (* the examples first: documentation whose examples are wrong is not written *)
-      let failed = !test && List.fold_left (fun acc (_, (m : Syntax.file)) -> doc_tests m.path || acc) false modules in
+      (* each module is checked from where the program is, as it was when the program was *)
+      let failed = !test && List.fold_left (fun acc (_, (m : Syntax.file)) -> doc_tests ~root:(Filename.dirname file) m.path || acc) false modules in
       if failed then (prerr_endline "error: an example in a doc comment failed; nothing was written (--no-test writes the pages anyway)"; 1)
       else begin
         mkdirs !out;
@@ -299,7 +303,8 @@ let main ~(front_end : string -> Syntax.file * (string * Syntax.file) list * Typ
             (* a module that exports nothing is a program: all of it is listed *)
             let exports = List.exists (function IFn f -> f.fexport | IType t -> t.texport | ITrait t -> t.trexport | IConst (_, e, _, _, _) -> e | _ -> false) m.items in
             let entries, mdoc = entries_of ~all:(!all || not exports) m src prog in
-            let file_name = slug name ^ ".html" in
+            (* index.html is the list of modules, and a module may be named index *)
+            let file_name = (if slug name = "index" then "index.module" else slug name) ^ ".html" in
             index := (name, file_name, summary mdoc, entries) :: !index;
             emit file_name
               (page ~title:(name ^ " - Starnite documentation") ~nav:"<a href=\"index.html\">All modules</a>" (fun b ->

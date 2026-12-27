@@ -158,7 +158,13 @@ says what each does and where it differs from the spec.
   program, with the queries of section 8.3.
 - Not done: automated review stages 2 and 3 (section 3.8.7; needs the registry), typestate in
   doc pages (milestone 4), code actions (needs fixes in diagnostics, section 19.4), rename of
-  functions and types, more than one error at a time.
+  types, traits and methods, more than one error at a time.
+- A review on 2026-12-27 found these, fixed with a test each: an exported function renamed from
+  its own module left the programs that import it behind (now refused unless one is open, and
+  then renamed in each); a document kept what it knew of a module after the module changed; the
+  examples of a module in a directory of its own were checked from the wrong place; `t.0 .1` was
+  written `t.0.1`, which the formatter's own check then refused; and `assert` after the `:` of an
+  `if` or the `->` of an arm was spaced as a name.
 
 ## Next work
 

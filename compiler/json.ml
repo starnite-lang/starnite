@@ -98,7 +98,12 @@ let parse (s : string) : t =
               if hi >= 0xD800 && hi <= 0xDBFF && !i + 1 < n && s.[!i] = '\\' && s.[!i + 1] = 'u' then begin
                 i := !i + 2;
                 let lo = hex4 () in
-                if lo >= 0xDC00 && lo <= 0xDFFF then 0x10000 + ((hi - 0xD800) lsl 10) + (lo - 0xDC00) else 0xFFFD
+                if lo >= 0xDC00 && lo <= 0xDFFF then 0x10000 + ((hi - 0xD800) lsl 10) + (lo - 0xDC00)
+                else begin
+                  (* half a pair, then a character of its own, which is kept *)
+                  utf8_encode b 0xFFFD;
+                  if lo >= 0xD800 && lo <= 0xDFFF then 0xFFFD else lo
+                end
               end else if hi >= 0xD800 && hi <= 0xDFFF then 0xFFFD
               else hi in
             utf8_encode b cp

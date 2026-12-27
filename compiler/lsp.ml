@@ -32,6 +32,7 @@ type analysis = { user : Syntax.file; imported : (string * Syntax.file) list; pr
 type compiler = {
   parse : string -> Syntax.file;
   check : ?root:string -> string -> analysis;   (* passes 1 to 6: names, types, effects, moves *)
+  check_examples : ?root:string -> string -> unit;  (* the same, with the examples of the file's doc comments *)
   verify : Types.tprog -> unit;                 (* the checks made while code is generated: inplace, noalloc, unique *)
   copies : Types.tprog -> (loc * string) list;
   prelude : unit -> Syntax.file * string;       (* the prelude as pass 1 reads it, and its text *)
@@ -188,7 +189,18 @@ let word_at (d : doc) (line0 : int) (col : int) : (int * string) option =
       (* a keyword is no name, but after a `.` any word is one (section 2.1) *)
       | Some t when t.k = Fmt.Word && Lexer.is_kw t.text && not (t.col > 0 && text.[t.col - 1] = '.') -> None
       | Some t when t.k = Fmt.Word -> Some (t.col, t.text)
-      | Some t when t.k = Fmt.Str && String.length t.text > 1 && t.text.[0] = 'f' -> by_chars ()
+      | Some t when t.k = Fmt.Str && String.length t.text > 1 && t.text.[0] = 'f' ->
+          (* in the braces of an f-string, not in its text *)
+          let depth = ref 0 and k = ref 2 in
+          while !k < String.length t.text && t.col + !k < col do
+            (match t.text.[!k] with
+             | '\\' -> incr k
+             | '{' -> incr depth
+             | '}' -> if !depth > 0 then decr depth
+             | _ -> ());
+            incr k
+          done;
+          if !depth > 0 then by_chars () else None
       | _ -> None
   end
 
@@ -367,6 +379,8 @@ let missing_module (code, _, msg) = code = "E0101" && String.length msg > 14 && 
 let rec check_doc (c : compiler) (d : doc) =
   d.dirty <- false;
   d.unverified <- false;
+  (* what was known of the text is known no more: a module it imports may be what changed *)
+  d.syntax <- None; d.analysis <- None; d.resolved <- None; d.typed <- None; d.copies <- None;
   (* the text that was checked last is let go before the new one is read: the two would otherwise
      be held together until the collector came to the old one *)
   if Gc.((quick_stat ()).heap_words) > 4 * 1024 * 1024 then Gc.full_major ();
@@ -789,6 +803,8 @@ let symbols (c : compiler) (d : doc) : Json.t =
       Json.List (List.filter_map (fun it ->
           let last = last_of (line_of it) in
           match it with
+          (* a bench block is read as a function with a name of the compiler's own *)
+          | IFn f when String.length f.fname >= 2 && String.sub f.fname 0 2 = "__" -> None
           | IFn f -> Some (symbol f.fname 12 f.floc ~last ~find:f.fname)
           | IType t ->
               let kind = match t.tbody with BStruct _ -> 23 | BData _ -> 10 | _ -> 5 in
@@ -835,15 +851,20 @@ let valid_name (s : string) =
   s <> "" && ((s.[0] >= 'a' && s.[0] <= 'z') || s.[0] = '_') && String.for_all is_word_char s
   && not (Lexer.is_kw s) && not (String.length s >= 2 && String.sub s 0 2 = "__") && s <> "_"
 
+let files_of (a : analysis) : (string * Syntax.file) list =
+  (a.user.path, a.user) :: List.map (fun (_, (m : Syntax.file)) -> (m.path, m)) a.imported
+
 (* The function a position names, where it is defined or where it is called: a function written
-   at the top of a file of the program, not a method of a trait or an impl. With it, every place
-   its name is written, in every file of the program. *)
-let function_sites (d : doc) (a : analysis) (line0 : int) (col : int) : (string * loc * (string * int * int) list) option =
+   at the top of a file of the program, not a method of a trait or an impl. Its name, where it is
+   defined, and whether it is exported. *)
+let function_target (d : doc) (a : analysis) (line0 : int) (col : int) : (string * loc * bool) option =
   match word_at d line0 col with
   | None -> None
   | Some (start, name) ->
-      let files = (a.user.path, a.user) :: List.map (fun (_, (m : Syntax.file)) -> (m.path, m)) a.imported in
-      let top (l : loc) = List.exists (fun (path, (m : Syntax.file)) -> path = l.file && List.exists (function IFn fd -> fd.fname = name && fd.floc.line = l.line && fd.floc.col = l.col | _ -> false) m.items) files in
+      let top (l : loc) =
+        List.find_map (fun (path, (m : Syntax.file)) ->
+            if path <> l.file then None
+            else List.find_map (function IFn fd when fd.fname = name && fd.floc.line = l.line && fd.floc.col = l.col -> Some fd.fexport | _ -> None) m.items) (files_of a) in
       let target =
         (* at its definition *)
         match List.find_map (function
@@ -856,55 +877,102 @@ let function_sites (d : doc) (a : analysis) (line0 : int) (col : int) : (string 
              | Some { e = Types.XFnRef (u, _); _ } -> Option.map (fun (fn : Types.tfn) -> fn.fsig.sloc) (Hashtbl.find_opt a.prog.Types.fns u)
              | _ -> None) in
       match target with
-      | Some target when real_file target && top target ->
-          let sites = ref [] in
-          let cache = Hashtbl.create 4 in
-          let lines_of_file file = match Hashtbl.find_opt cache file with Some l -> l | None -> let l = file_lines file in Hashtbl.replace cache file l; l in
-          let word_is lines line col = (* the name stands whole at (line, col), both from 1 *)
-            line >= 1 && line <= Array.length lines
-            && (let text = lines.(line - 1) and k = String.length name in
-                col >= 1 && col - 1 + k <= String.length text && String.sub text (col - 1) k = name
-                && (col - 1 + k = String.length text || not (is_word_char text.[col - 1 + k])) && (col = 1 || not (is_word_char text.[col - 2]))) in
-          let add (l : loc) =
-            let lines = lines_of_file l.file in
-            if word_is lines l.line l.col then sites := (l.file, l.line, l.col) :: !sites
-            (* a call written module.name starts at its `.` *)
-            else if l.line >= 1 && l.line <= Array.length lines && l.col >= 1 && l.col <= String.length lines.(l.line - 1) && lines.(l.line - 1).[l.col - 1] = '.' && word_is lines l.line (l.col + 1)
-            then sites := (l.file, l.line, l.col + 1) :: !sites
-            else raise (Refused "the places this name is used could not all be found") in
-          (match find_word (lines_of_file target.file) target.line target.col name with
-           | Some (l, cl) -> sites := (target.file, l, cl) :: !sites
-           | None -> raise (Refused "the places this name is used could not all be found"));
-          let same u = match Hashtbl.find_opt a.prog.Types.fns u with
-            | Some (fn : Types.tfn) -> fn.fsig.sdisplay = name && fn.fsig.sloc.file = target.file && fn.fsig.sloc.line = target.line && fn.fsig.sloc.col = target.col
-            | None -> false in
-          let visit (body : Types.texpr) =
-            Cgen.walk_texpr (fun (x : Types.texpr) ->
-                match x.e with
-                | Types.XCall (Types.CFn (u, _), _, _) | Types.XFnRef (u, _) when same u && real_file x.l -> add x.l
-                | _ -> ()) (fun _ -> ()) body in
-          Hashtbl.iter (fun _ (fn : Types.tfn) -> visit fn.fbody) a.prog.Types.fns;
-          List.iter (fun (_, body, _, _, _) -> visit body) a.prog.Types.tests;
-          let sites = List.sort_uniq compare !sites in
-          (* every other place the name is written must be a local variable of that name: what the
-             rename cannot account for, it does not guess at *)
-          List.iter (fun (path, (m : Syntax.file)) ->
-              let lines = lines_of_file path in
-              let uses, binders = resolve_file lines m in
-              List.iteri (fun i (l : Fmt.line) ->
-                  Array.iter (fun (t : Fmt.tok) ->
-                      if t.k = Fmt.Word && t.text = name then begin
-                        let at = (i + 1, t.col + 1) in
-                        if not (List.mem (path, i + 1, t.col + 1) sites || Hashtbl.mem uses at || Hashtbl.mem binders at) then
-                          raise (Refused (Printf.sprintf "'%s' is also written at %s:%d, where it is not a call of this function that the checker knows; rename it by hand" name (Filename.basename path) (i + 1)))
-                      end) l.Fmt.toks) (Fmt.scan (String.concat "\n" (Array.to_list lines)))) files;
-          Some (name, target, sites)
+      | Some target when real_file target -> Option.map (fun exported -> (name, target, exported)) (top target)
       | _ -> None
 
-let rename_function (c : compiler) (d : doc) (a : analysis) (name, (_ : loc), sites) (new_name : string) : Json.t =
-  let files = a.user.path :: List.map (fun (_, (m : Syntax.file)) -> m.path) a.imported in
+(* Every place the name of a function is written in the files of one program: its definition, its
+   calls and its uses as a value, as the checker has them, and the examples of the doc comments of
+   its own file. Refuses where the name is written anywhere else that is not a local variable. *)
+let function_sites (a : analysis) (name : string) (target : loc) : (string * int * int) list =
+  let sites = ref [] in
+  let cache = Hashtbl.create 4 in
+  let lines_of_file file = match Hashtbl.find_opt cache file with Some l -> l | None -> let l = file_lines file in Hashtbl.replace cache file l; l in
+  let k = String.length name in
+  let word_is lines line col = (* the name stands whole at (line, col), both from 1 *)
+    line >= 1 && line <= Array.length lines
+    && (let text = lines.(line - 1) in
+        col >= 1 && col - 1 + k <= String.length text && String.sub text (col - 1) k = name
+        && (col - 1 + k = String.length text || not (is_word_char text.[col - 1 + k])) && (col = 1 || not (is_word_char text.[col - 2]))) in
+  let add (l : loc) =
+    let lines = lines_of_file l.file in
+    if word_is lines l.line l.col then sites := (l.file, l.line, l.col) :: !sites
+    (* a call written module.name starts at its `.` *)
+    else if l.line >= 1 && l.line <= Array.length lines && l.col >= 1 && l.col <= String.length lines.(l.line - 1) && lines.(l.line - 1).[l.col - 1] = '.' && word_is lines l.line (l.col + 1)
+    then sites := (l.file, l.line, l.col + 1) :: !sites
+    else raise (Refused "the places this name is used could not all be found") in
+  (match find_word (lines_of_file target.file) target.line target.col name with
+   | Some (l, cl) -> sites := (target.file, l, cl) :: !sites
+   | None -> raise (Refused "the places this name is used could not all be found"));
+  let same u = match Hashtbl.find_opt a.prog.Types.fns u with
+    | Some (fn : Types.tfn) -> fn.fsig.sdisplay = name && fn.fsig.sloc.file = target.file && fn.fsig.sloc.line = target.line && fn.fsig.sloc.col = target.col
+    | None -> false in
+  let visit (body : Types.texpr) =
+    Cgen.walk_texpr (fun (x : Types.texpr) ->
+        match x.e with
+        | Types.XCall (Types.CFn (u, _), _, _) | Types.XFnRef (u, _) when same u && real_file x.l -> add x.l
+        | _ -> ()) (fun _ -> ()) body in
+  Hashtbl.iter (fun _ (fn : Types.tfn) -> visit fn.fbody) a.prog.Types.fns;
+  List.iter (fun (_, body, _, _, _) -> visit body) a.prog.Types.tests;
+  (* the examples of its own file's doc comments call it by its name alone *)
+  Array.iteri (fun i text ->
+      let t = String.trim text in
+      if String.length t >= 2 && String.sub t 0 2 = "##" && (let rec has j = j + 3 <= String.length t && (String.sub t j 3 = ">>>" || has (j + 1)) in has 2) then begin
+        let from = ref 1 in
+        let fin = ref false in
+        while not !fin do
+          match find_word [| text |] 1 !from name with
+          | Some (_, cl) ->
+              if not (cl >= 2 && text.[cl - 2] = '.') then sites := (target.file, i + 1, cl) :: !sites;
+              from := cl + k
+          | None -> fin := true
+        done
+      end) (lines_of_file target.file);
+  let sites = List.sort_uniq compare !sites in
+  (* every other place the name is written must be a local variable of that name: what the
+     rename cannot account for, it does not guess at *)
+  List.iter (fun (path, (m : Syntax.file)) ->
+      let lines = lines_of_file path in
+      let uses, binders = resolve_file lines m in
+      List.iteri (fun i (l : Fmt.line) ->
+          Array.iter (fun (t : Fmt.tok) ->
+              if t.k = Fmt.Word && t.text = name then begin
+                let at = (i + 1, t.col + 1) in
+                if not (List.mem (path, i + 1, t.col + 1) sites || Hashtbl.mem uses at || Hashtbl.mem binders at) then
+                  raise (Refused (Printf.sprintf "'%s' is also written at %s:%d, where it is not a call of this function that the checker knows; rename it by hand" name (Filename.basename path) (i + 1)))
+              end) l.Fmt.toks) (Fmt.scan (String.concat "\n" (Array.to_list lines)))) (files_of a);
+  sites
+
+let has_examples (lines : string array) =
+  Array.exists (fun text ->
+      let t = String.trim text in
+      String.length t >= 5 && String.sub t 0 2 = "##" && (let rec has j = j + 3 <= String.length t && (String.sub t j 3 = ">>>" || has (j + 1)) in has 2)) lines
+
+let rename_function (c : compiler) (d : doc) (a : analysis) (name, (target : loc), exported) (new_name : string) : Json.t =
+  if name = "main" then raise (Refused "main is where a program starts; it keeps its name");
+  (* the programs the rename is made in: the one asked from, and every other open document that has
+     the function's file among its modules. A program that is not open is not seen. *)
+  let same_file x y = Loader.canonical x = Loader.canonical y in
+  let programs =
+    (d, a) :: Hashtbl.fold (fun _ (o : doc) acc ->
+        if o == d then acc
+        else begin
+          fresh c o;
+          match o.analysis with
+          | Some oa when List.exists (fun (path, _) -> same_file path target.file) (files_of oa) -> (o, oa) :: acc
+          | _ -> acc
+        end) docs [] in
+  if exported && same_file d.path target.file && List.length programs = 1 then
+    raise (Refused (Printf.sprintf "'%s' is exported, and only its own module is open: open a program that imports it too, so that its calls there are renamed with it" name));
+  (* a file is named as each program names it; the edits are made by its canonical name *)
+  let canon_target = { target with file = target.file } in
+  let sites = List.concat_map (fun ((_ : doc), (pa : analysis)) ->
+      (* the place of the definition as this program has it *)
+      let here = match List.find_opt (fun (path, _) -> same_file path target.file) (files_of pa) with Some (path, _) -> { canon_target with file = path } | None -> canon_target in
+      List.map (fun (f, l, cl) -> (Loader.canonical f, l, cl)) (function_sites pa name here)) programs
+              |> List.sort_uniq compare in
+  let files = List.concat_map (fun (_, pa) -> List.map fst (files_of pa)) programs |> List.map Loader.canonical |> List.sort_uniq compare in
   let texts = List.map (fun path -> (path, file_lines path)) files in
-  (* the new name is written nowhere in the program: it could be, or hide, something else *)
+  (* the new name is written nowhere in the programs: it could be, or hide, something else *)
   List.iter (fun (path, lines) ->
       Array.iteri (fun i _ ->
           match find_word lines (i + 1) 1 new_name with
@@ -922,20 +990,29 @@ let rename_function (c : compiler) (d : doc) (a : analysis) (name, (_ : loc), si
               pos := cl - 1 + String.length name) here;
           Buffer.add_string b (String.sub text !pos (String.length text - !pos))) lines;
       (path, Buffer.contents b)) texts in
-  (* the program after the edit must check; the texts are put back whatever it says *)
-  let keys = List.map (fun (path, text) -> (Loader.canonical path, text, Hashtbl.find_opt Loader.overlay (Loader.canonical path))) edited in
+  (* every program must check after the edit, with the examples of its doc comments; the texts are
+     put back whatever it says *)
+  let keys = List.map (fun (path, text) -> (path, text, Hashtbl.find_opt Loader.overlay path)) edited in
   List.iter (fun (key, text, _) -> Hashtbl.replace Loader.overlay key text) keys;
-  let ok = (try ignore (c.check ?root:d.root d.path); None with
-            | Error (_, l, msg) -> Some (Printf.sprintf "line %d: %s" l.line msg)
-            | e -> Some (Printexc.to_string e)) in
+  let ok =
+    (try
+       List.iter (fun ((o : doc), (pa : analysis)) ->
+           ignore (c.check ?root:o.root o.path);
+           List.iter (fun (path, _) -> if has_examples (file_lines path) then c.check_examples ?root:o.root path) (files_of pa)) programs;
+       None
+     with
+     | Error (_, l, msg) -> Some (Printf.sprintf "%s:%d: %s" (Filename.basename l.file) l.line msg)
+     | e -> Some (Printexc.to_string e)) in
   List.iter (fun (key, _, was) -> match was with Some text -> Hashtbl.replace Loader.overlay key text | None -> Hashtbl.remove Loader.overlay key) keys;
   (match ok with Some why -> raise (Refused ("the program would not compile after this rename: " ^ why)) | None -> ());
   let changes = List.filter_map (fun (path, lines) ->
       match List.filter (fun (f, _, _) -> f = path) sites with
       | [] -> None
       | here ->
-          let pos l c = Json.Obj [ ("line", Json.Int (l - 1)); ("character", Json.Int (utf16_of_bytes lines.(l - 1) (c - 1))) ] in
-          Some (uri_of_path path, Json.List (List.map (fun (_, l, cl) ->
+          let pos l cl = Json.Obj [ ("line", Json.Int (l - 1)); ("character", Json.Int (utf16_of_bytes lines.(l - 1) (cl - 1))) ] in
+          (* by the address the editor has for the file, when it is open *)
+          let uri = match Hashtbl.fold (fun _ (o : doc) acc -> if Loader.canonical o.path = path then Some o.uri else acc) docs None with Some u -> u | None -> uri_of_path path in
+          Some (uri, Json.List (List.map (fun (_, l, cl) ->
               Json.Obj [ ("range", Json.Obj [ ("start", pos l cl); ("end", pos l (cl + String.length name)) ]); ("newText", Json.Str new_name) ]) here))) texts in
   Json.Obj [ ("changes", Json.Obj changes) ]
 
@@ -945,7 +1022,7 @@ let rename (c : compiler) (d : doc) (line0 : int) (col : int) (new_name : string
   if not (valid_name new_name) then raise (Refused (Printf.sprintf "'%s' is not a name a variable or a function can have" new_name));
   match variable_sites d line0 col with
   | None ->
-      (match function_sites d (Option.get d.analysis) line0 col with
+      (match function_target d (Option.get d.analysis) line0 col with
        | Some found -> rename_function c d (Option.get d.analysis) found new_name
        | None -> raise (Refused "only a variable, a parameter or a function written at the top of a file can be renamed yet"))
   | Some (name, binder, sites) ->
@@ -1151,7 +1228,7 @@ let main (c : compiler) (_args : string list) : int =
                  fresh c d;
                  let named = match variable_sites d line col, d.analysis with
                    | Some (name, _, _), _ -> Some name
-                   | None, Some a -> (try Option.map (fun (name, _, _) -> name) (function_sites d a line col) with Refused _ -> None)
+                   | None, Some a -> Option.map (fun (name, _, _) -> name) (function_target d a line col)
                    | None, None -> None in
                  match named, word_at d line col with
                  | Some name, Some (start, _) -> reply id (range d (line + 1) (start + 1) (String.length name))

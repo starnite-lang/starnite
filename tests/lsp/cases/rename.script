@@ -30,6 +30,17 @@ rename app.stn 34:18 plus
 # refused: a name that is also the name of a field, and a name the program already has
 rename names.stn 5:4 extent
 rename app.stn 10:4 load
+# refused: an exported function, with only its own module open
+open lib.stn
+diagnostics lib.stn
+rename lib.stn 6:4 build
+# with a program that imports it open: both files change, and the example in its doc comment
+open user.stn
+diagnostics user.stn
+rename lib.stn 6:4 build
+rename user.stn 5:17 build
+# refused: main
+rename user.stn 4:4 start
 # refused: a program with an error
 edit app.stn 11:5-11:6 "q"
 rename app.stn 16:5 doubled
