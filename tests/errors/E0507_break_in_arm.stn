@@ -1,0 +1,16 @@
+# expect: E0507 16:17
+effect Ask:
+    fn ask(what: Str) -> Int
+
+effect Log:
+    fn log(msg: Str)
+    fn flush()
+
+fn work() -> Int ! Ask:
+    ask("x") + 1
+
+fn main():
+    for i in 0..3:
+        let x = handle work():
+            ask(what) ->
+                break

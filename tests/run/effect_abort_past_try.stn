@@ -1,0 +1,55 @@
+# What an arm hands its handle goes by a written try on its way, and the resources bound by a
+# `with` on that way are abandoned.
+effect Ask:
+    fn ask(what: Str) -> Int
+
+type Bad = struct(why: Str)
+
+resource type Door[S] = struct(id: Int)
+
+impl[S] Abandon for Door[S]:
+    fn abandon(take self: Door[S]) ! io:
+        let Door(id) = self
+        print(f"abandoned door {id}")
+
+fn open_door(id: Int) -> Door[Open]:
+    Door(id)
+
+fn close(take d: Door[Open]) ! io:
+    let Door(id) = d
+    print(f"closed door {id}")
+
+fn work(n: Int) -> Int ! Ask, Bad:
+    if n > 5:
+        fail(Bad("big"))
+    ask("x") + n
+
+# a resource live across a handle whose arm does not resume: nothing leaves this function
+fn across(id: Int) -> Int ! io:
+    let d = open_door(id)
+    let x = handle ask("q") + 1:
+        ask(what) -> 0 - 5
+    close(d)
+    x
+
+# with around a written try around an operation: the arm's value goes by the try, and the door is abandoned
+fn inside(id: Int, n: Int) -> Int ! io, Ask:
+    with d = open_door(id):
+        var r = 0
+        match try work(n):
+            Ok(v) -> r = v
+            Err(e) -> r = 0 - 1
+        print(f"inside {id}: {r}")
+        r
+
+fn main() ! io:
+    print(f"across = {across(1)}")
+    let a = handle inside(2, 1):
+        ask(what) -> resume 10
+    print(f"a = {a}")
+    let b = handle inside(3, 9):
+        ask(what) -> resume 10
+    print(f"b = {b}")
+    let c = handle inside(4, 1):
+        ask(what) -> 77
+    print(f"c = {c}")

@@ -1,0 +1,6 @@
+# expect: E0902 3:30
+extern "C" from "c":
+    fn getenv(name: CStr) -> CStr
+
+fn main():
+    return

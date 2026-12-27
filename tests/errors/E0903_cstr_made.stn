@@ -1,0 +1,3 @@
+# expect: E0903 3:13
+fn main():
+    let s = CStr("no end")

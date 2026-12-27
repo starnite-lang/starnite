@@ -1,0 +1,6 @@
+# expect: E0902 3:18
+extern "C" from "c":
+    fn make() -> Array[Int]
+
+fn main():
+    return

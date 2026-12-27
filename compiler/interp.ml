@@ -57,6 +57,7 @@ exception Failed of ty * value
 let c_mem : (int64, value) Hashtbl.t = Hashtbl.create 64
 let c_blocks : (int64, int) Hashtbl.t = Hashtbl.create 16
 let c_next = ref 0x10000L
+let c_files : (int64, [ `In of in_channel | `Out of out_channel ]) Hashtbl.t = Hashtbl.create 8
 exception Partial of value list * exn
 (* raised by a lend statement: the lent place, as get and set functions (section 4.6) *)
 exception Lent of ((unit -> value) * (value -> unit))
@@ -1141,6 +1142,48 @@ and extern_emul _env (sym : string) (vals : value list) loc : value * value list
         | None -> trap "foreign call" loc "free of an address that malloc did not give, or that was freed already"
       end;
       pure VUnit
+  (* files, as stdio has them: a FILE* is an address that stands for a channel *)
+  | "fopen", [ path; mode ] ->
+      let path = c_text path and mode = c_text mode in
+      let opened =
+        try
+          if mode <> "" && mode.[0] = 'r' then Some (`In (open_in_bin path))
+          else if mode <> "" && mode.[0] = 'w' then Some (`Out (open_out_bin path))
+          else if mode <> "" && mode.[0] = 'a' then Some (`Out (open_out_gen [ Open_append; Open_creat; Open_binary ] 0o644 path))
+          else None
+        with Sys_error _ -> None in
+      (match opened with
+       | Some ch ->
+           let a = !c_next in
+           c_next := Int64.add a 16L;
+           Hashtbl.replace c_files a ch;
+           pure (c_ptr a)
+       | None -> pure (c_ptr 0L))
+  | "fclose", [ VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`In ch) -> close_in ch; Hashtbl.remove c_files a; pure (VInt 0L)
+       | Some (`Out ch) -> close_out ch; Hashtbl.remove c_files a; pure (VInt 0L)
+       | None -> trap "foreign call" loc "fclose of an address that fopen did not give, or that was closed already")
+  | "fwrite", [ VStr text; VInt count; VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`Out ch) -> for _ = 1 to Int64.to_int count do output_string ch text done; pure (VInt count)
+       | _ -> trap "foreign call" loc "fwrite to an address that is not a file open for writing")
+  | "fputs", [ text; VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`Out ch) -> output_string ch (c_text text); pure (VInt 0L)
+       | _ -> trap "foreign call" loc "fputs to an address that is not a file open for writing")
+  | "getline", [ VStruct [| VInt line |]; VInt _; VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`In ch) ->
+           (match (try Some (input_line ch) with End_of_file -> None) with
+            | Some text ->
+                (* input_line took the newline off: it is there unless the file ended first *)
+                let text = if pos_in ch > 0 && (seek_in ch (pos_in ch - 1); input_char ch = '\n') then text ^ "\n" else text in
+                if line <> 0L then Hashtbl.remove c_blocks line;
+                let at = c_put_text text in
+                (VInt (Int64.of_int (String.length text)), [ c_ptr at; VInt (Int64.of_int (String.length text + 1)); VStruct [| VInt a |] ])
+            | None -> pure (VInt (-1L)))
+       | _ -> trap "foreign call" loc "getline from an address that is not a file open for reading")
   | "getenv", [ name ] ->
       pure (c_ptr (match Sys.getenv_opt (c_text name) with Some v -> c_put_text v | None -> 0L))
   | _ ->

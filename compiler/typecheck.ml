@@ -4204,6 +4204,9 @@ let expand_externs (mods : (string * Syntax.file) list) : (string * Syntax.file)
                    let rec boundary ~param (t : Syntax.ty) = match t with
                      | TyPath ([ n ], [], _) when List.mem n scalar -> ()
                      | TyPath ([ "Ptr" ], [ _ ], _) -> ()
+                     (* the bytes of a text, lent for the call as a Slice[U8] is: pointer and length *)
+                     | TyPath ([ "Str" ], [], tl) ->
+                         if not param then err "E0902" tl "a C function that returns text returns a pointer to it: declare the result Ptr[U8], and read it with to_str in trusted code"
                      | TyPath ([ "CStr" ], [], tl) -> if not param then err "E0902" tl "a C function that returns text returns a pointer to it: declare the result Ptr[U8], and read it with to_str in trusted code"
                      | TyPath ([ "Slice" ], [ TyPath ([ n ], [], _) ], tl) ->
                          if not param then err "E0902" tl "a Slice is how an array is lent to C for the call, as pointer and length: C does not return one";
@@ -4211,11 +4214,14 @@ let expand_externs (mods : (string * Syntax.file) list) : (string * Syntax.file)
                      | TyPath ([ "Unit" ], [], _) when not param -> ()
                      | TyFn (_, _, _, tl) -> err "E0902" tl "a Starnite function cannot be handed to C as a callback yet"
                      | t ->
-                         err "E0902" (Syntax.ty_loc t) "this type cannot cross to C: integers, floats, Bool, CStr, Ptr[T] and Slice[T] of numbers can (section 18.1). Text is passed as text.to_cstr(), and an array as a Slice" in
+                         err "E0902" (Syntax.ty_loc t) "this type cannot cross to C: integers, floats, Bool, CStr, Ptr[T], Slice[T] of numbers and, as a parameter, Str can (section 18.1). An array is lent as a Slice" in
                    ignore boundary;
                    List.iter (fun (p : Syntax.param) ->
                        (match p.pty with Some t -> boundary ~param:true t | None -> err "E0104" p.ploc "parameter '%s' needs a type" p.pname);
                        if p.pmode = MTake then err "E0902" p.ploc "C takes nothing from Starnite: '%s' is lent for the call" p.pname;
+                       (match p.pmode, p.pty with
+                        | MMut, Some (TyPath ([ ("Str" | "CStr") ], [], _)) -> err "E0902" p.ploc "C cannot write to the text '%s': a text never changes. Lend it an array, as a mut Slice[U8]" p.pname
+                        | _ -> ());
                        if p.pdefault <> None then err "E0905" p.ploc "a parameter of a foreign function has no default") fd.fparams;
                    Option.iter (boundary ~param:false) fd.fret;
                    (* rule 5: C reports failure in what it returns *)

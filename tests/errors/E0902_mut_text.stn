@@ -1,0 +1,6 @@
+# expect: E0902 3:16
+extern "C" from "c":
+    fn strcpy_(mut to: Str, from: CStr) -> Ptr[U8] = extern "strcpy"
+
+fn main():
+    return

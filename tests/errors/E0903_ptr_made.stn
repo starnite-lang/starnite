@@ -1,0 +1,3 @@
+# expect: E0903 3:22
+fn main():
+    let p: Ptr[U8] = Ptr(4096)

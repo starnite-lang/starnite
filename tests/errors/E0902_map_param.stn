@@ -1,0 +1,6 @@
+# expect: E0902 3:17
+extern "C" from "c":
+    fn count(m: Map[Str, Int]) -> I32
+
+fn main():
+    return

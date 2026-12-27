@@ -1,0 +1,67 @@
+# Foreign functions (section 18): C functions of the C library and the math library called as
+# declared, a block of C memory as a resource, and pointers kept to trusted fns.
+extern "C" from "c":
+    fn abs(x: I32) -> I32 ! pure
+    fn strlen(s: CStr) -> U64 ! pure
+    fn atoi(s: CStr) -> I32 ! pure
+    fn toupper(c: I32) -> I32 ! pure
+    fn c_write(fd: I32, buf: Slice[U8], n: U64) -> I64 ! io = extern "write"
+    fn malloc(n: U64) -> Ptr[U8]
+    fn free(p: Ptr[U8])
+    fn getenv(name: CStr) -> Ptr[U8]
+
+extern "C" from "m":
+    fn pow(x: Float, y: Float) -> Float ! pure
+    fn root(x: Float) -> Float ! pure = extern "sqrt"
+
+# a block of C memory as a resource: it is freed exactly once
+resource type Block = struct(at: Ptr[I64], count: Int)
+
+trusted fn block*(count: Int) -> Block ! io:
+    let raw = malloc(U64(count * 8))
+    let at: Ptr[I64] = cast(raw)
+    for i in 0..count:
+        write(offset(at, i), I64(0))
+    Block(at, count)
+
+trusted fn set*(b: Block, i: Int, v: Int):
+    check i >= 0 and i < b.count
+    write(offset(b.at, i), I64(v))
+
+trusted fn get*(b: Block, i: Int) -> Int:
+    check i >= 0 and i < b.count
+    Int(read(offset(b.at, i)))
+
+trusted fn release*(take b: Block) ! io:
+    let Block(at, count) = b
+    let raw: Ptr[U8] = cast(at)
+    free(raw)
+
+impl Abandon for Block:
+    fn abandon(take self: Block) ! io:
+        release(self)
+
+trusted fn env*(name: Str) -> Str? ! io:
+    let p = getenv(name.to_cstr())
+    if is_null(p):
+        None
+    else:
+        Some(to_str(p))
+
+fn main() ! io:
+    # C writes these bytes at once, before anything the runtime holds for standard output
+    let bytes: Array[U8] = [U8(104), U8(105), U8(10)]
+    let n = c_write(I32(1), bytes, U64(3))
+    print(f"wrote {n}")
+    print(f"abs = {abs(I32(0 - 42))}")
+    print(f"strlen = {strlen("hello".to_cstr())}")
+    print(f"atoi = {atoi("  123abc".to_cstr())}")
+    print(f"toupper = {toupper(I32(97))}")
+    print(f"pow = {pow(2.0, 10.0)}, root = {root(81.0)}")
+    with b = block(4):
+        set(b, 0, 7)
+        set(b, 3, 35)
+        print(f"sum = {get(b, 0) + get(b, 1) + get(b, 3)}")
+    match env("STN_NO_SUCH_VARIABLE"):
+        Some(v) -> print("set")
+        None -> print("unset")

@@ -1,0 +1,8 @@
+# expect: E0901 5:29
+type Bad = struct(code: Int)
+
+extern "C" from "c":
+    fn abs(x: I32) -> I32 ! Bad
+
+fn main():
+    return

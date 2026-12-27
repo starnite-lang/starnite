@@ -1,0 +1,6 @@
+# expect: E0903 6:13
+extern "C" from "c":
+    fn malloc(n: U64) -> Ptr[U8]
+
+fn main() ! io:
+    let p = malloc(U64(8))

@@ -1,0 +1,123 @@
+# Copying a file a line at a time (the gate of milestone 4, section 22.3): files are resources
+# whose state says how they were opened, every `with` closes its file on every way out, and no
+# handle is left open whichever step fails.
+
+extern "C" from "c":
+    fn fopen(path: CStr, mode: CStr) -> Ptr[U8]
+    fn fclose(f: Ptr[U8]) -> I32
+    fn getline(mut line: Ptr[U8], mut cap: U64, f: Ptr[U8]) -> I64
+    fn fwrite(text: Str, count: U64, f: Ptr[U8]) -> U64
+    fn free(p: Ptr[U8])
+    fn malloc(n: U64) -> Ptr[U8]
+
+type FileError = CannotOpen(path: Str) | Injected(step: Int)
+
+# a count kept in C memory, which the function that closes a file can reach
+type Count = struct(cell: Ptr[I64])
+
+trusted fn count() -> Count ! io:
+    let cell: Ptr[I64] = cast(malloc(U64(8)))
+    write(cell, I64(0))
+    Count(cell)
+
+trusted fn value(c: Count) -> Int:
+    Int(read(c.cell))
+
+trusted fn add(c: Count, n: Int):
+    write(c.cell, read(c.cell) + I64(n))
+
+trusted fn done(c: Count) ! io:
+    let raw: Ptr[U8] = cast(c.cell)
+    free(raw)
+
+# the files that are open, the steps taken, and the step at which a failure is put in (0: none)
+type Faults = struct(open: Count, step: Int, fail_at: Int)
+
+fn tick(mut faults: Faults) ! FileError:
+    faults.step += 1
+    if faults.step == faults.fail_at:
+        fail(Injected(faults.step))
+
+resource type File[S] = struct(file: Ptr[U8], line: Ptr[U8], cap: U64, open: Count)
+
+trusted fn open_file(path: Str, mode: Str, mut faults: Faults) -> Ptr[U8] ! io, FileError:
+    tick(mut faults)
+    let file = fopen(path.to_cstr(), mode.to_cstr())
+    if is_null(file):
+        fail(CannotOpen(path))
+    add(faults.open, 1)
+    file
+
+trusted fn open_read(path: Str, mut faults: Faults) -> File[Read] ! io, FileError:
+    File(open_file(path, "r", mut faults), ptr_null(), U64(0), faults.open)
+
+trusted fn create(path: Str, mut faults: Faults) -> File[Write] ! io, FileError:
+    File(open_file(path, "w", mut faults), ptr_null(), U64(0), faults.open)
+
+# the next line, with its newline, or None at the end of the file
+trusted fn read_line(mut f: File[Read], mut faults: Faults) -> Str? ! io, FileError:
+    tick(mut faults)
+    if getline(mut f.line, mut f.cap, f.file) < I64(0):
+        None
+    else:
+        Some(to_str(f.line))
+
+trusted fn write_text(f: File[Write], text: Str, mut faults: Faults) ! io, FileError:
+    tick(mut faults)
+    let n = fwrite(text, U64(1), f.file)
+
+trusted fn shut[S](take f: File[S]) ! io:
+    let File(file, line, cap, open) = f
+    free(line)
+    let rc = fclose(file)
+    add(open, 0 - 1)
+
+impl[S] Abandon for File[S]:
+    fn abandon(take self: File[S]) ! io:
+        shut(self)
+
+fn copy(from: Str, to: Str, mut faults: Faults) -> Int ! io, FileError:
+    var lines = 0
+    with src = open_read(from, mut faults):
+        with dst = create(to, mut faults):
+            var more = true
+            while more:
+                match read_line(mut src, mut faults):
+                    Some(line) ->
+                        write_text(dst, line, mut faults)
+                        lines += 1
+                    None -> more = false
+    lines
+
+fn main() ! io:
+    let base = env_var("TMPDIR").or("/tmp")
+    var r = rng(random_seed())
+    let dir = join_path(base, f"stn-copy-{random_int(mut r, 0, 1000000000)}")
+    let made = try make_dir(dir)
+    let from = join_path(dir, "from.txt")
+    let to = join_path(dir, "to.txt")
+    let text = "one\ntwo\n\nfour, the longest line of the file by far\nlast, with no newline"
+    let wrote = try write_file(from, text)
+    let open = count()
+    var faults = Faults(open, 0, 0)
+    match try copy(from, to, mut faults):
+        Ok(n) -> print(f"copied {n} lines in {faults.step} steps, {value(open)} files left open")
+        Err(e) -> print("failed")
+    print(f"the copy is the same: {(try read_file(to)).or("") == text}")
+    # a failure at each step in turn: every file that was opened is closed again
+    var failures = 0
+    var leaks = 0
+    for at in 1..faults.step + 1:
+        var f = Faults(open, 0, at)
+        match try copy(from, to, mut f):
+            Ok(n) -> print(f"step {at}: no failure")
+            Err(e) -> failures += 1
+        leaks += value(open)
+    print(f"{failures} failures put in, {leaks} files left open")
+    match try copy(join_path(dir, "missing.txt"), to, mut faults):
+        Ok(n) -> print("copied a file that is not there")
+        Err(e) -> print(f"a missing file: {value(open)} files left open")
+    done(open)
+    let a = try remove_file(from)
+    let b = try remove_file(to)
+    let c = try remove_dir(dir)

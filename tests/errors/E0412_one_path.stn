@@ -1,0 +1,23 @@
+# expect: E0412 20:5
+resource type Door[S] = struct(id: Int)
+type Oops = struct(why: Str)
+fn make(id: Int) -> Door[Shut]:
+    Door(id)
+fn open(mut d: Door[Shut -> Wide]):
+    ()
+fn shut(mut d: Door[Wide -> Shut]):
+    ()
+fn scrap(take d: Door[Shut]):
+    let Door(_) = d
+fn peek[S](d: Door[S]) -> Int:
+    d.id
+fn risky(n: Int) -> Int ! Oops:
+    if n > 2:
+        fail(Oops("too big"))
+    n * 2
+fn f(n: Int):
+    let d = make(1)
+    if n > 0:
+        scrap(d)
+fn main():
+    f(1)

@@ -1,0 +1,6 @@
+# expect: E0904 2:1
+extern "C" from "c -Wl,--evil":
+    fn abs(x: I32) -> I32
+
+fn main():
+    return

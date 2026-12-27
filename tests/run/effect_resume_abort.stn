@@ -1,0 +1,97 @@
+# Arms that resume and arms that give the handle its value, an effect with a type parameter,
+# handles inside handles, a handler value, and a written try that an arm's value goes by.
+effect Ask:
+    fn ask(what: Str) -> Int
+
+effect State[T]:
+    fn get() -> T
+    fn put(v: T)
+
+effect Emit:
+    fn emit(x: Int)
+
+type Bad = struct(why: Str)
+
+fn risky(n: Int) -> Int ! Bad, Ask:
+    if n > 3:
+        fail(Bad("too big"))
+    n + ask("n")
+
+# a written try between the operation and its handle: the arm's value goes by it
+fn guarded(n: Int) -> Int ! Ask:
+    match try risky(n):
+        Ok(v) -> v
+        Err(e) -> -100
+
+fn counter() -> Int ! State[Int]:
+    put(get() + 1)
+    put(get() * 2)
+    get()
+
+fn names() -> Str ! State[Str]:
+    put(get() + "b")
+    get() + "!"
+
+fn produce(n: Int) ! Emit:
+    for i in 0..n:
+        emit(i * i)
+
+fn sum_emitted(n: Int) -> Int:
+    var total = 0
+    handle produce(n):
+        emit(x) ->
+            total += x
+            resume
+    total
+
+fn all(n: Int) -> Int ! Emit:
+    produce(n)
+    0 - 1
+
+fn first_over(n: Int, limit: Int) -> Int:
+    handle all(n):
+        emit(x) ->
+            if x > limit:
+                x
+            else:
+                resume
+
+fn inner() -> Int ! Ask:
+    handle guarded(1):
+        ask(what) -> resume ask("outer") + 1
+
+fn main() ! io:
+    let a = handle guarded(2):
+        ask(what) -> resume 40
+    print(f"a = {a}")
+    let b = handle guarded(9):
+        ask(what) -> resume 40
+    print(f"b = {b}")
+    let c = handle guarded(2):
+        ask(what) -> 7
+    print(f"c = {c}")
+    var s = 5
+    let d = handle counter():
+        get() -> resume s
+        put(v) ->
+            s = v
+            resume
+    print(f"d = {d}, s = {s}")
+    var t = "a"
+    let e = handle names():
+        get() -> resume t
+        put(v) ->
+            t = v
+            resume
+    print(f"e = {e}")
+    print(f"sum = {sum_emitted(5)}")
+    print(f"first = {first_over(10, 20)}")
+    print(f"none = {first_over(3, 20)}")
+    # nested: the inner arm performs the outer effect
+    let n = handle inner():
+        ask(what) -> resume 10
+    print(f"n = {n}")
+    # a handler value
+    let h = Ask(fn(what: Str): len(what))
+    let g = handle guarded(3) by h
+    print(f"g = {g}")

@@ -1,0 +1,46 @@
+pipe feed
+fill feed
+pipe back
+running 1
+abandon back
+abandon feed
+ran 2
+pipe feed
+fill feed
+pipe back
+running 2
+abandon back
+abandon feed
+burst at 3
+pipe feed
+fill feed
+pipe back
+abandon back
+abandon feed
+burst at 5
+pipe maybe1
+width 6
+scrap maybe1
+none
+pipe p0
+pipe p1
+fill p1
+pipe p2
+pipe p3
+fill p3
+4 pipes
+drain p3
+scrap p0
+drain p1
+scrap p2
+pipe a
+pipe b
+scrap b
+scrap a
+pipe x
+fill x
+pipe y
+holding a loop
+abandon y
+abandon x
+exit 0

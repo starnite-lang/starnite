@@ -1,0 +1,48 @@
+# A resource type (section 6.3) is consumed exactly once, its state is part of its type (6.4),
+# and `with` (6.5) abandons what its block did not consume, on every way out.
+resource type Door[S] = struct(id: Int)
+
+fn make(id: Int) -> Door[Shut] ! io:
+    print(f"make {id}")
+    Door(id)
+
+fn open(mut d: Door[Shut -> Wide]) ! io:
+    print(f"open {d.id}")
+
+fn shut(mut d: Door[Wide -> Shut]) ! io:
+    print(f"shut {d.id}")
+
+fn scrap(take d: Door[Shut]) ! io:
+    let Door(id) = d
+    print(f"scrap {id}")
+
+impl[S] Abandon for Door[S]:
+    fn abandon(take self: Door[S]) ! io:
+        let Door(id) = self
+        print(f"abandon {id}")
+
+type Oops = struct(why: Str)
+
+fn risky(n: Int) -> Int ! Oops:
+    if n > 2:
+        fail(Oops("too big"))
+    n * 2
+
+fn use_with(n: Int) -> Int ! io, Oops:
+    with d = make(n):
+        open(mut d)
+        let r = risky(n)
+        shut(mut d)
+        if r == 2:
+            scrap(d)
+        r
+
+fn main() ! io:
+    var d = make(0)
+    open(mut d)
+    shut(mut d)
+    scrap(d)
+    for i in 1..5:
+        match try use_with(i):
+            Ok(v) -> print(f"ok {v}")
+            Err(e) -> print(f"err {e.why}")

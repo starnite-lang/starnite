@@ -1,0 +1,62 @@
+socket 1
+connect 1
+close 1 after 1
+socket 2
+refused 2
+discard 2
+socket 3
+connect 3
+send 3 m0
+send 3 m1
+send 3 m2
+abandon connected 3 after 4
+scoped: 4
+socket 4
+abandon closed 4
+scoped: refused 4
+socket 5
+connect 5
+send 5 m0
+abandon connected 5 after 2
+scoped: dropped 5
+socket 6
+connect 6
+send 6 x
+send 6 x
+abandon connected 6 after 3
+early: 2
+socket 7
+connect 7
+send 7 x
+send 7 x
+send 7 x
+send 7 x
+send 7 x
+abandon connected 7 after 6
+early: 50
+socket 8
+connect 8
+send 8 x
+send 8 x
+send 8 x
+send 8 x
+send 8 x
+abandon connected 8 after 6
+early: 50
+socket 10
+connect 10
+socket 11
+connect 11
+send 10 to x
+send 11 to y
+close 11 after 2
+send 10 again
+abandon connected 10 after 3
+nested ok
+socket 12
+connect 12
+socket 13
+abandon closed 13
+abandon connected 12 after 1
+refused 13
+exit 0

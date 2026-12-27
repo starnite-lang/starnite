@@ -6309,6 +6309,11 @@ and extern_call fc (e : texpr) lib sym (targs : targ list) : r =
             let sv = fresh st "_cs" in
             line fc "StnStr %s = (%s).f_bytes;" sv x;
             ([ "const char*" ], [ Printf.sprintf "stn_str_ptr(&%s)" sv ])
+        | _, TStr ->
+            let x = borrow fc (expr fc a.a) a.a.ty in
+            let sv = fresh st "_cs" in
+            line fc "StnStr %s = %s;" sv x;
+            ([ "const char*"; "size_t" ], [ Printf.sprintf "stn_str_ptr(&%s)" sv; Printf.sprintf "(size_t)stn_str_len(%s)" sv ])
         | _, _ when is_ptr at ->
             let x = borrow fc (expr fc a.a) a.a.ty in
             ([ "void*" ], [ Printf.sprintf "(void*)(intptr_t)(%s).f_addr" x ])
