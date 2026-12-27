@@ -625,6 +625,7 @@ type fctx = {
   mutable moved : (int * loc) list;        (* variables moved by an explicit take (section 4.2) *)
   mutable lent : (int * loc) list;         (* roots iterated by an enclosing 'for ... in mut' *)
   mutable handled : string list;           (* the effects that a handle around this point handles (section 7.3) *)
+  trusted : bool;                          (* inside trusted code: a trusted fn, a foreign declaration or the prelude (section 18.3) *)
   closure_caps : (int, var list) Hashtbl.t;  (* captures of closures bound to names *)
   fname : string;
   mutable self_ty : ty option;
@@ -950,6 +951,14 @@ let find_marker (e : ty) (ts : ty list) : bool =
           | TNamed (m, ys) when m = n && List.length xs = List.length ys ->
               (try List.iter2 unify xs ys; true with Mismatch -> false)
           | _ -> false) ts
+  | _ -> false
+
+(* a raw pointer, anywhere in a type: only trusted code works with one (section 18.1) *)
+let rec mentions_ptr t = match repr t with
+  | TNamed ("Ptr", _) -> true
+  | TNamed (_, ts) | TTuple ts | TAny (_, ts) | TErr ts -> List.exists mentions_ptr ts
+  | TArray t -> mentions_ptr t
+  | TFn f -> mentions_ptr f.fret || List.exists (fun (_, t) -> mentions_ptr t) f.fps
   | _ -> false
 
 (* the abort of a handle that is being checked: what `resume` is not written for *)
@@ -1670,7 +1679,13 @@ and field_of c l (tb : texpr) f : texpr =
           let s = List.combine d.dparams args in
           let rec find i = function
             | [] -> err "E0201" l "%s has no field '%s'" (show_ty tb.ty) f
-            | fi :: rest -> if fi.fname_ = f then mk (XField (tb, i, f)) (subst s fi.fty) l else find (i + 1) rest
+            | fi :: rest ->
+                if fi.fname_ = f then begin
+                  (match repr tb.ty with
+                   | TNamed (("Ptr" | "CStr") as n, _) when c.tb.cur <> "core" -> err "E0903" l "the parts of a %s are not for a program to read or change" n
+                   | _ -> ());
+                  mk (XField (tb, i, f)) (subst s fi.fty) l
+                end else find (i + 1) rest
           in
           find 0 fs)
       | _ -> err "E0201" l "%s is a data type; use match to read its fields" (show_ty tb.ty))
@@ -1952,6 +1967,8 @@ and check_args c l ~tenv ~(receiver : texpr option) params (args : Syntax.arg li
 
 and call_sig c l (u : string) ~receiver ?(explicit = []) (args : Syntax.arg list) exp : texpr =
   let sg = Hashtbl.find c.tb.fns u in
+  if not c.trusted && c.tb.final_pass && (mentions_ptr sg.sret || List.exists (fun (_, _, t, _) -> mentions_ptr t) sg.sparams) then
+    err "E0903" l "'%s' takes or gives a Ptr, and a pointer is used only in trusted code: call it from a trusted fn, which gives its callers something safe (section 18.3)" sg.sdisplay;
   (* the budget of retries belongs to one outermost call and the calls nested in it *)
   if !speculating = 0 then c.retries := retry_budget;
   let s, ps, ret, eff = instantiate sg in
@@ -2381,6 +2398,13 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
   match f.d with
   (* where an arm of a handle ends without `resume`: its value is the value of the handle,
      carried there as a failure of a type that only this handle catches *)
+  | Name "$extern" -> (
+      (* the body of a foreign declaration: the C function, called with the parameters as they are *)
+      match args with
+      | { aexpr = { d = Lit (LStr lib); _ }; _ } :: { aexpr = { d = Lit (LStr sym); _ }; _ } :: rest ->
+          let targs = List.map (fun (a : Syntax.arg) -> { amode = (match a.amode with Some m -> m | None -> MBorrow); a = infer c a.aexpr }) rest in
+          { (mk (XCall (CBuiltin ("extern@" ^ lib ^ "@" ^ sym, []), targs, [])) c.ret l) with ty = c.ret }
+      | _ -> err "E0100" l "internal: a foreign call outside a foreign declaration")
   | Name "$abort" -> (
       match !abort_site, args with
       | Some (an, rty), [ a ] ->
@@ -2698,6 +2722,8 @@ and construct_struct c l n args exp : texpr =
       let defaults = struct_defaults c n in
       let params = List.map2 (fun fi dflt -> (MTake, fi.fname_, subst s fi.fty, dflt)) fs defaults in
       let targs, _ = check_args c l ~tenv:s ~receiver:None params args in
+      if (n = "Ptr" || n = "CStr") && not (c.tb.cur = "core") then
+        err "E0903" l "a %s is not made from its parts: %s" n (if n = "CStr" then "text.to_cstr() makes one" else "ptr_null() makes an empty one, and C functions give the others");
       mk (XStruct (n, List.map snd s, List.map (fun a -> a.a) targs)) ty l
   | _ -> err "E0201" l "%s is not a struct" n
 
@@ -4157,6 +4183,60 @@ let expand_effects tb (mods : (string * Syntax.file) list) : (string * Syntax.fi
                                  fbody = Some [ { s = Expr (e (Call (e (Name (handler_name k op.fname)), args))); sloc = l } ] }) ef.trmethods
            | it -> [ it ]) f.items })) mods
 
+(* A foreign function (section 18.1) is a function of its module whose body is the call of the C
+   function. What it is declared with is believed, and what may cross to C is checked here. *)
+let expand_externs (mods : (string * Syntax.file) list) : (string * Syntax.file) list =
+  let scalar = [ "Int"; "I8"; "I16"; "I32"; "I64"; "U8"; "U16"; "U32"; "U64"; "Float"; "F32"; "Bool" ] in
+  List.map (fun (m, (f : Syntax.file)) ->
+      (m, { f with items = List.concat_map (function
+           | IExtern x ->
+               if x.xabi <> "C" then err "E0904" x.xloc "the only foreign functions are C functions, extern \"C\", and this says \"%s\"" x.xabi;
+               if x.xlib = "" || String.exists (fun ch -> not (ch = '_' || ch = '-' || ch = '+' || ch = '.' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) x.xlib then
+                 err "E0904" x.xloc "\"%s\" is not the name of a library: it is the name the linker knows it by, as in \"c\", \"m\" or \"sqlite3\"" x.xlib;
+               List.map (fun ((fd : Syntax.fn_def), sym) ->
+                   let l = fd.floc in
+                   let sym = match sym with Some s -> s | None -> fd.fname in
+                   if sym = "" || String.exists (fun ch -> not (ch = '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) sym then
+                     err "E0904" l "\"%s\" is not the name of a C function" sym;
+                   if fd.fgenerics <> [] then err "E0905" l "a foreign function has no type parameters: C has one function for each name";
+                   if fd.fret_lend <> None || List.mem "yield" fd.fmods then err "E0905" l "a foreign function gives a value: it neither lends nor yields";
+                   if fd.fwhere <> None || fd.fensures <> None then err "E0905" l "a foreign function is believed as declared: it has no where or ensures clause to check";
+                   let rec boundary ~param (t : Syntax.ty) = match t with
+                     | TyPath ([ n ], [], _) when List.mem n scalar -> ()
+                     | TyPath ([ "Ptr" ], [ _ ], _) -> ()
+                     | TyPath ([ "CStr" ], [], tl) -> if not param then err "E0902" tl "a C function that returns text returns a pointer to it: declare the result Ptr[U8], and read it with to_str in trusted code"
+                     | TyPath ([ "Slice" ], [ TyPath ([ n ], [], _) ], tl) ->
+                         if not param then err "E0902" tl "a Slice is how an array is lent to C for the call, as pointer and length: C does not return one";
+                         if not (List.mem n scalar) || n = "Bool" then err "E0902" tl "the elements of a Slice are numbers, as C has them, and these are %s" n
+                     | TyPath ([ "Unit" ], [], _) when not param -> ()
+                     | TyFn (_, _, _, tl) -> err "E0902" tl "a Starnite function cannot be handed to C as a callback yet"
+                     | t ->
+                         err "E0902" (Syntax.ty_loc t) "this type cannot cross to C: integers, floats, Bool, CStr, Ptr[T] and Slice[T] of numbers can (section 18.1). Text is passed as text.to_cstr(), and an array as a Slice" in
+                   ignore boundary;
+                   List.iter (fun (p : Syntax.param) ->
+                       (match p.pty with Some t -> boundary ~param:true t | None -> err "E0104" p.ploc "parameter '%s' needs a type" p.pname);
+                       if p.pmode = MTake then err "E0902" p.ploc "C takes nothing from Starnite: '%s' is lent for the call" p.pname;
+                       if p.pdefault <> None then err "E0905" p.ploc "a parameter of a foreign function has no default") fd.fparams;
+                   Option.iter (boundary ~param:false) fd.fret;
+                   (* rule 5: C reports failure in what it returns *)
+                   let effs = match fd.feffects with
+                     | None -> Some [ Syntax.TyPath ([ "io" ], [], l) ]     (* rule 7: one that lists nothing may do anything *)
+                     | Some es ->
+                         List.iter (function
+                             | Syntax.TyPath ("io" :: _, [], _) | TyPath ([ "pure" ], [], _) -> ()
+                             | e -> err "E0901" (Syntax.ty_loc e) "a foreign function cannot list an error or an effect of the program: C reports failure in what it returns, and a trusted fn around the call turns that into fail(...)") es;
+                         Some es in
+                   let e d : Syntax.expr = { d; loc = l } in
+                   let slice (t : Syntax.ty) = match t with TyPath ([ "Slice" ], [ el ], tl) -> Syntax.TyPath ([ "Array" ], [ el ], tl) | t -> t in
+                   let args =
+                     { aname = None; amode = None; aexpr = e (Lit (LStr x.xlib)); aloc = l } :: { aname = None; amode = None; aexpr = e (Lit (LStr sym)); aloc = l }
+                     :: List.map (fun (p : Syntax.param) ->
+                         { aname = None; amode = (if p.pmode = MMut then Some MMut else None); aexpr = e (Name p.pname); aloc = l }) fd.fparams in
+                   IFn { fd with fmods = "extern" :: fd.fmods; feffects = effs;
+                                 fparams = List.map (fun (p : Syntax.param) -> { p with pty = Option.map slice p.pty }) fd.fparams;
+                                 fbody = Some [ { s = Expr (e (Call (e (Name "$extern"), args))); sloc = l } ] }) x.xfns
+           | it -> [ it ]) f.items })) mods
+
 let declare_items tb modname (items : item list) =
   in_module tb modname @@ fun () ->
   (* traits: their names are declared already *)
@@ -4373,7 +4453,9 @@ let new_ctx tb (sg : fsig) self : fctx =
     ret = (if yields <> None then TUnit else sg.sret); yields; errs = []; io = false;
     in_try = 0; loops = 0;
     declared = (if sg.sdeclared && (sg.seff.errs <> [] || sg.sexport) then Some sg.seff.errs else None);
-    obligations = []; unsolved = []; moved = []; lent = []; handled = []; closure_caps = Hashtbl.create 8; fname = sg.sdisplay; self_ty = self; lend_kind = sg.slend; retries = ref retry_budget; hint_failed = Hashtbl.create 16;
+    obligations = []; unsolved = []; moved = []; lent = []; handled = [];
+    trusted = List.mem "trusted" sg.smods || List.mem "extern" sg.smods || sg.smodule = "core";
+    closure_caps = Hashtbl.create 8; fname = sg.sdisplay; self_ty = self; lend_kind = sg.slend; retries = ref retry_budget; hint_failed = Hashtbl.create 16;
     lookups = ref []; nlookups = ref 0 }
 
 let finish_ctx c l =
@@ -4868,6 +4950,7 @@ let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) lis
   let mods = derive_shows tb mods in
   let mods = expand_impls tb mods in
   let mods = expand_effects tb mods in
+  let mods = expand_externs mods in
   List.iter (fun (m, f) -> declare_items tb m f.items) mods;
   validate_any_uses tb;
   Hashtbl.iter (fun n _ -> check_const tb n) tb.consts;

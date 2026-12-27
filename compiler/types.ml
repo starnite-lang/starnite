@@ -399,6 +399,10 @@ let resource_decls : (string, unit) Hashtbl.t = Hashtbl.create 8
 (* the variables that a `with` binds: each is abandoned on any way out of its block *)
 let with_vars : (int, unit) Hashtbl.t = Hashtbl.create 8
 
+(* the foreign libraries whose functions the program as generated calls (section 18.1, rule 4),
+   in the order met: what the C build links *)
+let extern_libs : string list ref = ref []
+
 (* ---------- declarations ---------- *)
 
 type field_info = { fname_ : string; fty : ty }

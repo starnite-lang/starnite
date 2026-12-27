@@ -25,6 +25,7 @@ options:
   --explain-copies  list where a write may copy a shared value, and where a loop raises a count
   --profile-copies  count those at run time and print the totals when the program ends
   --no-implicit-copies  refuse a shared argument for a unique parameter, where it would be copied
+  --list-trusted  list the trusted functions and the foreign functions of the program (section 18.3)
   --cases <n>     inputs each property test is run on (default 100)
   --seed <n>      the seed of the inputs, as a failing property test printed it
   --update-snapshots  accept what assert_snapshot now gives as the stored copy
@@ -414,7 +415,7 @@ let run_tests_interp ~cases ~seed ~update file (user : Syntax.file) imported (pr
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
   let interp = ref false and release = ref false and out = ref None and cc = ref None and keep = ref false and explain = ref None and profile = ref false in
-  let update = ref false and cases = ref 100 and seed = ref None in
+  let update = ref false and cases = ref 100 and seed = ref None and list_trusted = ref false in
   let rec parse_opts acc = function
     | "--interp" :: rest -> interp := true; parse_opts acc rest
     | "--release" :: rest -> release := true; parse_opts acc rest
@@ -424,6 +425,7 @@ let () =
     | "--profile-copies" :: rest -> profile := true; parse_opts acc rest
     | "--no-implicit-copies" :: rest -> Cgen.no_implicit_copies := true; parse_opts acc rest
     | "--update-snapshots" :: rest -> update := true; parse_opts acc rest
+    | "--list-trusted" :: rest -> list_trusted := true; parse_opts acc rest
     | "--cases" :: n :: rest when int_of_string_opt n <> None ->
         (* a run of no cases would pass whatever the property says *)
         if int_of_string n <= 0 || int_of_string n > 1_000_000 then (prerr_endline "error: --cases takes a number from 1 to 1000000"; exit 2);
@@ -444,6 +446,24 @@ let () =
   try
     let user, imported, prog = front_end ~docs:(cmd = "test") ~bench:(cmd = "bench") file in
     (match cmd with "check" | "test" -> Cgen.check ?explain:!explain prog | "run" when !interp -> Cgen.check ?explain:!explain prog | _ -> ());
+    (* the audit surface (section 18.3): every function of the program whose body is not checked
+       like the rest, or is not Starnite at all *)
+    if !list_trusted then begin
+      let found =
+        Hashtbl.fold (fun _ (f : Types.tfn) acc ->
+            let sg = f.fsig in
+            if List.mem "extern" sg.smods then
+              let from = match f.fbody.e with
+                | XBlock (_, { e = XCall (CBuiltin (n, _), _, _); _ }) | XCall (CBuiltin (n, _), _, _) ->
+                    (match String.split_on_char '@' n with [ _; lib; sym ] -> Printf.sprintf "the C function %s of \"%s\"" sym lib | _ -> "a C function")
+                | _ -> "a C function" in
+              (sg.sloc, Printf.sprintf "extern fn %s: %s" sg.sdisplay from) :: acc
+            else if List.mem "trusted" sg.smods then (sg.sloc, Printf.sprintf "trusted fn %s" sg.sdisplay) :: acc
+            else acc) prog.fns [] in
+      let found = List.sort compare (List.map (fun ((l : Syntax.loc), m) -> ((l.file, l.line, l.col), m)) found) in
+      if found = [] then print_endline "no trusted code: every function of the program is checked"
+      else List.iter (fun ((file, line, _), m) -> Printf.printf "%s:%d: %s\n" file line m) found
+    end;
     (* the list of --explain-copies, once the code that it describes has been generated *)
     let explained () =
       Option.iter (fun found ->
