@@ -50,7 +50,7 @@ type use = Consume | Borrow
 type winfo = { wv : var; mutable wfailed : bool; mutable wfail_tys : ty list; mutable wfail_moved : loc option }
 type linfo = { entry : state; mutable brk : state option }
 
-type skind = KFun | KBlock | KLoop of linfo | KTry of state option ref | KWith of winfo
+type skind = KFun | KBlock | KLoop of linfo | KTry of state option ref * bool | KWith of winfo
 type scope = { kind : skind; mutable decl : rvar list }
 
 type env = {
@@ -87,7 +87,7 @@ let holds ctx t = holds_in ctx.env (tsub ctx t)
 
 (* what every `try` written by this pass catches: anything at all, the value an operation's arm
    hands its handle among them, which a `try` of the program lets through *)
-let catch_all = TErr [ TNamed (abort_prefix ^ "*", []) ]
+let catch_all = TErr [ TNamed (abort_prefix ^ "any", []) ]
 
 let rec has_arrow t =
   match repr t with
@@ -312,7 +312,7 @@ let live_at ctx (s : state) (sc : scope) (f : rvar -> ty -> unit) =
 (* A point where the function may be left by a failure: a call that can fail, or `fail`. The
    failure goes to the nearest `try` around it, or out of the function, and every scope on the
    way is left. *)
-let fail_point ctx l ~explicit (what : string) =
+let fail_point ctx l ~explicit ?(aborting = false) (what : string) =
   match ctx.cur with
   | None -> ()
   | Some s ->
@@ -325,8 +325,10 @@ let fail_point ctx l ~explicit (what : string) =
                 if explicit then
                   err "E0412" l "'%s' is still live, as %s, where this fail leaves; consume it first, or bind it with `with %s = ...:`" rv.var.vname (show_ty t) rv.var.vname
                 else
-                  err "E0414" l "%s can fail while '%s' is live (created at line %d): the failure would leave without consuming it. Capture it with try, or bind the resource with `with %s = ...:`"
-                    what rv.var.vname rv.at.line rv.var.vname);
+                  err "E0414" l "%s can fail while '%s' is live (created at line %d): the failure would leave without consuming it. %s the resource with `with %s = ...:`"
+                    what rv.var.vname rv.at.line
+                    (if aborting then "An arm of a handle that does not resume leaves from here too, and a try does not capture that: bind" else "Capture it with try, or bind")
+                    rv.var.vname);
             (match sc.kind with
              | KWith w ->
                  w.wfailed <- true;
@@ -342,7 +344,10 @@ let fail_point ctx l ~explicit (what : string) =
                   | Some (Moved m) -> w.wfail_moved <- Some m
                   | None -> ());
                  go (sc :: left) rest
-             | KTry acc -> acc := join_state ctx l !acc (Some (strip s (sc :: left)))
+             | KTry (acc, takes) ->
+                 acc := join_state ctx l !acc (Some (strip s (sc :: left)));
+                 (* what an arm of a handle hands its handle goes by a try that was written *)
+                 if aborting && not takes then go (sc :: left) rest
              | KFun -> ()
              | KBlock | KLoop _ -> go (sc :: left) rest) in
       go [] ctx.scopes
@@ -471,6 +476,15 @@ let rec pat_binds ctx (p : tpat) (t : ty) : bool =
   | _ -> List.exists (fun (p, t) -> pat_binds ctx p t) (pat_parts ctx p t)
 
 let real_errs (es : ty list) = List.filter (fun t -> match repr t with TNamed (n, _) -> not (is_marker_name n) | _ -> true) es
+(* a function value that may be the arm of a handle, or call one: an arm that does not resume
+   leaves the code that performed the operation, through every try that was written *)
+let ty_aborts t = match repr t with
+  | TFn g -> g.feff.poly || List.exists (fun e -> is_abort (repr e)) g.feff.errs
+  | TNamed ("Iter", [ _; e ]) -> (match repr e with TErr es -> List.exists (fun e -> is_abort (repr e)) es | TNamed ("#AnyErr", []) -> true | _ -> false)
+  | _ -> false
+let takes_aborts t = match repr t with
+  | TNamed ("Result", [ _; e ]) -> (match repr e with TErr es -> List.exists (fun e -> is_abort (repr e)) es | e -> is_abort e)
+  | _ -> false
 let fn_ty_fails t = match repr t with
   | TFn g -> real_errs g.feff.errs <> [] || g.feff.poly
   | TNamed ("Iter", [ _; e ]) -> (match repr e with TErr [] -> false | _ -> true)
@@ -575,7 +589,7 @@ let rec expr ctx (use : use) (e : texpr) : texpr * ty =
       (re (XIf (c', a', b')), t)
   | XBlock (ss, v) -> block ctx use e ss v
   | XMatch ({ e = XTry inner; _ } as s, arms) ->
-      let inner', it, s_ok, s_fail = try_ ctx inner in
+      let inner', it, s_ok, s_fail = try_ ctx ~takes:(takes_aborts (tsub ctx s.ty)) inner in
       let st = match repr (tsub ctx s.ty) with TNamed ("Result", [ _; et ]) -> TNamed ("Result", [ it; et ]) | t -> t in
       let start (a : tarm) =
         match a.pat with
@@ -602,14 +616,18 @@ let rec expr ctx (use : use) (e : texpr) : texpr * ty =
       if holds ctx a.ty then err "E0410" e.l "a resource cannot be boxed as %s: a trait value can be copied and let go" (show_ty e.ty);
       (re (XPack (fst (expr ctx Consume a))), e.ty)
   | XTry a ->
-      let a', at, s_ok, s_fail = try_ ctx a in
+      let a', at, s_ok, s_fail = try_ ctx ~takes:(takes_aborts (tsub ctx e.ty)) a in
       ctx.cur <- (try join_state ctx e.l s_ok s_fail
                   with Error ("E0420", l, m) -> raise (Error ("E0420", l, m ^ " (a failed call leaves a resource in the state it was in: match on the try, `match try ...:`, so that each arm has its own)")));
       let t = match repr (tsub ctx e.ty) with TNamed ("Result", [ _; et ]) -> TNamed ("Result", [ at; et ]) | t -> t in
       (re (XTry a'), t)
   | XFail a ->
       let a', _ = expr ctx Consume a in
-      fail_point ctx e.l ~explicit:true "this fail";
+      (* a handle fails again with what its body failed with and it does not take: the calls
+         of the body were the points of failure, and here the failure goes on *)
+      (match a.e with
+       | XVar v when v.vname = "$failure" -> fail_point ctx e.l ~explicit:false ~aborting:true "what this handle handles"
+       | _ -> fail_point ctx e.l ~explicit:true "this fail");
       ctx.cur <- None;
       (re (XFail a'), tsub ctx e.ty)
   | XComp (body, comps) ->
@@ -656,9 +674,9 @@ and joined ctx (e : texpr) (branches : (state option * ty * loc) list) : ty =
               err "E0420" l "this path gives %s and another gives %s; both must give the resource in the same state" (show_ty t) (show_ty t0)) rest;
         t0
 
-and try_ ctx (a : texpr) : texpr * ty * state option * state option =
+and try_ ctx ?(takes = false) (a : texpr) : texpr * ty * state option * state option =
   let acc = ref None in
-  push ctx (KTry acc);
+  push ctx (KTry (acc, takes));
   let p0 = ctx.pending in
   ctx.pending <- 0;
   let a', at = expr ctx Consume a in
@@ -845,7 +863,10 @@ and call ctx (e : texpr) (cl : callee) (args : targ list) convs : texpr * ty =
     | CBuiltin (n, _) -> "the call of " ^ (match String.index_opt n '@' with Some i -> String.sub n 0 i | None -> n)
     | CTrait (_, _, m, _, _) -> "the call of " ^ m
     | CClosure _ -> "this call" in
-  if fails || hidden_fail || poly_fail then fail_point ctx e.l ~explicit:false name;
+  let aborting =
+    (match cl with CClosure f -> ty_aborts (tsub ctx f.ty) | _ -> false)
+    || List.exists (fun ((a : targ), _, _) -> ty_aborts (tsub ctx a.a.ty)) evaluated in
+  if fails || hidden_fail || poly_fail || aborting then fail_point ctx e.l ~explicit:false ~aborting name;
   (* a state the call changes is changed once it has returned *)
   let noted =
     List.concat_map (fun ((v : var), pty) ->
@@ -1175,9 +1196,6 @@ let erase_sig (sg : fsig) (fparams : var list) : fsig =
             stparams = List.map (fun (p, bs) -> (p, List.map (fun (tr, ta) -> (tr, List.map erase ta)) bs)) sg.stparams;
             suniq = pad sg.suniq; slocal = pad sg.slocal }
 
-(* whether the program has anything this pass is for: without it the program is left exactly as
-   it was checked, and the pass costs nothing *)
-let effects_used = ref false
 
 let finish (prog : tprog) : tprog =
   Hashtbl.iter (fun _ (d : tdecl) ->
@@ -1201,7 +1219,8 @@ let finish (prog : tprog) : tprog =
 
 let check (tb : Typecheck.tables) (prog : tprog) : tprog =
   let resources = Hashtbl.length resource_decls > 0 in
-  if not resources && not !effects_used then prog
+  (* a program with neither is left exactly as it was checked: the pass costs it nothing *)
+  if not resources && not !effects_declared then prog
   else begin
     let prog =
       if not resources then prog
@@ -1217,8 +1236,8 @@ let check (tb : Typecheck.tables) (prog : tprog) : tprog =
                 err "E0410" d.dloc "type %s holds a resource, so it is one: declare it `resource type %s`" k k
             end) prog.decls;
         (* what `catch_all` names has a declaration, for whatever walks a type *)
-        Hashtbl.replace prog.decls (abort_prefix ^ "*")
-          { dname = abort_prefix ^ "*"; dparams = []; dbody = DStruct []; dexport = false; dopen = false; dloc = noloc; dmodule = "core" };
+        Hashtbl.replace prog.decls (abort_prefix ^ "any")
+          { dname = abort_prefix ^ "any"; dparams = []; dbody = DStruct []; dexport = false; dopen = false; dloc = noloc; dmodule = "core" };
         let env = { tb; decls = prog.decls; rt = Typecheck.rtab_of_prog prog; fns = prog.fns; need_flag = Hashtbl.create 8;
                     need_state = Hashtbl.create 8; state_ix = Hashtbl.create 8;
                     derived = Hashtbl.create 8; new_fns = []; instances = Hashtbl.create 8; touched = false } in

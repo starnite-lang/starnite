@@ -857,12 +857,19 @@ let release_fn name before drops =
     Printf.sprintf "static void %s(void* p) { if (--stn_release_left < 0) { stn_release_defer(p, %s); return; } %s stn_free(p); }\n" name name before
   else Printf.sprintf "static void %s(void* p) { if (stn_release_enter(p, %s)) return; %s %s stn_free(p); stn_release_leave(); }\n" name name before drops
 
+let abort_bit = 0x40000000
+
+(* a try that was written catches the failures of what it tries, and not what an arm of a handle
+   around it hands that handle (section 7.4): only the try a handle or a with is made of takes those *)
+let takes_aborts (err_t : ty) = match repr err_t with TErr es -> List.exists is_abort es | t -> is_abort t
+
 let err_id st t =
   let key = mangle t in
   match Hashtbl.find_opt st.errtypes key with
   | Some (id, _) -> id
   | None ->
-      let id = Hashtbl.length st.errtypes + 1 in
+      (* what an arm of a handle hands its handle has a bit of its own: a try between the two lets it by *)
+      let id = (Hashtbl.length st.errtypes + 1) lor (if is_abort t then abort_bit else 0) in
       Hashtbl.replace st.errtypes key (id, t);
       let c = cty st t in
       pr st.protos "typedef struct { StnErrBox base; %s value; } errbox_%s;\nstatic StnError errmake_%s(%s v);\n" c key key c;
@@ -3206,6 +3213,15 @@ and conv fc (e : texpr) (a : texpr) target : r =
       { c = Printf.sprintf "((uint32_t)%s)" av; owned = false }
   | _ -> { c = Printf.sprintf "((%s)%s)" (ct fc target) av; owned = false }
 
+and pass_aborts fc err_t ev =
+  if !effects_declared && not (takes_aborts err_t) then begin
+    line fc "if (__builtin_expect((%s.type_id & %du) != 0, 0)) {" ev abort_bit;
+    fc.ind <- fc.ind + 1;
+    propagate fc ev;
+    fc.ind <- fc.ind - 1;
+    line fc "}"
+  end
+
 and try_ fc t (a : texpr) : r =
   let st = fc.st in
   let res = fresh st "_r" and ev = fresh st "_te" and lbl = fresh st "try_fail" and done_ = fresh st "try_done" in
@@ -3225,6 +3241,7 @@ and try_ fc t (a : texpr) : r =
   fc.ind <- fc.ind - 1;
   line fc "}";
   line fc "%s:;" lbl;
+  pass_aborts fc err_t ev;
   line fc "{";
   fc.ind <- fc.ind + 1;
   let payload =
@@ -3492,6 +3509,7 @@ and match_try ?tail fc t rty (a : texpr) (ok_arm : tarm) (err_arm : tarm) : r =
   fc.ind <- fc.ind - 1;
   line fc "}";
   line fc "%s:;" lbl;
+  pass_aborts fc err_t ev;
   line fc "{";
   fc.ind <- fc.ind + 1;
   let payload =

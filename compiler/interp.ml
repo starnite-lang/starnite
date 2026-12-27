@@ -809,6 +809,8 @@ and eval env (te : texpr) : value =
       | v -> VVariant (0, [| v |])
       | exception Failed (t, v) ->
           let ety = match repr (tsub env te.ty) with TNamed ("Result", [ _; e ]) -> e | _ -> t in
+          (* what an arm hands its handle goes by a try that was written (section 7.4) *)
+          if is_abort t && not (match repr ety with TErr es -> List.exists is_abort es | e -> is_abort e) then raise (Failed (t, v));
           let v = match repr ety with TErr _ -> VErr (t, v) | _ -> v in
           VVariant (1, [| v |]))
   | XConv a -> convert env (tsub env a.ty) (tsub env te.ty) (eval env a) te.l
@@ -978,6 +980,7 @@ and exec_ env (s : tstmt) : unit =
   | SAssertFails (t, e) -> (
       match eval env e with
       | _ -> raise (Assert_failed ("expected a failure with " ^ show_ty t ^ ", but the expression succeeded", s.sl))
+      | exception (Failed (t', _) as e) when is_abort t' -> raise e
       | exception Failed (t', _) when ty_equal (tsub env t) t' -> ()
       | exception Failed (t', v) ->
           raise (Assert_failed (Printf.sprintf "expected a failure with %s, got %s: %s" (show_ty t) (show_ty t') (show_value env t' v), s.sl)))

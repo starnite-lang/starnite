@@ -47,12 +47,17 @@ and tvar = Unbound of int | Link of ty
    too, !io.fs.
 
    The value an operation's arm gives its handle when it does not resume is carried as an error of
-   a type made for that handle, named HandleAbort@place. *)
+   a type made for that handle. Its name starts with a digit, as no name of a program does. *)
 let is_state_name n = n <> "" && n.[0] = '\''
 let state_arrow = "'->"
 let is_marker_name n = n <> "" && n.[0] = '!'
-let abort_prefix = "HandleAbort@"
+let abort_prefix = "0Abort_"
 let is_abort_name n = String.length n > String.length abort_prefix && String.sub n 0 (String.length abort_prefix) = abort_prefix
+
+let is_marker t = match t with TNamed (n, _) -> is_marker_name n | _ -> false
+let is_abort t = match t with TNamed (n, _) -> is_abort_name n | _ -> false
+(* whether a program declares an effect: its functions then have parameters for the handlers *)
+let effects_declared = ref false
 
 let no_eff = { errs = []; io = false; poly = false }
 let poly_eff = { errs = []; io = false; poly = true }
@@ -125,6 +130,7 @@ let rec show_ty t =
           "Iter[" ^ show_ty t ^ "] ! " ^ String.concat " | " (List.map (fun e -> match repr e with TNamed ("#io", []) -> "io" | _ -> show_ty e) es)
       | _ -> "Iter[" ^ show_ty t ^ "]")
   | TNamed (n, [ a; b ]) when n = state_arrow -> show_ty a ^ " -> " ^ show_ty b
+  | TNamed (n, _) when is_abort_name n -> "the value an arm hands its handle"
   | TNamed (n, []) when is_state_name n || is_marker_name n -> String.sub n 1 (String.length n - 1)
   | TNamed (n, ts) when is_marker_name n -> String.sub n 1 (String.length n - 1) ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"
   | TNamed (n, []) -> n
