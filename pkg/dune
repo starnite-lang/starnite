@@ -1,0 +1,7 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; The package manager's own code (section 3.8), which needs nothing of the compiler: versions,
+; manifests, the lock file, archives, the registry's files and version resolution.
+(library
+ (name stnpkg)
+ (libraries unix)
+ (flags (:standard -w +a-4-9-26-27-32..42-44-45-69-70 -warn-error -a)))

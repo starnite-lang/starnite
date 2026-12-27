@@ -1,0 +1,661 @@
+(* SPDX-License-Identifier: GPL-3.0-or-later *)
+(* Packages in a build (section 3.8): the lock file of a manifest, where the source of each
+   locked package is, what an import that names a package leads to, and the checks a build
+   makes of its dependencies. The files, versions and resolution themselves are in pkg/. *)
+
+open Stnpkg
+
+let locked = ref false
+let offline = ref false
+let quiet = ref false
+
+let note fmt = Printf.ksprintf (fun m -> if not !quiet then prerr_endline m) fmt
+
+let warn ?(notes = []) code fmt =
+  Printf.ksprintf (fun msg -> prerr_string (Diag.to_text { Diag.code; msg; file = ""; line = 0; notes; help = None })) fmt
+
+(* ---------- who and when ---------- *)
+
+(* the name an approval or an upload is recorded under: --as, or the version-control identity *)
+let as_name : string option ref = ref None
+
+let who () : string =
+  match !as_name with
+  | Some n -> n
+  | None -> (
+      match Fsutil.capture [ "git"; "config"; "user.name" ] with
+      | 0, out when String.trim out <> "" -> String.trim out
+      | _ -> (match Sys.getenv_opt "USER" with Some u when u <> "" -> u | _ -> "unknown"))
+
+(* today, or the day SOURCE_DATE_EPOCH names, so that a build that sets it writes the same files *)
+let today () : string =
+  let t = match Option.bind (Sys.getenv_opt "SOURCE_DATE_EPOCH") float_of_string_opt with Some t -> t | None -> Unix.time () in
+  let tm = Unix.gmtime t in
+  Printf.sprintf "%04d-%02d-%02d" (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
+
+(* ---------- registries ---------- *)
+
+let config_registries : (string * string) list Lazy.t =
+  lazy
+    (let file =
+       match Sys.getenv_opt "STARNITE_CONFIG" with
+       | Some f when f <> "" -> Some f
+       | _ -> (
+           match Sys.getenv_opt "XDG_CONFIG_HOME", Sys.getenv_opt "HOME" with
+           | Some d, _ when d <> "" -> Some (Filename.concat d "starnite/config.toml")
+           | _, Some h when h <> "" -> Some (Filename.concat h ".config/starnite/config.toml")
+           | _ -> None) in
+     match file with
+     | Some f when Sys.file_exists f -> (
+         match Toml.parse (Fsutil.read_file f) with
+         | t -> (match Toml.get t "registries" with
+             | Some (Toml.Table r) -> List.filter_map (fun (k, v, _) -> match v with Toml.String s -> Some (k, s) | _ -> None) r
+             | _ -> [])
+         | exception Toml.Error (line, m) -> Diag.fail ~file:f ~line "E1100" "%s" m)
+     | _ -> [])
+
+(* Where the registry of a name is: the manifest's [registries], then STARNITE_REGISTRY for the
+   default one, then the user's configuration. The default registry of the specification is
+   starnite.dev, which is not there to be read yet, so a default has to be named. *)
+let registry_location (m : Manifest.t) (name : string) : string =
+  let relative_to dir loc = if Filename.is_relative loc && not (String.contains loc ':') then Filename.concat dir loc else loc in
+  match List.assoc_opt name m.registries with
+  | Some loc -> relative_to m.dir loc
+  | None -> (
+      match (if name = "default" then Sys.getenv_opt "STARNITE_REGISTRY" else None) with
+      | Some loc when loc <> "" -> loc
+      | _ -> (
+          match List.assoc_opt name (Lazy.force config_registries) with
+          | Some loc -> loc
+          | None ->
+              Diag.fail "E1115" "no registry is known by the name '%s'" name
+                ~help:(Printf.sprintf "name its directory under [registries] in starnite.toml: %s = \"path/to/registry\"%s" name
+                         (if name = "default" then ", or in STARNITE_REGISTRY" else ""))))
+
+let open_registries : (string, Registry.t) Hashtbl.t = Hashtbl.create 4
+
+let registry (m : Manifest.t) (name : string) : Registry.t =
+  let loc = registry_location m name in
+  match Hashtbl.find_opt open_registries loc with
+  | Some r -> r
+  | None -> let r = Registry.open_ ~name loc in Hashtbl.replace open_registries loc r; r
+
+(* ---------- paths ---------- *)
+
+let split_path p = List.filter (fun s -> s <> "" && s <> ".") (String.split_on_char '/' p)
+
+(* [target] as written from [from]; both are absolute *)
+let relative_path ~(from : string) (target : string) : string =
+  let rec strip a b = match a, b with x :: a', y :: b' when x = y -> strip a' b' | _ -> (a, b) in
+  let up, down = strip (split_path from) (split_path target) in
+  match List.map (fun _ -> "..") up @ down with [] -> "." | l -> String.concat "/" l
+
+let absolute dir p = if Filename.is_relative p then Filename.concat dir p else p
+
+(* ---------- the provider of a resolution ---------- *)
+
+let read_dep_manifest ~what dir : Manifest.t =
+  let file = Filename.concat dir Manifest.file_name in
+  if not (Sys.file_exists file) then Diag.fail "E1107" "%s has no %s" what Manifest.file_name;
+  let m = Manifest.read file in
+  (match m.grants with
+   | Some (_, line) -> Diag.fail ~file ~line "E1120" "[grants] is for the manifest of an application; '%s' is used as a library here" m.name
+   | None -> ());
+  m
+
+let provider (root : Manifest.t) : Resolve.provider =
+  { Resolve.versions = (fun reg name -> Registry.versions (registry root reg) name);
+    local = (fun src ~base name ->
+        match src with
+        | Manifest.Path p ->
+            if base = "" then Diag.fail "E1107" "a package of a registry requires %s by a path" name;
+            let dir = Fsutil.canonical (absolute base p) in
+            if not (Fsutil.is_dir dir) then Diag.fail "E1107" "the dependency '%s' is at %s, which is not a directory" name (absolute base p);
+            { Resolve.lmanifest = read_dep_manifest ~what:(Printf.sprintf "the dependency '%s' at %s" name dir) dir; ldir = dir; lchecksum = "" }
+        | Manifest.Git (url, rev) ->
+            let dir = Fsutil.canonical (Store.git_checkout ~offline:!offline url rev) in
+            let m = read_dep_manifest ~what:(Printf.sprintf "the commit %s of %s" rev url) dir in
+            { Resolve.lmanifest = m; ldir = dir; lchecksum = snd (Store.pack_tree dir) }
+        | Manifest.Registry _ -> assert false) }
+
+(* ---------- a workspace: the locked packages and where each one is ---------- *)
+
+type located = { entry : Lockfile.entry; dir : string; manifest : Manifest.t option }
+
+type workspace = {
+  root : Manifest.t;
+  root_dir : string;                          (* canonical *)
+  lock : Lockfile.t;
+  pkgs : (string, located) Hashtbl.t;         (* by name: one version of a name in a build, for now *)
+}
+
+let vendor_dir (root : Manifest.t) = Filename.concat root.dir "vendor"
+let vendored (root : Manifest.t) (e : Lockfile.entry) = Filename.concat (vendor_dir root) (Printf.sprintf "%s-%s" e.name (Semver.to_string e.version))
+
+let lock_path (root : Manifest.t) = Filename.concat root.dir Lockfile.file_name
+
+(* the directory the source of a locked package is in, fetched when it has to be *)
+let locate (root : Manifest.t) (e : Lockfile.entry) : string =
+  let what = Printf.sprintf "%s %s" e.name (Semver.to_string e.version) in
+  match e.source with
+  | Manifest.Path p -> Fsutil.canonical (absolute root.dir p)
+  | _ when Fsutil.is_dir (vendor_dir root) ->
+      (* with vendor/ a build reads only that (section 3.8.3) *)
+      let d = vendored root e in
+      if not (Fsutil.is_dir d) then Diag.fail "E1106" "%s is not in vendor/" what ~help:"run `starnite vendor` to copy it there, or remove vendor/";
+      Fsutil.canonical d
+  | Manifest.Registry reg ->
+      let dir = Store.src_dir e.name e.version e.checksum in
+      Fsutil.canonical (if Sys.file_exists dir then dir else Store.fetch ~offline:!offline (registry root reg) e.name e.version e.checksum)
+  | Manifest.Git (url, rev) ->
+      let fresh = not (Sys.file_exists (Store.git_dir url rev)) in
+      let dir = Store.git_checkout ~offline:!offline url rev in
+      if fresh && snd (Store.pack_tree dir) <> e.checksum then begin
+        Fsutil.rm_rf dir;
+        Diag.fail "E1104" "the commit %s of %s does not match the checksum of %s in starnite.lock" rev url what
+      end;
+      Fsutil.canonical dir
+
+let workspace (root : Manifest.t) (lock : Lockfile.t) : workspace =
+  let pkgs = Hashtbl.create 16 in
+  List.iter (fun (e : Lockfile.entry) ->
+      (match Hashtbl.find_opt pkgs e.name with
+       | Some (o : located) ->
+           (* the resolver and the lock keep two major versions apart; the checker, which names a
+              module by its path, cannot yet (section 3.8.2, rule 2, and E1101) *)
+           raise (Syntax.Unsupported (Printf.sprintf "two versions of the package %s in one build: %s and %s" e.name
+                                        (Semver.to_string o.entry.version) (Semver.to_string e.version), Syntax.noloc))
+       | None -> ());
+      let dir = locate root e in
+      let manifest = match e.source with Manifest.Registry _ -> None | _ -> Some (Manifest.read (Filename.concat dir Manifest.file_name)) in
+      Hashtbl.replace pkgs e.name { entry = e; dir; manifest }) lock.packages;
+  { root; root_dir = Fsutil.canonical root.dir; lock; pkgs }
+
+(* ---------- imports (sections 3.5 and 3.8.1) ---------- *)
+
+let module_file dir (name : string) (rest : string list) =
+  Filename.concat dir (match rest with [] -> name ^ ".stn" | _ -> String.concat "/" rest ^ ".stn")
+
+(* Inside a package, `import json.value` is value.stn of the dependency json, `import json` is
+   its json.stn, and a module of the package itself is named the same way, by the package's
+   name. The root package may also import a file next to the one being compiled, as a program
+   without a manifest does; a dependency may not, since "next to" is not its own directory. *)
+let install_imports ?(strict = false) ?entry_dir (ws : workspace) ~(with_dev : bool) =
+  let by_dir = Hashtbl.fold (fun _ (l : located) acc -> (l.dir ^ "/", l) :: acc) ws.pkgs [] in
+  (* the longest directory first, so that a package kept inside another is found as itself *)
+  let by_dir = List.sort (fun (a, _) (b, _) -> compare (String.length b) (String.length a)) by_dir in
+  let seen_files : (string, string) Hashtbl.t = Hashtbl.create 32 in
+  let dirs_seen : (string, located option) Hashtbl.t = Hashtbl.create 32 in
+  let package_of (file : string) : located option =
+    let d = Filename.dirname file in
+    match Hashtbl.find_opt dirs_seen d with
+    | Some r -> r
+    | None ->
+        let c = Fsutil.canonical d ^ "/" in
+        let r = List.find_map (fun (pd, l) -> if String.length c >= String.length pd && String.sub c 0 (String.length pd) = pd then Some l else None) by_dir in
+        Hashtbl.replace dirs_seen d r;
+        r in
+  let dev_names = List.map (fun (d : Manifest.dep) -> d.name) ws.root.dev_deps in
+  let root_deps = List.map (fun (d : Manifest.dep) -> d.name) ws.root.deps @ (if with_dev then dev_names else []) in
+  let dep_dir name = match Hashtbl.find_opt ws.pkgs name with
+    | Some l -> l.dir
+    | None -> Diag.fail "E1103" "%s is not in starnite.lock" name ~help:"run `starnite update`" in
+  let found path file =
+    let key = String.concat "." path in
+    let canon = Fsutil.canonical file in
+    (match Hashtbl.find_opt seen_files canon with
+     | Some other when other <> key ->
+         fun l -> raise (Syntax.Error ("E0101", l, Printf.sprintf "'%s' and '%s' are the same file, %s; import it by one name, so that it is one module" other key file))
+     | _ -> Hashtbl.replace seen_files canon key; fun _ -> ());
+  in
+  Loader.package_import := (fun ~from path l ->
+      match path with
+      | [] -> None
+      | first :: rest -> (
+          let err fmt = Printf.ksprintf (fun m -> raise (Syntax.Error ("E0101", l, m))) fmt in
+          match package_of from with
+          | Some p ->
+              (* a module of a dependency: its own package, or one that package depends on *)
+              let own = p.entry.name in
+              if first = own then (let f = module_file p.dir own rest in found path f l; Some f)
+              else if List.mem_assoc first p.entry.deps then (let f = module_file (dep_dir first) first rest in found path f l; Some f)
+              else err "'%s' is neither a module of %s (written %s.%s) nor a package it depends on" first own own first
+          | None ->
+              if first = ws.root.name && (rest <> [] || strict) then (let f = module_file ws.root_dir first rest in found path f l; Some f)
+              else if List.mem first root_deps then (let f = module_file (dep_dir first) first rest in found path f l; Some f)
+              else if List.mem first dev_names then err "'%s' is a dev-dependency: only tests and benchmarks can import it" first
+              (* a package that is being published is checked as the dependency it will be *)
+              else if strict then err "'%s' is neither a module of %s (written %s.%s) nor a package it depends on" first ws.root.name ws.root.name first
+              else begin
+                (* looked up next to the program, by the loader; noted here so that the same
+                   file under the package's name is seen to be the same module *)
+                (match entry_dir with Some d -> found path (Filename.concat d (String.concat "/" path ^ ".stn")) l | None -> ());
+                None
+              end))
+
+(* ---------- what a package exports and can do ---------- *)
+
+(* the modules of the package in [dir], as import paths: every source file except the ones that
+   are programs of their own (tests, benchmarks, examples) *)
+let modules_of ~(name : string) (dir : string) : string list list =
+  let ident s = s <> "" && String.for_all (fun c -> (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_') s in
+  let files = Fsutil.walk dir ~keep:(fun rel ~dir ->
+      if dir then Store.packaged rel ~dir && not (List.mem rel [ "tests"; "bench"; "examples" ]) && ident (Filename.basename rel)
+      else Filename.extension rel = ".stn" && ident (Filename.remove_extension (Filename.basename rel))) in
+  List.map (fun (rel, _) ->
+      let parts = String.split_on_char '/' (Filename.remove_extension rel) in
+      if parts = [ name ] then [ name ] else name :: parts) files
+
+let load_prelude () =
+  Parser.allow_bodiless := true;
+  let p = Parser.parse_file "<prelude>" Runtime_src.prelude in
+  Parser.allow_bodiless := false;
+  p
+
+(* Check every module of a package together, as a program whose only file imports them all. The
+   file is not written anywhere: it is the place the imports are looked up from. *)
+let check_package ~(name : string) (dir : string) : Types.tprog * (string * Syntax.file) list =
+  let mods = modules_of ~name dir in
+  let src = String.concat "" (List.mapi (fun i p -> Printf.sprintf "import %s as m%d\n" (String.concat "." p) i) mods) in
+  let entry = Filename.concat dir "package__.stn" in
+  let user = Parser.parse_file entry src in
+  let imported = Loader.load ~entry user in
+  (Typecheck.check_program (load_prelude ()) imported user, imported)
+
+let in_package (name : string) (m : string) =
+  m = name || (String.length m > String.length name && String.sub m 0 (String.length name + 1) = name ^ ".")
+
+let fn_effects (sg : Types.fsig) : string list = if sg.seff.io then [ "io" ] else []
+
+(* the capability summary of the package [name] in a checked program (section 3.8.4) *)
+let caps_of (prog : Types.tprog) (name : string) : Caps.t =
+  let fns = Hashtbl.fold (fun _ (f : Types.tfn) acc ->
+      let sg = f.fsig in
+      if sg.sexport && in_package name sg.smodule && fn_effects sg <> [] then (sg.smodule ^ "." ^ sg.sdisplay, fn_effects sg) :: acc else acc) prog.fns [] in
+  (* trusted functions and linked libraries arrive with `trusted fn` and `extern` (milestone 4) *)
+  Caps.normal { Caps.fns; trusted = []; links = [] }
+
+let show_mode = function Syntax.MMut -> "mut " | Syntax.MTake -> "take " | Syntax.MBorrow -> ""
+
+let show_sig (sg : Types.fsig) : string =
+  let generics = match sg.stparams with
+    | [] -> ""
+    | ps -> "[" ^ String.concat ", " (List.map (fun (n, bounds) ->
+        n ^ (match bounds with [] -> "" | bs -> ": " ^ String.concat " + " (List.map (fun (t, args) -> Types.show_ty (Types.TNamed (t, args))) bs))) ps) ^ "]" in
+  let params = List.map (fun (m, n, t, default) -> show_mode m ^ n ^ ": " ^ Types.show_ty t ^ (if default <> None then " = _" else "")) sg.sparams in
+  let effects = List.sort compare ((if sg.seff.io then [ "io" ] else []) @ List.map Types.show_ty sg.seff.errs) in
+  Printf.sprintf "%s%s(%s) -> %s%s%s" (String.concat "" (List.map (fun m -> m ^ " ") sg.smods)) generics (String.concat ", " params)
+    ((match sg.slend with Some true -> "lend mut " | Some false -> "lend " | None -> "") ^ Types.show_ty sg.sret)
+    (if effects = [] then "" else " ! " ^ String.concat ", " effects)
+    (if sg.seff.poly then " ! _" else "")
+
+(* The exported items of a package, one line each: kind, name, signature. Two versions are
+   compared line by line for the semantic-versioning check (section 3.8.5). *)
+let api_of (prog : Types.tprog) (imported : (string * Syntax.file) list) (name : string) : string =
+  let lines = ref [] in
+  let add kind n s = lines := Printf.sprintf "%s\t%s\t%s" kind n s :: !lines in
+  Hashtbl.iter (fun _ (f : Types.tfn) ->
+      let sg = f.fsig in
+      if sg.sexport && in_package name sg.smodule then add "fn" (sg.smodule ^ "." ^ sg.sdisplay) (show_sig sg)) prog.fns;
+  let fields fs = String.concat ", " (List.map (fun (f : Types.field_info) -> f.fname_ ^ ": " ^ Types.show_ty f.fty) fs) in
+  Hashtbl.iter (fun key (d : Types.tdecl) ->
+      if d.dexport && in_package name d.dmodule then begin
+        let generics = if d.dparams = [] then "" else "[" ^ String.concat ", " d.dparams ^ "]" in
+        match d.dbody with
+        | Types.DStruct fs -> add "type" key (Printf.sprintf "struct%s { %s }" generics (fields fs))
+        | Types.DData vs ->
+            add "type" key (Printf.sprintf "data%s%s" generics (if d.dopen then " open" else ""));
+            List.iter (fun (v : Types.variant_info) -> add "variant" (key ^ "." ^ v.vname_) ("(" ^ fields v.vfields ^ ")")) vs
+        | Types.DAlias t -> add "type" key ("alias" ^ generics ^ " = " ^ Types.show_ty t)
+        | Types.DBuiltin -> add "type" key "builtin"
+      end) prog.decls;
+  Hashtbl.iter (fun key (t : Types.trait_info) ->
+      if t.trexport && in_package name t.trmodule then begin
+        add "trait" key (if t.trparams = [] then "" else "[" ^ String.concat ", " t.trparams ^ "]");
+        List.iter (fun (m, sg) -> add "method" (key ^ "." ^ m) (show_sig sg)) t.trmethods_
+      end) prog.traits;
+  List.iter (fun (m, (f : Syntax.file)) ->
+      if in_package name m then
+        List.iter (function Syntax.IConst (n, true, _, _, _) -> add "const" (m ^ "." ^ n) "" | _ -> ()) f.items) imported;
+  String.concat "" (List.map (fun l -> l ^ "\n") (List.sort_uniq compare !lines))
+
+(* What the new version breaks of the old one's interface: each line is a reason a major version
+   is needed (E1112). *)
+let breaking_changes ~(old : string) (now : string) : string list =
+  let parse s = List.filter_map (fun l -> match String.split_on_char '\t' l with [ k; n; sg ] -> Some (k, n, sg) | _ -> None) (String.split_on_char '\n' s) in
+  let o = parse old and n = parse now in
+  let has l (k, nm) = List.exists (fun (k', n', _) -> k = k' && nm = n') l in
+  let removed_or_changed = List.filter_map (fun (k, nm, sg) ->
+      if List.mem (k, nm, sg) n then None
+      else if has n (k, nm) then
+        let now_sg = match List.find_opt (fun (k', n', _) -> k = k' && nm = n') n with Some (_, _, s) -> s | None -> "" in
+        (* a data type that becomes open, or stops being open, changes what a match must cover *)
+        Some (Printf.sprintf "the %s %s changes: was `%s`, now `%s`" (if k = "fn" || k = "method" then "signature of" else k) nm sg now_sg)
+      else Some (Printf.sprintf "the exported %s %s is removed" k nm)) o in
+  (* a new variant of a data type that is not open breaks every match over it (section 5.5) *)
+  let new_variants = List.filter_map (fun (k, nm, _) ->
+      if k <> "variant" || has o (k, nm) then None
+      else
+        let ty = match String.rindex_opt nm '.' with Some i -> String.sub nm 0 i | None -> nm in
+        match List.find_opt (fun (k', n', _) -> k' = "type" && n' = ty) o with
+        | Some (_, _, sg) when not (String.length sg >= 5 && String.sub sg (String.length sg - 5) 5 = " open") ->
+            Some (Printf.sprintf "the data type %s, which is not open, gains the variant %s" ty (String.sub nm (String.length ty + 1) (String.length nm - String.length ty - 1)))
+        | _ -> None) n in
+  removed_or_changed @ new_variants
+
+(* ---------- which functions of its dependencies a build reaches ---------- *)
+
+(* The functions of other packages that the functions of [name] call, directly or through other
+   functions, each with the chain of calls that gets there (section 3.8.4: "used by"). *)
+let reached_from (prog : Types.tprog) ~(is_root : string -> bool) : (string, string list) Hashtbl.t =
+  let reached : (string, string list) Hashtbl.t = Hashtbl.create 64 in   (* unique name -> chain, innermost first *)
+  let label u = match Hashtbl.find_opt prog.fns u with Some f -> f.fsig.smodule ^ "." ^ f.fsig.sdisplay | None -> u in
+  let rec visit chain u =
+    if not (Hashtbl.mem reached u) then begin
+      let chain = label u :: chain in
+      Hashtbl.replace reached u chain;
+      match Hashtbl.find_opt prog.fns u with
+      | Some f -> calls chain f.fbody
+      | None -> ()
+    end
+  and calls chain (body : Types.texpr) =
+    Cgen.walk_texpr (fun (x : Types.texpr) -> match x.e with
+        | Types.XCall (Types.CFn (u, _), _, _) | Types.XFnRef (u, _) -> visit chain u
+        | _ -> ()) (fun _ -> ()) body in
+  Hashtbl.iter (fun u (f : Types.tfn) -> if is_root f.fsig.smodule then visit [] u) prog.fns;
+  List.iter (fun (_, body, _, _, _) -> calls [ "a test" ] body) prog.tests;
+  (* by the name a summary uses *)
+  let by_label = Hashtbl.create 64 in
+  Hashtbl.iter (fun u chain -> Hashtbl.replace by_label (label u) (List.rev chain)) reached;
+  by_label
+
+(* ---------- the lock of a manifest ---------- *)
+
+type mode = Keep | Update of string list option
+
+let entry_text (e : Lockfile.entry) = Printf.sprintf "%s %s" e.name (Semver.to_string e.version)
+
+(* is the lock still the lock of this manifest? Then nothing needs to be resolved or read *)
+let lock_is_current (root : Manifest.t) (lock : Lockfile.t) : bool =
+  lock.fingerprint = Manifest.fingerprint root
+  && List.for_all (fun (e : Lockfile.entry) ->
+      match e.source with
+      | Manifest.Path p -> (
+          let file = Filename.concat (absolute root.dir p) Manifest.file_name in
+          match Manifest.read file with
+          | m -> Manifest.fingerprint m = e.manifest && Semver.equal m.version e.version
+          | exception Diag.Error _ -> false)
+      | _ -> true) lock.packages
+
+(* this hook is given the checked root program when a capability check needs to know what the
+   build reaches; set by `relock`'s callers that can provide one *)
+let policy_check (root : Manifest.t) (n : Resolve.node) ~(exempt : bool) =
+  let p = root.policy in
+  if (not exempt) && n.registry <> "" && (p.min_coverage <> None || p.min_mutation <> None || p.effect_coverage) then begin
+    let meta = Registry.meta (registry root n.registry) n.name n.version in
+    let what = Printf.sprintf "%s %s" n.name (Semver.to_string n.version) in
+    let pct key label bar =
+      match bar with
+      | None -> ()
+      | Some need -> (
+          match Option.bind (List.assoc_opt key meta) int_of_string_opt with
+          | Some have when have >= need -> ()
+          | Some have -> Diag.fail "E1113" "%s is below the [policy] bar: %s is %d%%, and the bar is %d%%" what label have need
+                           ~help:(Printf.sprintf "to take it anyway, write %s = { version = \"...\", policy = \"exempt\" }" n.name)
+          | None -> Diag.fail "E1113" "%s is below the [policy] bar: the registry has recorded no %s for it, and the bar is %d%%" what label need
+                      ~help:(Printf.sprintf "to take it anyway, write %s = { version = \"...\", policy = \"exempt\" }" n.name)) in
+    pct "coverage" "line coverage" p.min_coverage;
+    pct "mutation" "mutation score" p.min_mutation;
+    if p.effect_coverage && List.assoc_opt "effect-coverage" meta <> Some "true" then
+      Diag.fail "E1113" "%s is below the [policy] bar: not every effect of it is reached by a test" what
+        ~help:(Printf.sprintf "to take it anyway, write %s = { version = \"...\", policy = \"exempt\" }" n.name)
+  end
+
+(* the summary of a git dependency, worked out from its source with its own dependencies in place *)
+let summarize_hook : (Manifest.t -> Lockfile.t -> string -> string -> Caps.t) ref = ref (fun _ _ _ _ -> Caps.empty)
+
+(* what the root program reaches, for the capability check: None when it cannot be worked out *)
+let reach_hook : (Manifest.t -> Lockfile.t -> (string, string list) Hashtbl.t option) ref = ref (fun _ _ -> None)
+
+type relocked = { lock : Lockfile.t; result : Resolve.result; changed : bool; moved : (Lockfile.entry option * Lockfile.entry) list }
+
+(* Resolve the manifest and bring starnite.lock up to date: what the lock has stays where it is
+   unless [mode] moves it. A package that moves, or a new one that the manifest does not itself
+   name, may not bring more capabilities than the lock records (E1110) unless [accept]. *)
+let relock ?(write = true) (root : Manifest.t) ~(mode : mode) ~(accept : bool) : relocked =
+  let old = Lockfile.read (lock_path root) in
+  let old_entries = match old with Some l -> l.packages | None -> [] in
+  let p = provider root in
+  let floors0 = List.map (fun (e : Lockfile.entry) -> (e.name, e.version)) old_entries in
+  let result =
+    match mode with
+    | Keep -> Resolve.resolve p ~root ~floors:floors0
+    | Update which ->
+        (match which with
+         | Some names -> List.iter (fun n -> if not (List.exists (fun (e : Lockfile.entry) -> e.name = n) old_entries) && not (List.exists (fun (d : Manifest.dep) -> d.name = n) (root.deps @ root.dev_deps)) then
+                                       Diag.fail "E1103" "%s is not a package of this build" n) names
+         | None -> ());
+        let wanted (n : Resolve.node) = match which with None -> true | Some names -> List.mem n.name names in
+        (* raise the floors to the newest versions, and again while that brings in packages that can move *)
+        let rec go floors round =
+          let r = Resolve.resolve p ~root ~floors in
+          let raised = List.filter_map (fun (n : Resolve.node) ->
+              if not (wanted n) then None
+              else let v = Resolve.newest p r n in if Semver.equal v n.version then None else Some (n.name, v)) r.nodes in
+          if raised = [] || round >= 20 then r
+          else go (raised @ List.filter (fun (n, v) -> not (List.exists (fun (n', v') -> n = n' && Semver.compat v = Semver.compat v') raised)) floors) (round + 1) in
+        go floors0 0 in
+  let direct = List.map (fun (d : Manifest.dep) -> d.name) (root.deps @ root.dev_deps) in
+  let exempt name = List.exists (fun (d : Manifest.dep) -> d.name = name && d.policy_exempt) (root.deps @ root.dev_deps) in
+  let reach = lazy (match old with Some l -> !reach_hook root l | None -> None) in
+  let stamp = Printf.sprintf " (accepted by %s on %s)" (who ()) (today ()) in
+  let moved = ref [] in
+  let base_of (n : Resolve.node) : Lockfile.entry =
+    let source = match n.source, n.dir with
+      | Manifest.Path _, Some dir -> Manifest.Path (relative_path ~from:(Fsutil.canonical root.dir) dir)
+      | s, _ -> s in
+    { Lockfile.name = n.name; version = n.version; source; checksum = n.checksum; deps = n.deps; dev = n.dev;
+      caps = Caps.empty; accepted = []; manifest = (match n.manifest, source with Some m, Manifest.Path _ -> Manifest.fingerprint m | _ -> "") } in
+  (* every package with no summary yet: what the summary of a git dependency is worked out in,
+     since it needs its own dependencies in place *)
+  let draft = lazy { Lockfile.fingerprint = ""; packages = List.map base_of result.nodes } in
+  let entry_of (n : Resolve.node) : Lockfile.entry =
+    let base = base_of n in
+    let source = base.source in
+    let same (e : Lockfile.entry) = e.name = n.name && Semver.equal e.version n.version && e.checksum = n.checksum && Manifest.source_text e.source = Manifest.source_text source in
+    match List.find_opt same old_entries with
+    | Some e -> { base with caps = e.caps; accepted = e.accepted }
+    | None ->
+        let caps = match source with
+          | Manifest.Registry reg -> Registry.caps (registry root reg) n.name n.version
+          | Manifest.Git _ -> !summarize_hook root (Lazy.force draft) n.name (Option.get n.dir)
+          (* the source of a path dependency is the user's own, and changes under them *)
+          | Manifest.Path _ -> Caps.empty in
+        policy_check root n ~exempt:(exempt n.name);
+        (* the version it takes the place of: the one of its class, or, when the manifest moved
+           it across a breaking version, the one that is no longer in the build *)
+        let before =
+          match List.find_opt (fun (e : Lockfile.entry) -> e.name = n.name && Semver.compat e.version = Semver.compat n.version) old_entries with
+          | Some e -> Some e
+          | None ->
+              List.find_opt (fun (e : Lockfile.entry) ->
+                  e.name = n.name && not (List.exists (fun (m : Resolve.node) -> m.name = e.name && Semver.compat m.version = Semver.compat e.version) result.nodes)) old_entries in
+        moved := (before, { base with caps }) :: !moved;
+        let label = entry_text base in
+        let lines, header =
+          match before with
+          | Some o ->
+              let all = Caps.widenings ~old:o.caps caps in
+              let lines =
+                if all = [] then []
+                else
+                  (* only what the build reaches counts, when that can be known *)
+                  match Lazy.force reach with
+                  | None -> List.map (fun l -> (l, None)) all
+                  | Some reached ->
+                      List.filter_map (fun l ->
+                          match String.split_on_char ' ' l with
+                          | f :: "gains" :: "effect" :: _ -> (match Hashtbl.find_opt reached f with Some chain -> Some (l, Some chain) | None -> None)
+                          | _ -> Some (n.name ^ " " ^ l, None)) all in
+              List.iter (fun l -> note "note: %s %s" label l) (Caps.narrowings ~old:o.caps caps);
+              (lines, Printf.sprintf "%s can do more than %s" label (entry_text o))
+          | None ->
+              (* a package nobody asked for by name, which arrives able to do things *)
+              if old = None || List.mem n.name direct || Caps.is_pure caps then ([], "")
+              else ([ (Printf.sprintf "%s %s" n.name (Caps.describe caps), None) ], Printf.sprintf "%s is new to the build, and is not pure" label) in
+        if lines <> [] && not accept then
+          Diag.fail "E1110" "%s" header
+            ~notes:(List.concat_map (fun (l, chain) -> l :: (match chain with Some c when List.length c > 1 -> [ "  used by: " ^ String.concat " -> " c ] | _ -> [])) lines)
+            ~help:(Printf.sprintf "if this is intended, run `starnite update %s --accept` and commit starnite.lock" n.name);
+        let accepted = (match before with Some o -> o.accepted | None -> []) @ List.map (fun (l, _) -> l ^ stamp) lines in
+        if List.mem "flagged" n.flags || List.mem "queued" n.flags then
+          note "note: the registry has %s %s" label (if List.mem "queued" n.flags then "queued for review" else "flagged: it can do more than the version before it");
+        { base with caps; accepted } in
+  let packages = List.map entry_of result.nodes in
+  let lock = { Lockfile.fingerprint = Manifest.fingerprint root; packages } in
+  let text = Lockfile.to_text lock in
+  let old_text = try Some (Fsutil.read_file (lock_path root)) with Sys_error _ -> None in
+  let changed = old_text <> Some text && not (old_text = None && packages = []) in
+  if changed && !locked then begin
+    let names l = List.map entry_text l in
+    let before = names old_entries and after = names packages in
+    Diag.fail "E1105" "starnite.lock would change, and --locked does not let it"
+      ~notes:(List.map (fun x -> "would add " ^ x) (List.filter (fun x -> not (List.mem x before)) after)
+              @ List.map (fun x -> "would remove " ^ x) (List.filter (fun x -> not (List.mem x after)) before)
+              @ (if List.sort compare before = List.sort compare after then [ (if old = None then "there is no lock file yet" else "the manifest changed since the lock was written") ] else []))
+      ~help:"run the command without --locked, and commit starnite.lock"
+  end;
+  if changed && write then ignore (Lockfile.write (lock_path root) lock);
+  { lock; result; changed; moved = List.rev !moved }
+
+(* the lock of a manifest as a build uses it: read when it is current, made or mended when not *)
+let ensure_lock (root : Manifest.t) : Lockfile.t =
+  match Lockfile.read (lock_path root) with
+  | Some lock when lock_is_current root lock -> lock
+  | None when root.deps = [] && root.dev_deps = [] -> { Lockfile.fingerprint = Manifest.fingerprint root; packages = [] }
+  | _ -> (relock root ~mode:Keep ~accept:false).lock
+
+(* ---------- hooks that need the compiler ---------- *)
+
+let () =
+  summarize_hook := (fun root lock name dir ->
+      let saved = !Loader.package_import in
+      Fun.protect ~finally:(fun () -> Loader.package_import := saved) (fun () ->
+          let ws = workspace root lock in
+          install_imports ws ~with_dev:false;
+          let prog, _ = check_package ~name dir in
+          caps_of prog name))
+
+(* every module of the root package, checked with the packages of [lock] *)
+let check_root ?(strict = false) (root : Manifest.t) (lock : Lockfile.t) ~(with_dev : bool) : Types.tprog * (string * Syntax.file) list =
+  let saved = !Loader.package_import in
+  Fun.protect ~finally:(fun () -> Loader.package_import := saved) (fun () ->
+      let ws = workspace root lock in
+      install_imports ~strict ws ~with_dev;
+      check_package ~name:root.name ws.root_dir)
+
+let () =
+  reach_hook := (fun root lock ->
+      match check_root root lock ~with_dev:true with
+      | prog, _ ->
+          let dep m = List.exists (fun (e : Lockfile.entry) -> in_package e.name m) lock.packages in
+          Some (reached_from prog ~is_root:(fun m -> m <> "core" && not (dep m)))
+      (* a program that does not check, or whose packages are not at hand: every function counts *)
+      | exception (Syntax.Error _ | Syntax.Unsupported _ | Diag.Error _ | Sys_error _) -> None)
+
+(* ---------- a build ---------- *)
+
+let current : workspace option ref = ref None
+
+(* Before the modules of [file] are loaded: when the file belongs to a package, have its lock and
+   the source of its dependencies in place, and send the imports that name a package there. *)
+let prepare ~(cmd : string) (file : string) : unit =
+  current := None;
+  Loader.package_import := (fun ~from:_ _ _ -> None);
+  match Manifest.find_above (Filename.dirname file) with
+  | None -> if !locked || !offline then note "note: %s belongs to no package: there is no %s at or above it" file Manifest.file_name
+  | Some mf ->
+      let root = Manifest.read mf in
+      (match root.grants with
+       | Some (_, line) when not (Sys.file_exists (Filename.concat root.dir "main.stn")) ->
+           Diag.fail ~file:mf ~line "E1120" "[grants] is for the manifest of an application, and '%s' has no main.stn" root.name
+       | _ -> ());
+      let lock = ensure_lock root in
+      let ws = workspace root lock in
+      install_imports ws ~entry_dir:(Filename.dirname file) ~with_dev:(cmd = "test" || cmd = "bench");
+      current := Some ws
+
+(* After the program is checked: what the manifest and the lock say of its dependencies must be
+   true of the functions the program holds. *)
+let after_check (prog : Types.tprog) : unit =
+  match !current with
+  | None -> ()
+  | Some ws ->
+      let package_of m = Hashtbl.fold (fun name l acc -> if in_package name m then Some l else acc) ws.pkgs None in
+      let allow = List.filter_map (fun (d : Manifest.dep) -> Option.map (fun es -> (d.name, es)) d.effects) (ws.root.deps @ ws.root.dev_deps) in
+      (* E1111: a call from the root package into a dependency with an allow-list *)
+      if allow <> [] then
+        Hashtbl.iter (fun _ (f : Types.tfn) ->
+            if f.fsig.smodule <> "core" && package_of f.fsig.smodule = None then
+              Cgen.walk_texpr (fun (x : Types.texpr) -> match x.e with
+                  | Types.XCall (Types.CFn (u, _), _, _) | Types.XFnRef (u, _) -> (
+                      match Hashtbl.find_opt prog.fns u with
+                      | Some callee -> (
+                          match package_of callee.fsig.smodule with
+                          | Some l when List.mem_assoc l.entry.name allow ->
+                              let allowed = List.assoc l.entry.name allow in
+                              List.iter (fun e ->
+                                  if not (Caps.covers allowed e) then
+                                    raise (Syntax.Error ("E1111", x.l, Printf.sprintf "%s.%s performs %s, which the effects list of the dependency '%s' does not allow (it allows %s)"
+                                                           callee.fsig.smodule callee.fsig.sdisplay e l.entry.name
+                                                           (if allowed = [] then "none" else String.concat ", " allowed)))) (fn_effects callee.fsig)
+                          | _ -> ())
+                      | None -> ())
+                  | _ -> ()) (fun _ -> ()) f.fbody) prog.fns;
+      (* what the lock records of a package must cover what its functions here can do: a summary
+         that says less than the source is refused, whoever wrote it (section 3.8.4) *)
+      Hashtbl.iter (fun _ (f : Types.tfn) ->
+          let sg = f.fsig in
+          if sg.sexport && fn_effects sg <> [] then
+            match package_of sg.smodule with
+            | Some l when (match l.entry.source with Manifest.Path _ -> false | _ -> true) ->
+                let have = try List.assoc (sg.smodule ^ "." ^ sg.sdisplay) l.entry.caps.Caps.fns with Not_found -> [] in
+                List.iter (fun e ->
+                    if not (Caps.covers have e) then
+                      Diag.fail "E1110" "%s can do more than starnite.lock records of it" (entry_text l.entry)
+                        ~notes:[ Printf.sprintf "%s.%s performs %s" sg.smodule sg.sdisplay e ]
+                        ~help:"the summary the package came with does not match its source; do not use it") (fn_effects sg)
+            | _ -> ()) prog.fns;
+      (* trusted = "deny": nothing under the dependency may hold trusted code (section 18.5) *)
+      List.iter (fun (d : Manifest.dep) ->
+          if d.trusted_deny then begin
+            let seen = Hashtbl.create 8 in
+            let rec under name =
+              if not (Hashtbl.mem seen name) then begin
+                Hashtbl.replace seen name ();
+                match Hashtbl.find_opt ws.pkgs name with
+                | Some l ->
+                    if l.entry.caps.Caps.trusted <> [] || l.entry.caps.Caps.links <> [] then
+                      Diag.fail ~file:ws.root.file ~line:d.line "E1116" "the dependency '%s' is declared trusted = \"deny\", and %s holds trusted code" d.name (entry_text l.entry)
+                        ~notes:(List.map (fun t -> "trusted function " ^ t) l.entry.caps.Caps.trusted @ List.map (fun t -> "links " ^ t) l.entry.caps.Caps.links);
+                    List.iter (fun (n, _) -> under n) l.entry.deps
+                | None -> ()
+              end in
+            under d.name
+          end) (ws.root.deps @ ws.root.dev_deps);
+      (* W1120: a locked version with an advisory; a registry that cannot be read warns of nothing *)
+      if not !offline then begin
+        let by_registry = Hashtbl.create 2 in
+        List.iter (fun (e : Lockfile.entry) ->
+            match e.source with
+            | Manifest.Registry reg -> (
+                let advs = match Hashtbl.find_opt by_registry reg with
+                  | Some a -> a
+                  | None ->
+                      let a = try Registry.advisories (registry ws.root reg) with Diag.Error _ | Sys_error _ -> [] in
+                      Hashtbl.replace by_registry reg a; a in
+                List.iter (fun (a : Registry.advisory) ->
+                    if a.apkg = e.name && Semver.satisfies a.arange e.version then
+                      warn "W1120" "%s has a security advisory: %s" (entry_text e) a.aid ~notes:[ a.asummary; "run `starnite audit` for the list, and `starnite update` to move past it" ]) advs)
+            | _ -> ()) ws.lock.packages
+      end
