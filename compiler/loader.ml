@@ -12,6 +12,11 @@ let read_file f = In_channel.with_open_bin f In_channel.input_all
 
 let canonical f = try Unix.realpath f with Unix.Unix_error _ -> f
 
+(* Packages (section 3.8): where an import that names a package leads. Given the file the import
+   is written in, its path and its place, the file of the module, or None for an import that is
+   looked up next to the program as before. Set by Pkg_build for a file that has a manifest. *)
+let package_import : (from:string -> string list -> loc -> string option) ref = ref (fun ~from:_ _ _ -> None)
+
 (* The modules that [user], the module of the file [entry], imports, directly or not, as
    (path, syntax) pairs: each one after the modules it imports. *)
 let load ~(entry : string) (user : Syntax.file) : (string * Syntax.file) list =
@@ -25,7 +30,10 @@ let load ~(entry : string) (user : Syntax.file) : (string * Syntax.file) list =
         | IImport (p, _, l) ->
             let path = String.concat "." p in
             if path = "core" then error "E0101" l "'core' is the name of the prelude; a module of that name cannot be imported";
-            let file = Filename.concat root (String.concat "/" p ^ ".stn") in
+            let file =
+              match !package_import ~from:(snd (List.hd stack)) p l with
+              | Some f -> f
+              | None -> Filename.concat root (String.concat "/" p ^ ".stn") in
             let canon = canonical file in
             if List.exists (fun (_, c) -> c = canon) stack then begin
               let rec upto acc = function

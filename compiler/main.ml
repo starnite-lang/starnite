@@ -15,6 +15,10 @@ commands:
   bench <file>    run the bench blocks of a file: counters, then times
   emit-c <file>   print the generated C
 
+A file at or under a directory with a starnite.toml is built with the packages its manifest
+names (section 3.8). `starnite help packages` lists the package commands: new, init, add,
+remove, update, tree, deps, fetch, vendor, publish, yank, audit, verify.
+
 options:
   --interp        run with the reference interpreter (section 21.1)
   --release       build with -O2 instead of the debug runtime
@@ -28,6 +32,8 @@ options:
   --cases <n>     inputs each property test is run on (default 100)
   --seed <n>      the seed of the inputs, as a failing property test printed it
   --update-snapshots  accept what assert_snapshot now gives as the stored copy
+  --locked        fail if starnite.lock would have to change (section 3.8.3)
+  --offline       use only the packages already in the cache
 |}
 
 let json = ref false
@@ -287,8 +293,12 @@ let front_end ?(docs = false) ?(bench = false) file =
         | IFn f when f.fname = "main" -> None
         | IFn f when f.fname = prefix ^ "_main" -> Some (IFn { f with fname = "main" })
         | it -> Some it) user.items } in
+  (* the packages of the file's manifest, if it has one (section 3.8) *)
+  Pkg_build.prepare ~cmd:(if docs then "test" else if bench then "bench" else "build") file;
   let imported = Loader.load ~entry:file user in
-  (user, imported, Typecheck.check_program pre imported user)
+  let prog = Typecheck.check_program pre imported user in
+  Pkg_build.after_check prog;
+  (user, imported, prog)
 
 (* Where the snapshot of a test is kept: snapshots/<module>/<test>.snap beside the source, and
    <test>.2.snap for a second assert_snapshot in the same test. A name keeps its letters, digits,
@@ -421,6 +431,8 @@ let () =
     | "--profile-copies" :: rest -> profile := true; parse_opts acc rest
     | "--no-implicit-copies" :: rest -> Cgen.no_implicit_copies := true; parse_opts acc rest
     | "--update-snapshots" :: rest -> update := true; parse_opts acc rest
+    | "--locked" :: rest -> Pkg_build.locked := true; parse_opts acc rest
+    | "--offline" :: rest -> Pkg_build.offline := true; parse_opts acc rest
     | "--cases" :: n :: rest when int_of_string_opt n <> None ->
         (* a run of no cases would pass whatever the property says *)
         if int_of_string n <= 0 || int_of_string n > 1_000_000 then (prerr_endline "error: --cases takes a number from 1 to 1000000"; exit 2);
@@ -432,6 +444,11 @@ let () =
     | x :: rest -> parse_opts (x :: acc) rest
     | [] -> List.rev acc
   in
+  (* the package commands read their own arguments (section 3.8.6) *)
+  (match args with
+   | "help" :: "packages" :: _ -> print_string Pkg_cmd.usage; exit 0
+   | c :: rest when Pkg_cmd.handles c -> exit (Pkg_cmd.main c rest)
+   | _ -> ());
   let pos = parse_opts [] args in
   let cmd, file =
     match pos with
@@ -513,6 +530,12 @@ let () =
   with
   | Error (code, l, msg) -> report code l msg; exit 1
   | Unsupported (msg, l) -> report "" l ("not supported yet: " ^ msg); exit 1
+  | Stnpkg.Diag.Error d ->
+      if !json then
+        Printf.eprintf "{\"severity\":\"error\",\"code\":\"%s\",\"message\":\"%s\",\"file\":\"%s\",\"line\":%d,\"col\":0}\n"
+          d.code (json_escape (String.concat "\n" (d.msg :: d.notes))) (json_escape d.file) d.line
+      else prerr_string (Stnpkg.Diag.to_text d);
+      exit 1
   | Sys_error m -> Printf.eprintf "error: %s\n" m; exit 1
   | Stack_overflow ->
       (* a program nested deeper than the compiler's own recursion can follow *)

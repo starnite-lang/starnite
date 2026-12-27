@@ -129,6 +129,16 @@ the compiler's own check (`STN_CHECK_UNIQUE`) stopped the build. The read-ahead 
 variables the body names (`each_caught`) while it runs. No benchmark's C changed.
 `tests/run/each_loop_unique.stn`.
 
+## Packages (milestone 10)
+
+The package manager of section 3.8 is in `pkg/` (a library with no need of the compiler),
+`compiler/pkg_build.ml` and `compiler/pkg_cmd.ml`; `docs/packages.md` says what works, the
+choices made where the specification is silent, and what waits on milestone 4 (the I/O
+sub-effects, trusted code, flow summaries) and on a registry service. `tests/pkg.sh` runs its
+tests and `bench/pkg/run.sh` its measurements. The compiler reaches it through one hook in
+`loader.ml` and two calls in `main.ml`'s `front_end`; a file with no `starnite.toml` at or above
+it never does.
+
 ## Next work
 
 1. A region for a whole call (section 10.3), which the value stack's marks stand in for now; with

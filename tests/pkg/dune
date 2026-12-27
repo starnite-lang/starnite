@@ -1,0 +1,7 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; The package library's own tests (tests/pkg.sh runs them): the codecs against the system's
+; tools, and versions, manifests, lock files, the registry's files and resolution.
+(executables
+ (names codec unit)
+ (libraries stnpkg unix)
+ (flags (:standard -w +a-4-9-26-27-32..42-44-45-69-70 -warn-error -a)))

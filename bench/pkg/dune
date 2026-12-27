@@ -1,0 +1,6 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Benchmarks of the package manager (bench/pkg/run.sh runs them).
+(executables
+ (names codec resolve)
+ (libraries stnpkg unix)
+ (flags (:standard -w +a-4-9-26-27-32..42-44-45-69-70 -warn-error -a)))
