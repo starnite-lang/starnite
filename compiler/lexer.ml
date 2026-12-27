@@ -29,7 +29,13 @@ let keywords =
     "resume"; "return"; "shared"; "spawn"; "struct"; "take"; "trait"; "true"; "try";
     "type"; "unique"; "var"; "where"; "while"; "with"; "yield" ]
 
-let is_kw s = List.mem s keywords
+(* asked of every name of a program, so not by going through the list *)
+let keyword_table : (string, unit) Hashtbl.t =
+  let t = Hashtbl.create 97 in
+  List.iter (fun k -> Hashtbl.replace t k ()) keywords;
+  t
+
+let is_kw s = Hashtbl.mem keyword_table s
 
 let show_tok = function
   | IDENT s -> Printf.sprintf "'%s'" s
@@ -52,6 +58,12 @@ let ops2 =
   [ "->"; ".."; "=="; "!="; "<="; ">="; "+%"; "-%"; "*%"; "+="; "-="; "*="; "/="; "%=" ]
 let ops1 = [ "+"; "-"; "*"; "/"; "%"; "<"; ">"; "="; "("; ")"; "["; "]"; "{"; "}"; ",";
              ":"; "."; "|"; "&"; "!"; "?"; "@"; ";" ]
+
+(* every operator, for the test the lexer makes at each character that starts none of the rest *)
+let op_table : (string, unit) Hashtbl.t =
+  let t = Hashtbl.create 97 in
+  List.iter (fun o -> Hashtbl.replace t o ()) (ops3 @ ops2 @ ops1);
+  t
 
 let continuation_ops =
   [ "+"; "-"; "*"; "/"; "%"; "+%"; "-%"; "*%"; "=="; "!="; "<"; "<="; ">"; ">="; "&"; "|" ]
@@ -337,7 +349,8 @@ let raw_lex (file : string) (src : string) ?(line0 = 1) ?(col0 = 1) () : raw lis
       let try_ops len ops =
         if !i + len <= n then
           let s = String.sub src !i len in
-          if List.mem s ops then (i := !i + len; push (OP s) l; true) else false
+          (* an operator of this length: the lists hold each length apart *)
+          if ops <> [] && Hashtbl.mem op_table s then (i := !i + len; push (OP s) l; true) else false
         else false
       in
       if not (try_ops 3 ops3 || try_ops 2 ops2 || try_ops 1 ops1) then

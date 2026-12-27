@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Names that a rename has to tell apart.
+type Box = struct(size: Int)
+
+fn size(b: Box) -> Int:
+    b.size
+
+fn measure(xs: Array[Int]) -> Int:
+    len(xs) * 2
+
+fn main():
+    let n = measure([1, 2])
+    let measure = 5
+    let f = size
+    print(f"{n} {measure} {f(Box(3))} {size(Box(4))}")

@@ -129,6 +129,37 @@ the compiler's own check (`STN_CHECK_UNIQUE`) stopped the build. The read-ahead 
 variables the body names (`each_caught`) while it runs. No benchmark's C changed.
 `tests/run/each_loop_unique.stn`.
 
+## Tools (milestone 11, section 19.5)
+
+`starnite fmt`, `doc` and `lsp` are in `compiler/fmt.ml`, `doc.ml` and `lsp.ml` (`json.ml` is the
+JSON the server speaks); `main.ml` hands each its arguments before it reads its own. The README
+says what each does and where it differs from the spec.
+
+- `fmt.ml`: `scan` cuts a file into lines of tokens with the boundaries of `Lexer.raw_lex`;
+  `render` spaces the tokens of one line (the role of a `-`, `*`, `?`, `!` or `{` is decided from
+  the tokens before it); `layout` indents. `format` refuses its own result unless `token_digest`
+  is the same before and after, so a new token or keyword in the lexer cannot make it change a
+  program: at worst it refuses a file until `scan` or `render` learns the new form. A new
+  statement keyword that takes a bracketed value needs no change; a new contextual one goes in
+  `statement_words`.
+- `doc.ml`: `head_of` gives an item's head from the formatter's tokens; `entries_of` lists a
+  module; the effects come from `Types.fsig` by the place of the function.
+- `lsp.ml`: `resolve` binds the local names of a file from the syntax tree (so it works on a
+  program that parses and does not check); `typed_of` indexes the typed tree by place;
+  `check_doc` and `verify_doc` are the two steps of a check. The server reads files through
+  `Loader.read_file`, which gives the text of an open document (`Loader.overlay`).
+- Tests: `tests/fmt.sh`, `tests/doc.sh`, `tests/lsp.sh` (`UPDATE=1 tests/lsp.sh` records the
+  answers of each script of `tests/lsp/cases`; read them before keeping them). Measurements:
+  `bench/tools/run.sh`.
+- Measured on the way: `starnite check` takes longer than in step with a program (0.05 s for
+  1,200 lines, 0.65 s for 11,600, 11 s for 58,000). About three quarters is `Cgen.check`, which
+  generates the whole program to make the checks of section 9.6, and most of that is lists
+  searched by `List.assoc_opt` and `List.mem`. It is what bounds the language server on a large
+  program, with the queries of section 8.3.
+- Not done: automated review stages 2 and 3 (section 3.8.7; needs the registry), typestate in
+  doc pages (milestone 4), code actions (needs fixes in diagnostics, section 19.4), rename of
+  functions and types, more than one error at a time.
+
 ## Next work
 
 1. A region for a whole call (section 10.3), which the value stack's marks stand in for now; with

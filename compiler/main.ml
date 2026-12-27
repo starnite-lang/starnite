@@ -428,7 +428,8 @@ let () =
    | "lsp" :: rest ->
        exit (Lsp.main
                { Lsp.parse = (fun file -> syntax_only file (read_file file));
-                 check = (fun ?root file -> let user, imported, prog = front_end ?root file in Cgen.check prog; { Lsp.user; imported; prog });
+                 check = (fun ?root file -> let user, imported, prog = front_end ?root file in { Lsp.user; imported; prog });
+                 verify = Cgen.check ?explain:None;
                  copies = (fun prog -> let found = ref [] in Cgen.check ~explain:found prog; !found);
                  prelude = (fun () -> (load_prelude (), Runtime_src.prelude)) }
                rest)

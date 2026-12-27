@@ -22,8 +22,9 @@
      raw TEXT                       the bytes of TEXT (a JSON string) as they are
      flush                          prints what the server said that no line asked for
      request METHOD PARAMS          any request
-     time FILE N                    N edits of FILE, each waited for: the time from an edit to its
-                                    diagnostics, and the server's memory (printed; for bench runs)
+     time FILE N                    N rounds of an edit that puts an error in FILE and one that takes
+                                    it out: the time from each to its diagnostics, and the server's
+                                    memory (for bench/tools/run.sh)
    A line that starts with # is a comment. *)
 
 let root = Sys.getcwd ()
@@ -129,21 +130,34 @@ let () =
             List.iter (fun m -> print_endline ("  " ^ show m)) others
         | "request" :: meth :: _ -> out (request meth (Json.parse (replace_all (rest 2) "$ROOT" ("file://" ^ root))))
         | [ "time"; f; n ] ->
-            (* an edit that leaves the program as it was: a space put at the end of the first line, then taken out *)
+            (* N rounds of two edits: a line with an unknown name is put at the end of the file, then
+               taken out. The first is answered by the first step of the check, with the error; the
+               second after the whole check, when the program is known to be clean. *)
             let n = int_of_string n in
-            let first = List.hd (String.split_on_char '\n' (read_file f)) in
-            let at = Printf.sprintf "1:%d" (String.length first + 1) in
-            let times = Array.init n (fun i ->
-                let t0 = Unix.gettimeofday () in
-                (if i mod 2 = 0 then change f [ Json.Obj [ ("range", Json.Obj [ ("start", pos at); ("end", pos at) ]); ("text", Json.Str " ") ] ]
-                 else change f [ Json.Obj [ ("range", Json.Obj [ ("start", pos at); ("end", pos (Printf.sprintf "1:%d" (String.length first + 2))) ]); ("text", Json.Str "") ] ]);
-                ignore (diagnostics_of (uri f));
-                (Unix.gettimeofday () -. t0) *. 1000.0) in
-            Array.sort compare times;
+            let text = read_file f in
+            let lines = List.length (String.split_on_char '\n' text) in
+            let last_len = String.length (List.nth (String.split_on_char '\n' text) (lines - 1)) in
+            let at = pos (Printf.sprintf "%d:%d" lines (last_len + 1)) in
+            let after = pos (Printf.sprintf "%d:1" (lines + 2)) in
+            let timed edit =
+              let t0 = Unix.gettimeofday () in
+              change f [ edit ];
+              let d = diagnostics_of (uri f) in
+              ((Unix.gettimeofday () -. t0) *. 1000.0, d) in
+            let errors = Array.make n 0.0 and clean = Array.make n 0.0 in
+            for i = 0 to n - 1 do
+              let t, d = timed (Json.Obj [ ("range", Json.Obj [ ("start", at); ("end", at) ]); ("text", Json.Str "\nfn timed_edit_probe() -> Int: no_such_name_anywhere\n") ]) in
+              if d = Json.List [] then (prerr_endline "client: the edit was not reported as an error"; exit 2);
+              errors.(i) <- t;
+              let t, d = timed (Json.Obj [ ("range", Json.Obj [ ("start", at); ("end", after) ]); ("text", Json.Str "") ]) in
+              if d <> Json.List [] then (prerr_endline ("client: the program is not clean after the edit was taken back: " ^ Json.to_string d); exit 2);
+              clean.(i) <- t
+            done;
+            Array.sort compare errors; Array.sort compare clean;
             let status = try read_file (Printf.sprintf "/proc/%d/status" pid) with _ -> "" in
             let field name = List.find_map (fun l -> if String.length l > String.length name && String.sub l 0 (String.length name) = name then Some (String.trim (String.sub l (String.length name) (String.length l - String.length name))) else None) (String.split_on_char '\n' status) in
-            Printf.printf "time %s: %d edits, edit to diagnostics median %.1f ms, 95th %.1f ms, slowest %.1f ms (of which the server waits 120 ms for the editor to go quiet); server memory now %s, peak %s\n"
-              f n times.(n / 2) times.(n * 95 / 100) times.(n - 1)
+            Printf.printf "time %s (%d lines), %d rounds: an error shows %.0f ms after the edit (median; 95th %.0f), a clean program is confirmed after %.0f ms (95th %.0f); both include the 120 ms the server waits for the editor to go quiet. Server memory %s, peak %s\n"
+              f lines n errors.(n / 2) errors.(n * 95 / 100) clean.(n / 2) clean.(n * 95 / 100)
               (Option.value ~default:"?" (field "VmRSS:")) (Option.value ~default:"?" (field "VmHWM:"))
         | _ -> prerr_endline ("client: cannot read the line: " ^ line); exit 2
       end) (String.split_on_char '\n' (read_file script));

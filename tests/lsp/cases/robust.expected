@@ -11,7 +11,7 @@ request textDocument/hover {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"
 request textDocument/definition {"textDocument":{"uri":"$ROOT/app.stn"}}
   null
 request textDocument/rename {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"line":15,"character":4}}
-  {"error":"'' is not a name a variable can have"}
+  {"error":"'' is not a name a variable or a function can have"}
 flush
   {"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"expected '\"' at byte 1"}}
 diagnostics app.stn

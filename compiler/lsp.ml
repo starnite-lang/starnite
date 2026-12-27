@@ -13,8 +13,10 @@
    - Inlay hints: `!` after a call that can fail (section 5.4), the effects the compiler worked
      out for a function that lists none (section 7.2), and `copy` where a write may copy a shared
      value (section 4.5).
-   - Rename, for a variable or a parameter. The edit is given only when the program checks before
-     it and after it, and when the new name is not already in use in the function.
+   - Rename, for a variable, a parameter, or a function written at the top of a file (in every
+     file of the program). The edit is given only when the program checks before it and after
+     it, when every place the name is written is accounted for, and when the new name is not
+     already in use.
    - Formatting (starnite fmt) and the outline of a document.
 
    The compiler stops at the first error of a program, so one error is shown at a time; and
@@ -29,7 +31,8 @@ type analysis = { user : Syntax.file; imported : (string * Syntax.file) list; pr
    --explain-copies. Each reads a file through Loader.read_file, and so sees the open documents. *)
 type compiler = {
   parse : string -> Syntax.file;
-  check : ?root:string -> string -> analysis;
+  check : ?root:string -> string -> analysis;   (* passes 1 to 6: names, types, effects, moves *)
+  verify : Types.tprog -> unit;                 (* the checks made while code is generated: inplace, noalloc, unique *)
   copies : Types.tprog -> (loc * string) list;
   prelude : unit -> Syntax.file * string;       (* the prelude as pass 1 reads it, and its text *)
 }
@@ -111,6 +114,7 @@ type doc = {
   mutable version : int option;                 (* the number the editor gave this text *)
   mutable outline : Syntax.file option;         (* the last text that parsed, for the outline while this one does not *)
   mutable dirty : bool;                         (* changed since it was last checked *)
+  mutable unverified : bool;                    (* checked, with the checks of code generation still to make *)
   mutable lines : string array option;
   mutable scanned : Fmt.line array option;
   mutable syntax : Syntax.file option;          (* of the text as it is, when it parses *)
@@ -145,7 +149,7 @@ let line_text (d : doc) (line0 : int) : string =
   if line0 >= 0 && line0 < Array.length l then l.(line0) else ""
 
 let set_text (d : doc) (text : string) =
-  d.text <- text; d.dirty <- true; d.lines <- None; d.scanned <- None; d.syntax <- None; d.analysis <- None;
+  d.text <- text; d.dirty <- true; d.unverified <- false; d.lines <- None; d.scanned <- None; d.syntax <- None; d.analysis <- None;
   d.resolved <- None; d.typed <- None; d.copies <- None;
   Hashtbl.replace Loader.overlay (Loader.canonical d.path) text
 
@@ -212,8 +216,7 @@ let find_word (lines : string array) (line : int) (col : int) (name : string) : 
 (* For every use of a local name in a file, the place of the name that binds it: a parameter, a
    let or a var, the pattern of a match arm, a loop or a comprehension, a local function. Scopes are
    those of the language: a name is in scope from its statement to the end of its block. *)
-let resolve (d : doc) (f : Syntax.file) =
-  let lines = lines_of d in
+let resolve_file (lines : string array) (f : Syntax.file) =
   let uses : ((int * int), (int * int)) Hashtbl.t = Hashtbl.create 256 in
   let binders : ((int * int), string) Hashtbl.t = Hashtbl.create 64 in
   let here (l : loc) = l.file = f.path in
@@ -287,6 +290,8 @@ let resolve (d : doc) (f : Syntax.file) =
       | IType _ | IImport _ -> ()) f.items;
   (uses, binders)
 
+let resolve (d : doc) (f : Syntax.file) = resolve_file (lines_of d) f
+
 let resolved_of (d : doc) =
   match d.resolved, d.syntax with
   | Some r, _ -> Some r
@@ -355,8 +360,39 @@ let report_for ?(closing = false) (owner : doc) (now : (string * Json.t list) li
 
 let missing_module (code, _, msg) = code = "E0101" && String.length msg > 14 && String.sub msg 0 14 = "unknown module"
 
-let check_doc (c : compiler) (d : doc) =
+(* A document is checked in two steps. The first is the passes that find most errors, and what
+   it finds is shown at once. The second is the checks that are made while code is generated,
+   which take about three times as long: it runs when the editor is still quiet after the first,
+   and a document that is clean is said to be only after it. *)
+let rec check_doc (c : compiler) (d : doc) =
   d.dirty <- false;
+  d.unverified <- false;
+  (* the text that was checked last is let go before the new one is read: the two would otherwise
+     be held together until the collector came to the old one *)
+  if Gc.((quick_stat ()).heap_words) > 4 * 1024 * 1024 then Gc.full_major ();
+  let found = examine c d (fun () ->
+      (* the root that worked last time, or the first from which every import is found *)
+      let candidates = match d.root with Some r -> r :: List.filter (fun x -> x <> r) (roots d) | None -> roots d in
+      let rec attempt first = function
+        | [] -> (match first with Some e -> raise e | None -> ())
+        | root :: rest ->
+            (match c.check ~root d.path with
+             | a -> d.analysis <- Some a; d.syntax <- Some a.user; d.root <- Some root
+             | exception (Error (code, l, msg) as e) when missing_module (code, l, msg) ->
+                 attempt (if first = None then Some e else first) rest) in
+      attempt None candidates) in
+  (* a text that does not check may still parse: the outline and the names of a function need no more *)
+  if d.syntax = None && not (List.exists (fun (_, code, _, _) -> code = "E0100" || code = "E0106") found) then
+    (try d.syntax <- Some (c.parse d.path) with _ -> ());
+  if d.syntax <> None then d.outline <- d.syntax;
+  if found = [] && d.analysis <> None then d.unverified <- true else publish d found
+
+and verify_doc (c : compiler) (d : doc) =
+  d.unverified <- false;
+  publish d (examine c d (fun () -> match d.analysis with Some a -> c.verify a.prog | None -> ()))
+
+(* What a step of the check has to say: severity, code, place and message of each thing. *)
+and examine (c : compiler) (d : doc) (step : unit -> unit) =
   let found = ref [] in
   let add severity code (l : loc) msg = found := (severity, code, l, msg) :: !found in
   let guarded f =
@@ -366,19 +402,10 @@ let check_doc (c : compiler) (d : doc) =
     | Stack_overflow -> add 1 "E0100" { file = d.path; line = 1; col = 1 } "the program is nested too deeply to be compiled"
     | Sys_error m -> add 1 "" { file = d.path; line = 1; col = 1 } m
     | e -> log "the check of %s raised %s" d.path (Printexc.to_string e) in
-  guarded (fun () ->
-      d.syntax <- Some (c.parse d.path);
-      d.outline <- d.syntax;
-      (* the root that worked last time, or the first from which every import is found *)
-      let candidates = match d.root with Some r -> r :: List.filter (fun x -> x <> r) (roots d) | None -> roots d in
-      let rec attempt first = function
-        | [] -> (match first with Some e -> raise e | None -> ())
-        | root :: rest ->
-            (match c.check ~root d.path with
-             | a -> d.analysis <- Some a; d.root <- Some root
-             | exception (Error (code, l, msg) as e) when missing_module (code, l, msg) ->
-                 attempt (if first = None then Some e else first) rest) in
-      attempt None candidates);
+  guarded step;
+  !found
+
+and publish (d : doc) found =
   (* one list for each file that something is said of, and an empty one for each that had some *)
   let by_file = Hashtbl.create 4 in
   List.iter (fun (severity, code, (l : loc), msg) ->
@@ -388,7 +415,7 @@ let check_doc (c : compiler) (d : doc) =
         | Some o -> o
         | None ->
             (* a file that is not open: read for its lines only *)
-            { uri = uri_of_path file; path = file; text = (try Loader.read_file file with Sys_error _ -> ""); version = None; outline = None; dirty = false; lines = None; scanned = None;
+            { uri = uri_of_path file; path = file; text = (try Loader.read_file file with Sys_error _ -> ""); version = None; outline = None; dirty = false; unverified = false; lines = None; scanned = None;
               syntax = None; analysis = None; root = None; published = []; resolved = None; typed = None; copies = None } in
       let line = if l.line <= 0 then 1 else min l.line (Array.length (lines_of target)) in
       let col = if l.line <= 0 || l.line > Array.length (lines_of target) then 1 else max 1 l.col in
@@ -403,7 +430,7 @@ let check_doc (c : compiler) (d : doc) =
         end else 1 in
       let diag = Json.Obj ([ ("range", range target line col len); ("severity", Json.Int severity); ("source", Json.Str "starnite"); ("message", Json.Str msg) ]
                            @ (if code = "" then [] else [ ("code", Json.Str code) ])) in
-      Hashtbl.replace by_file target.uri (diag :: (try Hashtbl.find by_file target.uri with Not_found -> []))) !found;
+      Hashtbl.replace by_file target.uri (diag :: (try Hashtbl.find by_file target.uri with Not_found -> []))) found;
   (* the document itself is always answered for, so that an editor knows its check is done *)
   if not (Hashtbl.mem by_file d.uri) then Hashtbl.replace by_file d.uri [];
   report_for d (Hashtbl.fold (fun uri ds acc -> (uri, List.rev ds) :: acc) by_file [])
@@ -735,9 +762,12 @@ let symbols (c : compiler) (d : doc) : Json.t =
       let line_of = function
         | IFn f -> f.floc.line | IType t -> t.tloc.line | ITrait t -> t.trloc.line | IImpl i -> i.iloc.line
         | IConst (_, _, _, _, l) -> l.line | ITest t -> t.tsloc.line | IImport (_, _, l) -> l.line in
-      let starts = List.sort_uniq compare (List.map line_of syn.items) in
+      let next_start = Hashtbl.create 64 in
+      let rec link = function a :: (b :: _ as rest) -> Hashtbl.replace next_start a b; link rest | _ -> () in
+      link (List.sort_uniq compare (List.map line_of syn.items));
       let last_of line =
-        let e = ref (match List.find_opt (fun s -> s > line) starts with Some s -> s - 1 | None -> Array.length lines) in
+        (* the outline may be that of an earlier text, with more lines than this one *)
+        let e = ref (min (Array.length lines) (match Hashtbl.find_opt next_start line with Some s -> s - 1 | None -> Array.length lines)) in
         let skip i = let t = String.trim lines.(i - 1) in t = "" || t.[0] = '#' in
         while !e > line && skip !e do decr e done;
         !e in
@@ -805,12 +835,119 @@ let valid_name (s : string) =
   s <> "" && ((s.[0] >= 'a' && s.[0] <= 'z') || s.[0] = '_') && String.for_all is_word_char s
   && not (Lexer.is_kw s) && not (String.length s >= 2 && String.sub s 0 2 = "__") && s <> "_"
 
+(* The function a position names, where it is defined or where it is called: a function written
+   at the top of a file of the program, not a method of a trait or an impl. With it, every place
+   its name is written, in every file of the program. *)
+let function_sites (d : doc) (a : analysis) (line0 : int) (col : int) : (string * loc * (string * int * int) list) option =
+  match word_at d line0 col with
+  | None -> None
+  | Some (start, name) ->
+      let files = (a.user.path, a.user) :: List.map (fun (_, (m : Syntax.file)) -> (m.path, m)) a.imported in
+      let top (l : loc) = List.exists (fun (path, (m : Syntax.file)) -> path = l.file && List.exists (function IFn fd -> fd.fname = name && fd.floc.line = l.line && fd.floc.col = l.col | _ -> false) m.items) files in
+      let target =
+        (* at its definition *)
+        match List.find_map (function
+            | IFn fd when fd.fname = name && find_word (lines_of d) fd.floc.line fd.floc.col name = Some (line0 + 1, start + 1) -> Some fd.floc
+            | _ -> None) a.user.items with
+        | Some l -> Some l
+        | None ->
+            (match typed_at a d line0 start name with
+             | Some { e = Types.XCall ((Types.CFn _ as callee), _, _); _ } -> Option.map (fun (sg : Types.fsig) -> sg.sloc) (sig_of_callee a callee)
+             | Some { e = Types.XFnRef (u, _); _ } -> Option.map (fun (fn : Types.tfn) -> fn.fsig.sloc) (Hashtbl.find_opt a.prog.Types.fns u)
+             | _ -> None) in
+      match target with
+      | Some target when real_file target && top target ->
+          let sites = ref [] in
+          let cache = Hashtbl.create 4 in
+          let lines_of_file file = match Hashtbl.find_opt cache file with Some l -> l | None -> let l = file_lines file in Hashtbl.replace cache file l; l in
+          let word_is lines line col = (* the name stands whole at (line, col), both from 1 *)
+            line >= 1 && line <= Array.length lines
+            && (let text = lines.(line - 1) and k = String.length name in
+                col >= 1 && col - 1 + k <= String.length text && String.sub text (col - 1) k = name
+                && (col - 1 + k = String.length text || not (is_word_char text.[col - 1 + k])) && (col = 1 || not (is_word_char text.[col - 2]))) in
+          let add (l : loc) =
+            let lines = lines_of_file l.file in
+            if word_is lines l.line l.col then sites := (l.file, l.line, l.col) :: !sites
+            (* a call written module.name starts at its `.` *)
+            else if l.line >= 1 && l.line <= Array.length lines && l.col >= 1 && l.col <= String.length lines.(l.line - 1) && lines.(l.line - 1).[l.col - 1] = '.' && word_is lines l.line (l.col + 1)
+            then sites := (l.file, l.line, l.col + 1) :: !sites
+            else raise (Refused "the places this name is used could not all be found") in
+          (match find_word (lines_of_file target.file) target.line target.col name with
+           | Some (l, cl) -> sites := (target.file, l, cl) :: !sites
+           | None -> raise (Refused "the places this name is used could not all be found"));
+          let same u = match Hashtbl.find_opt a.prog.Types.fns u with
+            | Some (fn : Types.tfn) -> fn.fsig.sdisplay = name && fn.fsig.sloc.file = target.file && fn.fsig.sloc.line = target.line && fn.fsig.sloc.col = target.col
+            | None -> false in
+          let visit (body : Types.texpr) =
+            Cgen.walk_texpr (fun (x : Types.texpr) ->
+                match x.e with
+                | Types.XCall (Types.CFn (u, _), _, _) | Types.XFnRef (u, _) when same u && real_file x.l -> add x.l
+                | _ -> ()) (fun _ -> ()) body in
+          Hashtbl.iter (fun _ (fn : Types.tfn) -> visit fn.fbody) a.prog.Types.fns;
+          List.iter (fun (_, body, _, _, _) -> visit body) a.prog.Types.tests;
+          let sites = List.sort_uniq compare !sites in
+          (* every other place the name is written must be a local variable of that name: what the
+             rename cannot account for, it does not guess at *)
+          List.iter (fun (path, (m : Syntax.file)) ->
+              let lines = lines_of_file path in
+              let uses, binders = resolve_file lines m in
+              List.iteri (fun i (l : Fmt.line) ->
+                  Array.iter (fun (t : Fmt.tok) ->
+                      if t.k = Fmt.Word && t.text = name then begin
+                        let at = (i + 1, t.col + 1) in
+                        if not (List.mem (path, i + 1, t.col + 1) sites || Hashtbl.mem uses at || Hashtbl.mem binders at) then
+                          raise (Refused (Printf.sprintf "'%s' is also written at %s:%d, where it is not a call of this function that the checker knows; rename it by hand" name (Filename.basename path) (i + 1)))
+                      end) l.Fmt.toks) (Fmt.scan (String.concat "\n" (Array.to_list lines)))) files;
+          Some (name, target, sites)
+      | _ -> None
+
+let rename_function (c : compiler) (d : doc) (a : analysis) (name, (_ : loc), sites) (new_name : string) : Json.t =
+  let files = a.user.path :: List.map (fun (_, (m : Syntax.file)) -> m.path) a.imported in
+  let texts = List.map (fun path -> (path, file_lines path)) files in
+  (* the new name is written nowhere in the program: it could be, or hide, something else *)
+  List.iter (fun (path, lines) ->
+      Array.iteri (fun i _ ->
+          match find_word lines (i + 1) 1 new_name with
+          | Some (l, _) when l = i + 1 -> raise (Refused (Printf.sprintf "'%s' is already written in the program (%s:%d)" new_name (Filename.basename path) l))
+          | _ -> ()) lines) texts;
+  let edited = List.map (fun (path, lines) ->
+      let b = Buffer.create 4096 in
+      Array.iteri (fun i text ->
+          if i > 0 then Buffer.add_char b '\n';
+          let here = List.filter_map (fun (f, l, cl) -> if f = path && l = i + 1 then Some cl else None) sites |> List.sort compare in
+          let pos = ref 0 in
+          List.iter (fun cl ->
+              Buffer.add_string b (String.sub text !pos (cl - 1 - !pos));
+              Buffer.add_string b new_name;
+              pos := cl - 1 + String.length name) here;
+          Buffer.add_string b (String.sub text !pos (String.length text - !pos))) lines;
+      (path, Buffer.contents b)) texts in
+  (* the program after the edit must check; the texts are put back whatever it says *)
+  let keys = List.map (fun (path, text) -> (Loader.canonical path, text, Hashtbl.find_opt Loader.overlay (Loader.canonical path))) edited in
+  List.iter (fun (key, text, _) -> Hashtbl.replace Loader.overlay key text) keys;
+  let ok = (try ignore (c.check ?root:d.root d.path); None with
+            | Error (_, l, msg) -> Some (Printf.sprintf "line %d: %s" l.line msg)
+            | e -> Some (Printexc.to_string e)) in
+  List.iter (fun (key, _, was) -> match was with Some text -> Hashtbl.replace Loader.overlay key text | None -> Hashtbl.remove Loader.overlay key) keys;
+  (match ok with Some why -> raise (Refused ("the program would not compile after this rename: " ^ why)) | None -> ());
+  let changes = List.filter_map (fun (path, lines) ->
+      match List.filter (fun (f, _, _) -> f = path) sites with
+      | [] -> None
+      | here ->
+          let pos l c = Json.Obj [ ("line", Json.Int (l - 1)); ("character", Json.Int (utf16_of_bytes lines.(l - 1) (c - 1))) ] in
+          Some (uri_of_path path, Json.List (List.map (fun (_, l, cl) ->
+              Json.Obj [ ("range", Json.Obj [ ("start", pos l cl); ("end", pos l (cl + String.length name)) ]); ("newText", Json.Str new_name) ]) here))) texts in
+  Json.Obj [ ("changes", Json.Obj changes) ]
+
 let rename (c : compiler) (d : doc) (line0 : int) (col : int) (new_name : string) : Json.t =
   fresh c d;
   if d.analysis = None then raise (Refused "the program has an error; a rename is checked against a program that compiles");
-  if not (valid_name new_name) then raise (Refused (Printf.sprintf "'%s' is not a name a variable can have" new_name));
+  if not (valid_name new_name) then raise (Refused (Printf.sprintf "'%s' is not a name a variable or a function can have" new_name));
   match variable_sites d line0 col with
-  | None -> raise (Refused "only a variable or a parameter can be renamed here yet")
+  | None ->
+      (match function_sites d (Option.get d.analysis) line0 col with
+       | Some found -> rename_function c d (Option.get d.analysis) found new_name
+       | None -> raise (Refused "only a variable, a parameter or a function written at the top of a file can be renamed yet"))
   | Some (name, binder, sites) ->
       let lines = lines_of d in
       let sites = List.sort_uniq compare sites in
@@ -972,7 +1109,7 @@ let main (c : compiler) (_args : string list) : int =
               | Some uri, Some text ->
                   (match path_of_uri uri with
                    | Some path ->
-                       let d = { uri; path; text = ""; version = Json.int (Json.member "version" td); outline = None; dirty = true; lines = None; scanned = None; syntax = None; analysis = None; root = None;
+                       let d = { uri; path; text = ""; version = Json.int (Json.member "version" td); outline = None; dirty = true; unverified = false; lines = None; scanned = None; syntax = None; analysis = None; root = None;
                                  published = []; resolved = None; typed = None; copies = None } in
                        Hashtbl.replace docs uri d;
                        set_text d text
@@ -1012,9 +1149,13 @@ let main (c : compiler) (_args : string list) : int =
              with_doc (fun d ->
                  let line, col = position_of d params in
                  fresh c d;
-                 match variable_sites d line col with
-                 | Some (name, _, _) -> (match word_at d line col with Some (start, _) -> reply id (range d (line + 1) (start + 1) (String.length name)) | None -> reply id Json.Null)
-                 | None -> reply id Json.Null)
+                 let named = match variable_sites d line col, d.analysis with
+                   | Some (name, _, _), _ -> Some name
+                   | None, Some a -> (try Option.map (fun (name, _, _) -> name) (function_sites d a line col) with Refused _ -> None)
+                   | None, None -> None in
+                 match named, word_at d line col with
+                 | Some name, Some (start, _) -> reply id (range d (line + 1) (start + 1) (String.length name))
+                 | _ -> reply id Json.Null)
          | "textDocument/rename" ->
              with_doc (fun d ->
                  let line, col = position_of d params in
@@ -1022,7 +1163,10 @@ let main (c : compiler) (_args : string list) : int =
          | _ -> if request then fail id (-32601) ("starnite lsp does not answer " ^ meth)) in
   while !status = None do
     let dirty = Hashtbl.fold (fun _ (d : doc) acc -> acc || d.dirty) docs false in
-    match next_message (if dirty then quiet else -1.0) with
+    let unverified = Hashtbl.fold (fun _ (d : doc) acc -> acc || d.unverified) docs false in
+    (* a changed document waits for the editor to go quiet; the second step of a check only for
+       what has already arrived *)
+    match next_message (if dirty then quiet else if unverified then 0.0 else -1.0) with
     | Some text ->
         (match Json.parse text with
          | msg ->
@@ -1034,6 +1178,11 @@ let main (c : compiler) (_args : string list) : int =
          | exception Json.Bad why -> log "a message that is not JSON: %s" why; send (Json.Obj [ ("jsonrpc", Json.Str "2.0"); ("id", Json.Null); ("error", Json.Obj [ ("code", Json.Int (-32700)); ("message", Json.Str why) ]) ]))
     | None ->
         if !eof then status := Some (if !shutdown then 0 else 1)
-        else Hashtbl.iter (fun _ (d : doc) -> if d.dirty then (try check_doc c d with e -> log "the check of %s raised %s" d.path (Printexc.to_string e))) docs
+        else if dirty then Hashtbl.iter (fun _ (d : doc) -> if d.dirty then (try check_doc c d with e -> log "the check of %s raised %s" d.path (Printexc.to_string e))) docs
+        else
+          (* one document, then a look at what the editor has sent meanwhile *)
+          (match Hashtbl.fold (fun _ (d : doc) acc -> if acc = None && d.unverified then Some d else acc) docs None with
+           | Some d -> (try verify_doc c d with e -> log "the check of %s raised %s" d.path (Printexc.to_string e))
+           | None -> ())
   done;
   Option.get !status

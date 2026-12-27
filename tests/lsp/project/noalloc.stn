@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# An error that only the checks of code generation find (section 9.6).
+noalloc fn build(n: Int) -> Array[Int]:
+    [n, n]
+
+fn main():
+    print(f"{len(build(1))}")

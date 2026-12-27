@@ -143,3 +143,26 @@ jobs:
       - name: The fuzzer's own checks
         # a compiler with a planted bug of each kind must be caught (tests/fuzz/selftest.sh)
         run: tests/fuzz/selftest.sh
+
+  tools:
+    name: tools (fmt, doc, lsp)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OCaml and dune
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ocaml-nox ocaml-dune gcc
+      - name: Build
+        run: dune build
+      - name: Formatter
+        # the one style on reviewed files; every program of the repository and of the fuzzer formats,
+        # stays as it is when formatted again, and still gives its golden output (tests/fmt.sh)
+        run: tests/fmt.sh
+      - name: Documentation tool
+        # the pages of a program and its module are the reviewed ones (tests/doc.sh)
+        run: tests/doc.sh
+      - name: Language server
+        # sessions with the server about tests/lsp/project (tests/lsp.sh)
+        run: tests/lsp.sh

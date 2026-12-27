@@ -187,8 +187,10 @@ let entries_of ~(all : bool) (file : Syntax.file) (src : string) (prog : Types.t
     | IFn f -> f.floc.line | IType t -> t.tloc.line | ITrait t -> t.trloc.line | IImpl i -> i.iloc.line
     | IConst (_, _, _, _, l) -> l.line | ITest t -> t.tsloc.line | IImport (_, _, l) -> l.line in
   (* where each item ends: the line before the next one starts *)
-  let starts = List.sort_uniq compare (List.map line_of file.items) in
-  let end_of line = match List.find_opt (fun s -> s > line) starts with Some s -> s - 1 | None -> Array.length lines in
+  let next_start = Hashtbl.create 64 in
+  let rec link = function a :: (b :: _ as rest) -> Hashtbl.replace next_start a b; link rest | _ -> () in
+  link (List.sort_uniq compare (List.map line_of file.items));
+  let end_of line = match Hashtbl.find_opt next_start line with Some s -> s - 1 | None -> Array.length lines in
   let code text b = Buffer.add_string b "<pre><code>"; html_escape_to b text; Buffer.add_string b "</code></pre>\n" in
   let fn_body (fd : fn_def) doc b =
     Buffer.add_string b (effects_line fd (sig_of fd));

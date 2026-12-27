@@ -13,16 +13,30 @@ rename app.stn 25:9 item
 rename app.stn 16:5 n
   {"error":"'n' is already a name in this function (line 14)"}
 rename app.stn 16:5 match
-  {"error":"'match' is not a name a variable can have"}
+  {"error":"'match' is not a name a variable or a function can have"}
 rename app.stn 16:5 twice
   {"error":"'twice' is already a name in this function (line 15)"}
 rename app.stn 16:5 Total
-  {"error":"'Total' is not a name a variable can have"}
-prepare app.stn 15:15
+  {"error":"'Total' is not a name a variable or a function can have"}
+prepare app.stn 5:6
   null
-rename app.stn 15:15 thrice
-  {"error":"only a variable or a parameter can be renamed here yet"}
-rename app.stn 5:6 Figure
-  {"error":"'Figure' is not a name a variable can have"}
+rename app.stn 5:6 figure
+  {"error":"only a variable, a parameter or a function written at the top of a file can be renamed yet"}
+rename app.stn 14:16 parse
+  {"error":"only a variable, a parameter or a function written at the top of a file can be renamed yet"}
+diagnostics names.stn
+  []
+prepare names.stn 12:13
+  {"start":{"line":11,"character":12},"end":{"line":11,"character":19}}
+rename names.stn 12:13 gauge
+  {"changes":{"$ROOT/names.stn":[{"range":{"start":{"line":7,"character":3},"end":{"line":7,"character":10}},"newText":"gauge"},{"range":{"start":{"line":11,"character":12},"end":{"line":11,"character":19}},"newText":"gauge"}]}}
+rename app.stn 10:4 double
+  {"changes":{"$ROOT/app.stn":[{"range":{"start":{"line":9,"character":3},"end":{"line":9,"character":8}},"newText":"double"},{"range":{"start":{"line":14,"character":12},"end":{"line":14,"character":17}},"newText":"double"},{"range":{"start":{"line":32,"character":17},"end":{"line":32,"character":22}},"newText":"double"}]}}
+rename app.stn 34:18 plus
+  {"changes":{"$ROOT/app.stn":[{"range":{"start":{"line":33,"character":16},"end":{"line":33,"character":19}},"newText":"plus"}],"$ROOT/geometry/vec.stn":[{"range":{"start":{"line":7,"character":3},"end":{"line":7,"character":6}},"newText":"plus"}]}}
+rename names.stn 5:4 extent
+  {"error":"'size' is also written at names.stn:3, where it is not a call of this function that the checker knows; rename it by hand"}
+rename app.stn 10:4 load
+  {"error":"'load' is already written in the program (app.stn:13)"}
 rename app.stn 16:5 doubled
   {"error":"the program has an error; a rename is checked against a program that compiles"}

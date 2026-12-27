@@ -7,6 +7,7 @@
 # - A formatted program whose white space is then spoilt (indentation doubled, spaces at the ends
 #   of lines, empty lines repeated, CR LF line ends) formats back to the same text: the style does
 #   not depend on how a file was written.
+# - The programs the fuzzer makes format, and stay as they are when formatted again.
 # - A formatted program does what it did: each program of tests/run, formatted, gives its golden
 #   output on the reference interpreter.
 # - --check lists the files that are not formatted and changes none; a file that does not parse
@@ -51,6 +52,22 @@ done
 "$starnite" fmt "$tmp/spoilt" > "$tmp/out" 2>&1; st=$?
 if [ $st = 0 ] && diff -r "$tmp/tree" "$tmp/spoilt" > "$tmp/diff" 2>&1; then ok
 else bad "a program with spoilt white space does not format back (status $st)"; head -10 "$tmp/out" "$tmp/diff"; fi
+
+# programs the fuzzer makes (section 21.2), which use what the corpus may not; one that is split
+# across two files is printed as both at once, and is left out
+fuzz="$root/_build/default/tests/fuzz/fuzz.exe"
+if [ -x "$fuzz" ]; then
+    mkdir -p "$tmp/fuzz"
+    for seed in $(seq 1 80); do
+        "$fuzz" --print --seed "$seed" --count 1 > "$tmp/fuzz/p$seed.stn" 2> /dev/null
+        if [ "$(head -1 "$tmp/fuzz/p$seed.stn")" = "# module" ] || [ ! -s "$tmp/fuzz/p$seed.stn" ]; then rm -f "$tmp/fuzz/p$seed.stn"; fi
+    done
+    made=$(find "$tmp/fuzz" -name '*.stn' | wc -l)
+    "$starnite" fmt "$tmp/fuzz" > "$tmp/out" 2>&1; st=$?
+    "$starnite" fmt --check "$tmp/fuzz" > "$tmp/out2" 2>&1; st2=$?
+    if [ "$made" -ge 20 ] && [ $st = 0 ] && [ $st2 = 0 ]; then ok
+    else bad "the fuzzer's programs: $made made, status $st, then $st2"; head -5 "$tmp/out" "$tmp/out2"; fi
+else bad "the fuzzer is not built (dune build)"; fi
 
 # what the formatted programs do
 cat > "$tmp/one.sh" <<'ONE'

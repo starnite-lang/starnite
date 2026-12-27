@@ -40,6 +40,12 @@ let is_digit c = c >= '0' && c <= '9'
 let is_alpha c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_'
 let is_alnum c = is_alpha c || is_digit c
 
+(* The operators of two characters, as the lexer has them, by their two characters. *)
+let two_chars : bool array =
+  let t = Array.make 65536 false in
+  List.iter (fun o -> if String.length o = 2 then t.((Char.code o.[0] lsl 8) lor Char.code o.[1]) <- true) Lexer.ops2;
+  t
+
 (* The lines of a file, each as its tokens and its comment. The boundaries are those of
    Lexer.raw_lex; where the two disagree the check at the end refuses the result. *)
 let scan (src : string) : line list =
@@ -144,8 +150,7 @@ let scan (src : string) : line list =
     end
     else begin
       let st = !i in
-      let two = if !i + 2 <= n then String.sub src !i 2 else "" in
-      if List.mem two Lexer.ops2 then i := !i + 2 else incr i;
+      if !i + 1 < n && two_chars.((Char.code c lsl 8) lor Char.code src.[!i + 1]) then i := !i + 2 else incr i;
       push Op st
     end
   done;
@@ -159,8 +164,16 @@ let closer (t : tok) = t.k = Op && (t.text = ")" || t.text = "]" || t.text = "}"
 let is_upper s = s <> "" && s.[0] >= 'A' && s.[0] <= 'Z'
 let keyword (t : tok) = t.k = Word && Lexer.is_kw t.text
 
-let binary_ops = [ "+"; "-"; "*"; "/"; "%"; "+%"; "-%"; "*%"; "=="; "!="; "<"; "<="; ">"; ">="; "&"; "|";
-                   "="; "+="; "-="; "*="; "/="; "%="; "->" ]
+let binary_op = function
+  | "+" | "-" | "*" | "/" | "%" | "+%" | "-%" | "*%" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "&" | "|"
+  | "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "->" -> true
+  | _ -> false
+
+(* the operators that make a line go on from the one before, as the lexer has them *)
+let continuation_table : (string, unit) Hashtbl.t =
+  let t = Hashtbl.create 31 in
+  List.iter (fun o -> Hashtbl.replace t o ()) Lexer.continuation_ops;
+  t
 
 (* words that are keywords only at the start of a statement, where a value follows them *)
 let statement_words = [ "assert"; "assert_snapshot"; "catch" ]
@@ -257,7 +270,7 @@ let render (toks : tok array) ~(first : bool) ~(depth : int) ~(after_operand : b
       | None -> false
       | Some p ->
           let pr = roles.(j - 1) in
-          let binary (x : tok) r = x.k = Op && r = Plain && List.mem x.text binary_ops in
+          let binary (x : tok) r = x.k = Op && r = Plain && binary_op x.text in
           if is_op p "(" || is_op p "[" then false
           else if is_op p "{" then pr = Table_open
           else if is_op t ")" || is_op t "]" then false
@@ -320,9 +333,8 @@ let width (s : string) : int =
   String.iter (fun c -> if Char.code c land 0xC0 <> 0x80 then incr n) s;
   !n
 
-(* The text of a file in the one style. *)
-let layout_text (src : string) : string =
-  let lines = Array.of_list (scan src) in
+(* The lines of a file in the one style. *)
+let layout (lines : line array) ~(size : int) : string =
   let nl = Array.length lines in
   let code i = Array.length lines.(i).toks > 0 in
   (* which lines start a statement, as the lexer of pass 1 decides it: a line continues the one
@@ -336,7 +348,7 @@ let layout_text (src : string) : string =
       let toks = lines.(i).toks in
       let t0 = toks.(0) in
       starts.(i) <- !depth = 0
-                    && not ((t0.k = Op && List.mem t0.text Lexer.continuation_ops && not (t0.text = "-" && arm_follows toks))
+                    && not ((t0.k = Op && Hashtbl.mem continuation_table t0.text && not (t0.text = "-" && arm_follows toks))
                             || is_word t0 "and" || is_word t0 "or");
       Array.iter (fun t -> if opener t then incr depth else if closer t && !depth > 0 then decr depth) toks
     end
@@ -443,7 +455,7 @@ let layout_text (src : string) : string =
       i := !j
     end else incr i
   done;
-  let b = Buffer.create (String.length src + 64) in
+  let b = Buffer.create (size + 64) in
   let blank = ref false and any = ref false in
   for i = 0 to nl - 1 do
     let l = lines.(i) in
@@ -463,33 +475,52 @@ let layout_text (src : string) : string =
   done;
   Buffer.contents b
 
-(* The tokens of pass 1 with their positions left out. *)
-let tokens_of file (src : string) : Lexer.tok array =
-  Array.map (fun (t : Lexer.token) ->
+(* The tokens pass 1 reads in a text, with their positions left out, as one short value: two
+   texts have the same one when they are the same tokens in the same blocks. The tokens
+   themselves are let go, since a large file has many. *)
+let token_digest file (src : string) : Digest.t =
+  let b = Buffer.create (String.length src) in
+  let str s = Buffer.add_string b (string_of_int (String.length s)); Buffer.add_char b ':'; Buffer.add_string b s in
+  let tag c s = Buffer.add_char b c; str s in
+  Array.iter (fun (t : Lexer.token) ->
       match t.t with
-      | Lexer.FSTR parts -> Lexer.FSTR (List.map (function Lexer.RExpr (s, _) -> Lexer.RExpr (s, Syntax.noloc) | p -> p) parts)
-      | t -> t) (Lexer.tokenize file src)
+      | Lexer.IDENT s -> tag 'i' s
+      | Lexer.KW s -> tag 'k' s
+      | Lexer.INT s -> tag 'n' s
+      (* by its bits, so that no two different numbers pass for one *)
+      | Lexer.FLOAT f -> tag 'f' (Int64.to_string (Int64.bits_of_float f))
+      | Lexer.STR s -> tag 's' s
+      | Lexer.FSTR parts ->
+          Buffer.add_char b 'F';
+          List.iter (function Lexer.RLit s -> tag 'l' s | Lexer.RExpr (s, _) -> tag 'e' s) parts;
+          Buffer.add_char b ';'
+      | Lexer.CHAR c -> tag 'c' (string_of_int c)
+      | Lexer.DUR (n, u) -> tag 'd' (Int64.to_string n); str u
+      | Lexer.OP s -> tag 'o' s
+      | Lexer.NEWLINE -> Buffer.add_char b 'N'
+      | Lexer.INDENT -> Buffer.add_char b '>'
+      | Lexer.DEDENT -> Buffer.add_char b '<'
+      | Lexer.EOF -> Buffer.add_char b 'E') (Lexer.tokenize file src);
+  Digest.string (Buffer.contents b)
 
-let comments_of (src : string) : string list =
-  List.filter_map (fun l -> Option.map comment_text l.comment) (scan src)
+let layout_text (src : string) : string = layout (Array.of_list (scan src)) ~size:(String.length src)
+
+let comments_of (lines : line list) : string list = List.filter_map (fun l -> Option.map comment_text l.comment) lines
 
 (* [format file src] is the text of [src] in the one style. Raises Syntax.Error when the file does
    not lex, and Unstable when the result would not read as the same program: a fault of the
    formatter, which then changes nothing. *)
 let format (file : string) (src : string) : string =
-  let before = tokens_of file src in
-  let out = layout_text src in
+  let lines = scan src in
+  let out = layout (Array.of_list lines) ~size:(String.length src) in
+  (* a file that is in the style already is the commonest case, and needs no more than this *)
   if out = src then src
   else begin
-    let after = try tokens_of file out with Syntax.Error (_, l, m) -> raise (Unstable (Printf.sprintf "the result does not read: %s at line %d" m l.line)) in
-    if Array.length before <> Array.length after then raise (Unstable "the result has other tokens");
-    Array.iteri (fun i t ->
-        (* a float compares by its bits, so that a NaN could never pass for a difference *)
-        let same = match t, after.(i) with
-          | Lexer.FLOAT a, Lexer.FLOAT b -> Int64.bits_of_float a = Int64.bits_of_float b
-          | a, b -> a = b in
-        if not same then raise (Unstable (Printf.sprintf "token %d of the result is another" i))) before;
-    if comments_of src <> comments_of out then raise (Unstable "the result has other comments");
+    let comments = comments_of lines in
+    let before = token_digest file src in
+    let after = try token_digest file out with Syntax.Error (_, l, m) -> raise (Unstable (Printf.sprintf "the result does not read: %s at line %d" m l.line)) in
+    if before <> after then raise (Unstable "the result has other tokens");
+    if comments <> comments_of (scan out) then raise (Unstable "the result has other comments");
     out
   end
 
@@ -510,12 +541,17 @@ let rec files_under (path : string) : string list =
            else [])
   else [ path ]
 
-(* The new text takes the place of the old in one step, so that a file is never left half written. *)
+(* The new text takes the place of the old in one step, so that a file is never left half written.
+   It is written beside the file it replaces, to a name that must not exist yet, so that nothing
+   else is ever written over; a link to a file stays a link, and the file it names is replaced. *)
 let write_file (file : string) (text : string) =
-  let tmp = file ^ ".fmt.tmp" in
-  let perm = try (Unix.stat file).Unix.st_perm with Unix.Unix_error _ -> 0o644 in
-  Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_trunc; Open_binary ] perm tmp (fun oc -> output_string oc text);
-  Unix.rename tmp file
+  let target = try Unix.realpath file with Unix.Unix_error _ -> file in
+  let tmp = Printf.sprintf "%s.%d.fmt.tmp" target (Unix.getpid ()) in
+  let perm = try (Unix.stat target).Unix.st_perm with Unix.Unix_error _ -> 0o644 in
+  (try
+     Out_channel.with_open_gen [ Open_wronly; Open_creat; Open_excl; Open_binary ] perm tmp (fun oc -> output_string oc text);
+     Unix.rename tmp target
+   with e -> (try Sys.remove tmp with Sys_error _ -> ()); raise e)
 
 let usage = {|usage: starnite fmt [--check] <file.stn or directory>...
        starnite fmt [--check] -          format standard input to standard output
@@ -552,7 +588,10 @@ let main ~(parse : string -> string -> unit) ~(report : string -> Syntax.loc -> 
                       one file src ~emit:(fun out ->
                           if out <> src then
                             if check then (print_endline file; status := max !status 1)
-                            else write_file file out)
+                            else
+                              try write_file file out with
+                              | Sys_error m -> Printf.eprintf "error: %s\n" m; status := max !status 1
+                              | Unix.Unix_error (e, _, _) -> Printf.eprintf "error: %s: %s\n" file (Unix.error_message e); status := max !status 1)
                   | exception Sys_error m -> Printf.eprintf "error: %s\n" m; status := max !status 1) files
           | exception Sys_error m -> Printf.eprintf "error: %s\n" m; status := max !status 1) paths;
     !status

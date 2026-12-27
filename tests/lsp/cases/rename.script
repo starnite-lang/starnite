@@ -1,4 +1,4 @@
-# Renaming a variable or a parameter.
+# Renaming a variable, a parameter or a function.
 open app.stn
 diagnostics app.stn
 prepare app.stn 16:5
@@ -14,10 +14,22 @@ rename app.stn 16:5 n
 rename app.stn 16:5 match
 rename app.stn 16:5 twice
 rename app.stn 16:5 Total
-# refused: what is not a variable
-prepare app.stn 15:15
-rename app.stn 15:15 thrice
-rename app.stn 5:6 Figure
+# refused: what is none of them
+prepare app.stn 5:6
+rename app.stn 5:6 figure
+rename app.stn 14:16 parse
+# a function, from a call: its definition and every call, and not the variable of the same name
+open names.stn
+diagnostics names.stn
+prepare names.stn 12:13
+rename names.stn 12:13 gauge
+# from its definition
+rename app.stn 10:4 double
+# a function of a module, from the program that imports it: both files change
+rename app.stn 34:18 plus
+# refused: a name that is also the name of a field, and a name the program already has
+rename names.stn 5:4 extent
+rename app.stn 10:4 load
 # refused: a program with an error
 edit app.stn 11:5-11:6 "q"
 rename app.stn 16:5 doubled
