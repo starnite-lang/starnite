@@ -30,6 +30,7 @@ type st = {
   mutable freq : float;
   mutable nlabel : int;
   mutable out_size : int;
+  mutable hoisted : (int64 * int) list;     (* wide constants used in loops, each made once on entry *)
 }
 
 let ins st i = st.out <- { ins = i; xuse = []; xdef = []; freq = st.freq; keep = false } :: st.out
@@ -67,6 +68,11 @@ let fmem st ty x = { no_mem with sym = Some (pool_sym st (fbits ty x) (size_of t
 let ireg st ty (o : operand) : int =
   match o with
   | V n -> r n
+  | C k when ty = I64 && not (fits32 k) && st.freq >= 10.0 -> (
+      (* a constant too wide to be part of an instruction, in a loop: one register holds it for the function *)
+      match List.assoc_opt k st.hoisted with
+      | Some t -> t
+      | None -> let t = tmp st I64 in st.hoisted <- (k, t) :: st.hoisted; t)
   | C k -> let t = tmp st (if ty = I64 then I64 else I32) in ins st (X.Mov (sz ty, X.Reg t, X.Imm k)); t
   | G (s, off) ->
       let t = tmp st I64 in
@@ -364,8 +370,9 @@ let div_const st ty (rem : bool) (d : int) (x : int) (k : int64) =
     let x64 = if ty = I64 then x else (let t = tmp st I64 in ins st (X.Movsx (X.Q, t, X.L, X.Reg x)); t) in
     let m, sh = magic64 k in
     let q = tmp st I64 in
-    ins st (X.Mov (X.Q, X.Reg X.rax, X.Imm m));
-    ins st (X.Imul1 (X.Q, X.Reg x64));
+    let mr = ireg st I64 (C m) in
+    ins st (X.Mov (X.Q, X.Reg X.rax, X.Reg x64));
+    ins st (X.Imul1 (X.Q, X.Reg mr));
     ins st (X.Mov (X.Q, X.Reg q, X.Reg X.rdx));
     if Int64.compare k 0L > 0 && Int64.compare m 0L < 0 then ins st (X.Alu (X.Add, X.Q, X.Reg q, X.Reg x64));
     if Int64.compare k 0L < 0 && Int64.compare m 0L > 0 then ins st (X.Alu (X.Sub, X.Q, X.Reg q, X.Reg x64));
@@ -388,6 +395,82 @@ let div_const st ty (rem : bool) (d : int) (x : int) (k : int64) =
       else begin ins st (X.Mov (X.Q, X.Reg p, X.Imm k)); ins st (X.Imul (X.Q, p, X.Reg q2)) end;
       let u = tmp st I64 in
       ins st (X.Mov (X.Q, X.Reg u, X.Reg x64));
+      ins st (X.Alu (X.Sub, X.Q, X.Reg u, X.Reg p));
+      ins st (X.Mov (s, X.Reg d, X.Reg u))
+    end
+  end
+
+(* the multiplier, the shift, and whether the longer sequence is needed, that divide an unsigned
+   64-bit number by d, for d of 2 and more (Hacker's Delight, second edition, figure 10-2) *)
+let magicu64 (d : int64) : int64 * int * bool =
+  let ult a b = Int64.unsigned_compare a b < 0 and uge a b = Int64.unsigned_compare a b >= 0 in
+  let two63 = Int64.min_int in
+  let nc = Int64.sub (-1L) (Int64.unsigned_rem (Int64.neg d) d) in
+  let p = ref 63 in
+  let q1 = ref (Int64.unsigned_div two63 nc) in
+  let r1 = ref (Int64.sub two63 (Int64.mul !q1 nc)) in
+  let q2 = ref (Int64.unsigned_div Int64.max_int d) in
+  let r2 = ref (Int64.sub Int64.max_int (Int64.mul !q2 d)) in
+  let add = ref false in
+  let again = ref true in
+  while !again do
+    incr p;
+    if uge !r1 (Int64.sub nc !r1) then begin q1 := Int64.add (Int64.shift_left !q1 1) 1L; r1 := Int64.sub (Int64.shift_left !r1 1) nc end
+    else begin q1 := Int64.shift_left !q1 1; r1 := Int64.shift_left !r1 1 end;
+    if uge (Int64.add !r2 1L) (Int64.sub d !r2) then begin
+      if uge !q2 Int64.max_int then add := true;
+      q2 := Int64.add (Int64.shift_left !q2 1) 1L;
+      r2 := Int64.sub (Int64.add (Int64.shift_left !r2 1) 1L) d
+    end else begin
+      if uge !q2 two63 then add := true;
+      q2 := Int64.shift_left !q2 1;
+      r2 := Int64.add (Int64.shift_left !r2 1) 1L
+    end;
+    let delta = Int64.sub (Int64.sub d 1L) !r2 in
+    again := !p < 128 && (ult !q1 delta || (!q1 = delta && !r1 = 0L))
+  done;
+  (Int64.add !q2 1L, !p - 64, !add)
+
+(* d = x / k or x % k for a constant k, unsigned, without a division. A 32-bit number times
+   2^64 / k rounded up has the quotient as its upper half; a 64-bit one takes the multiplier
+   above and, for some divisors, one more step. *)
+let udiv_const st ty (rem : bool) (d : int) (x : int) (k : int64) =
+  let s = sz ty in
+  let pow2 = Int64.logand k (Int64.pred k) = 0L in
+  if pow2 then begin
+    let n = (let rec go n v = if v = 1L then n else go (n + 1) (Int64.shift_right_logical v 1) in go 0 k) in
+    ins st (X.Mov (s, X.Reg d, X.Reg x));
+    if rem then ins st (X.Alu (X.And, s, X.Reg d, iopnd st ty (C (Int64.pred k)))) else ins st (X.ShImm (X.Shr, s, X.Reg d, n))
+  end else begin
+    let q = tmp st I64 in
+    if ty = I32 then begin
+      let m = Int64.add (Int64.unsigned_div (-1L) k) 1L in         (* 2^64 / k, rounded up: k does not divide 2^64 *)
+      let mr = ireg st I64 (C m) in
+      ins_keep st (X.Mov (X.L, X.Reg X.rax, X.Reg x));
+      ins st (X.Mul1 (X.Q, X.Reg mr));
+      ins st (X.Mov (X.Q, X.Reg q, X.Reg X.rdx))
+    end else begin
+      let m, sh, add = magicu64 k in
+      let mr = ireg st I64 (C m) in
+      ins st (X.Mov (X.Q, X.Reg X.rax, X.Reg x));
+      ins st (X.Mul1 (X.Q, X.Reg mr));
+      ins st (X.Mov (X.Q, X.Reg q, X.Reg X.rdx));
+      if add then begin
+        let t = tmp st I64 in
+        ins st (X.Mov (X.Q, X.Reg t, X.Reg x));
+        ins st (X.Alu (X.Sub, X.Q, X.Reg t, X.Reg q));
+        ins st (X.ShImm (X.Shr, X.Q, X.Reg t, 1));
+        ins st (X.Alu (X.Add, X.Q, X.Reg q, X.Reg t));
+        if sh > 1 then ins st (X.ShImm (X.Shr, X.Q, X.Reg q, sh - 1))
+      end else if sh > 0 then ins st (X.ShImm (X.Shr, X.Q, X.Reg q, sh))
+    end;
+    if not rem then ins st (X.Mov (s, X.Reg d, X.Reg q))
+    else begin
+      let p = tmp st I64 in
+      if fits32 k then ins st (X.Imul3 (X.Q, p, X.Reg q, Int64.to_int k))
+      else begin ins st (X.Mov (X.Q, X.Reg p, X.Imm k)); ins st (X.Imul (X.Q, p, X.Reg q)) end;
+      let u = tmp st I64 in
+      ins st (X.Mov (X.Q, X.Reg u, X.Reg x));
       ins st (X.Alu (X.Sub, X.Q, X.Reg u, X.Reg p));
       ins st (X.Mov (s, X.Reg d, X.Reg u))
     end
@@ -447,6 +530,8 @@ let sel st (i : instr) =
           ins st (X.Sh (k, sz ty, X.Reg d)))
   | Bin (((SDiv | SRem) as op), V x, C k) when k <> 0L && k <> 1L && k <> -1L && k <> Int64.min_int && Fold.norm ty k <> Fold.norm ty (Int64.shift_left 1L (Fold.bits ty - 1)) ->
       div_const st ty (op = SRem) d (r x) k
+  | Bin (((UDiv | URem) as op), V x, C k) when Fold.zext ty k <> 0L && Fold.zext ty k <> 1L && (ty = I32 || ty = I64) ->
+      udiv_const st ty (op = URem) d (r x) (Fold.zext ty k)
   | Bin (((SDiv | SRem | UDiv | URem) as op), a, b) ->
       let rb = ireg st ty b in
       mov_to st ty X.rax a;
@@ -756,7 +841,7 @@ let select (pool : pool) (local : string -> bool) (f : func) : mfunc =
            | { op = Ovf _; dst2 } :: _ when dst2 = c -> fused.(c) <- true
            | _ -> ())
        | _ -> ()));
-  let st = { f; pool; local; def; nuses; deferred; fused; out = []; freq = 1.0; nlabel = f.nblocks; out_size = 0 } in
+  let st = { f; pool; local; def; nuses; deferred; fused; out = []; freq = 1.0; nlabel = f.nblocks; out_size = 0; hoisted = [] } in
   (* Cold blocks: those that end in a trap, those a branch marked unlikely leads to, and those
      reached only from cold blocks. The layout is reverse postorder with the cold blocks after
      all the others, so the likely path runs straight. *)
@@ -811,6 +896,7 @@ let select (pool : pool) (local : string -> bool) (f : func) : mfunc =
       | PGroup ps, ls -> List.iter2 (fun (t, v) loc -> take t v loc) ps ls
       | PByval (v, _, _), [ LStack off ] -> ins st (X.Lea (X.Q, r v, incoming off))
       | _ -> failwith "isel: a parameter without a place") f.params locs;
+  let entry_len = List.length st.out in
   Array.iteri (fun idx b ->
       let blk = f.blocks.(b) in
       st.freq <- (match cfg.Cfg.depth.(b) with 0 -> 1.0 | 1 -> 10.0 | 2 -> 100.0 | 3 -> 1000.0 | _ -> 10000.0) *. (if cold b then 0.01 else 1.0);
@@ -821,4 +907,11 @@ let select (pool : pool) (local : string -> bool) (f : func) : mfunc =
        | None -> ());
       let next = if idx + 1 < Array.length order then order.(idx + 1) else -1 in
       sel_term st blk.term next) order;
-  { mname = f.name; mf = f; code = Array.of_list (List.rev st.out); out_size = st.out_size; mglobal = not f.static }
+  let code = List.rev st.out in
+  let code =
+    if st.hoisted = [] then code
+    else begin
+      let consts = List.rev_map (fun (k, t) -> { ins = X.Mov (X.Q, X.Reg t, X.Imm k); xuse = []; xdef = []; freq = 1.0; keep = false }) st.hoisted in
+      List.filteri (fun i _ -> i < entry_len) code @ consts @ List.filteri (fun i _ -> i >= entry_len) code
+    end in
+  { mname = f.name; mf = f; code = Array.of_list code; out_size = st.out_size; mglobal = not f.static }

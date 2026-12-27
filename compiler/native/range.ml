@@ -134,7 +134,9 @@ let edges st (blk : int) (stop : int) (k : operand -> bool -> unit) =
   while !x <> stop && !x <> 0 && !steps < 48 do
     incr steps;
     let p = st.cfg.Cfg.idom.(!x) in
-    (match st.f.blocks.(!x).preds, st.f.blocks.(p).term with
+    (* the ways into the block from outside it: a loop's own way back round does not count *)
+    let outer = List.filter (fun q -> not (Cfg.dominates st.cfg !x q)) st.f.blocks.(!x).preds in
+    (match outer, st.f.blocks.(p).term with
      | [ q ], Br (c, t, e, _) when q = p && t <> e -> k c (!x = t)
      | _ -> ());
     x := p
