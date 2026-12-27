@@ -48,6 +48,11 @@ if grep -q 'stn_index_sure(' "$tmp/fault.c"; then
         else echo "FAIL checks/compiler fault: exit $code"; head -5 "$tmp/out"; fail=$((fail + 1)); fi
     else echo "FAIL checks/compiler fault: the C did not build"; head -5 "$tmp/cc.log"; fail=$((fail + 1)); fi
 else echo "FAIL checks/compiler fault: the check of the index was not removed"; fail=$((fail + 1)); fi
+# a build that keeps the removed checks says so in the C it writes, so that whatever compiles the
+# file, the C compiler or another backend, needs no flag of its own
+STN_CHECK_RANGES=1 "$starnite" emit-c --release "$tmp/fault.stn" > "$tmp/kept.c" 2>&1
+if grep -q '^#define STN_CHECK_RANGES 1' "$tmp/kept.c" && ! grep -q '^#define STN_CHECK_RANGES' "$tmp/fault.c"; then pass=$((pass + 1))
+else echo "FAIL checks/the generated C does not say that removed checks are kept"; fail=$((fail + 1)); fi
 # the gate: in the search of bench/pool_bfs one ref check is left, where a node leaves the queue,
 # and none in the loop over its edges
 "$starnite" check --explain-checks bench/pool_bfs/bfs.stn > "$tmp/out" 2>&1
