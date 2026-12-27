@@ -40,7 +40,7 @@ Exit status follows section 11.5: 0 on success, 1 when an error reaches `main`, 
 
 | Directory | Contents | Licence |
 |---|---|---|
-| `compiler/` | The bootstrap compiler: `lexer.ml`, `parser.ml` (pass 1), `loader.ml` (the imports of pass 2), `typecheck.ml` and `exhaust.ml` (passes 2 to 6), `interp.ml` (the reference interpreter), `cgen.ml` (passes 10, 13 and 16), `main.ml` (the `starnite` command) | GPL-3.0-or-later |
+| `compiler/` | The bootstrap compiler: `lexer.ml`, `parser.ml` (pass 1), `loader.ml` (the imports of pass 2), `typecheck.ml` and `exhaust.ml` (passes 2 to 6), `resource.ml` (resources, typestate and `with`), `interp.ml` (the reference interpreter), `cgen.ml` (passes 10, 13 and 16), `main.ml` (the `starnite` command) | GPL-3.0-or-later |
 | `runtime/` | The C runtime: heap block header, allocator, strings, arrays, closures, errors, traps | Apache-2.0 |
 | `stdlib/` | `prelude.stn`, the core prelude loaded before every module | Apache-2.0 |
 | `tests/` | The conformance corpus (`tests/run.sh`) | GPL-3.0-or-later |
@@ -102,6 +102,38 @@ Not done yet:
 
 - the last oracle of the fuzzer of section 21.2, comparing each optional pass on and off, which waits for the optional passes
 - `split_at_mut`, `Slice[T]` and `StrView` of the `array` and `str` modules: they are views into a borrowed buffer, which the `local` mode of milestone 3 is for (section 10.5), and `swap` covers the common case of two parts of one array; and a search function over arrays, which the draft names without a signature
+
+## Milestone 4 so far
+
+- **Resource types (section 6.3).** A type declared `resource type` is consumed exactly once: handed to a `take` parameter, taken apart by a pattern that names its parts, or returned. It is never copied and never let go without a word, so a struct, data type, Option, tuple or array that holds one is a resource too, and has to be declared one (E0410). Using one after it was consumed is E0302, leaving a scope, a function or a turn of a loop with one still live is E0412, a closure that captures one is E0411, and a call that can fail while one is live is E0414, since the failure would leave without consuming it. `for x in take xs:` consumes an array of them.
+- **Typestate (section 6.4).** The arguments of a resource type that are not types are states, which are never declared: `File[Open]`, `Sock[Closed]`. A function asks for a state by its parameter's type, and changes it with `mut s: Sock[Closed -> Connected]`; a call in the wrong state is E0415, and two paths that leave a resource in different states are E0420. States are checked and then erased: the generated C has none of them.
+
+  ```
+  resource type Sock[S] = struct(id: Int)
+
+  fn connect(mut s: Sock[Closed -> Connected]) ! io, NetError: ...
+  fn send(mut s: Sock[Connected], data: Str) ! io, NetError: ...
+  fn close(take s: Sock[Connected]) ! io: ...
+  ```
+- **`with` (section 6.5).** `with f = open(path): ...` binds a resource for a block. Whatever the block did not consume is abandoned where the block is left: at its end, by `return`, `break` or `continue`, and by a failure, which goes on after the cleanup. Abandoning is the `Abandon` trait of the prelude; a struct of resources has it derived, and a state can have its own impl. A state declared `NoAbandon` cannot be live where a call can fail (E0413). The compiler writes each way out in place: a block that cannot fail has no failure path, and one that consumes its resource on some paths only carries one flag. `tests/run/resource_typestate.stn`, `resource_with_states.stn`, `resource_containers.stn`.
+- **Effects and handlers (sections 7.3, 7.4).** `effect Ask: fn ask(what: Str) -> Int` declares operations. A function that performs one lists the effect after `!` (a private function has it inferred), and `handle e:` gives each operation an arm. An arm that ends with `resume v` carries on where the operation was performed, with `v` as its value; an arm that ends with a value makes it the value of the whole handle, and everything between the operation and the handle is left, with every `with` on the way cleaning up. A handle may cover several effects; `handle e by h` takes a handler value, which is a struct of functions with the effect's name. Effects take type parameters (`State[T]`).
+
+  ```
+  effect Ask:
+      fn ask(what: Str) -> Int
+
+  fn total(n: Int) -> Int ! Ask:
+      ask("first") + ask("second") + n
+
+  fn main() ! io:
+      let t = handle total(1):
+          ask(what) -> resume len(what)
+      print(f"{t}")
+  ```
+  A handler is handed to the functions that perform its effect as a hidden parameter, a closure that stays in the stack frame of the handle, so a handle allocates nothing. A function that hands a handler on has an instance for it, as a function given a closure has, and the C compiler writes the arm into the loop that performs the operation. An arm that does not resume leaves by the path a failure takes, with a type of its own that no written `try` catches. An effect that reaches `main` or a test unhandled is E0505, an exported function that performs one it does not list is E0503, and a handle that lacks an arm is E0506. `tests/run/effect_handlers.stn`, `effect_resume_abort.stn`, `effect_with_resource.stn`, `effect_abort_past_try.stn`, `effect_recursion.stn`.
+- **Foreign functions and trusted code (section 18).** `extern "C" from "c":` declares C functions with Starnite signatures, which are believed. Integers, floats and `Bool` cross as they are; `CStr` (made by `text.to_cstr()`) as a pointer to NUL-terminated bytes; an array of numbers declared `Slice[T]`, and a `Str`, as pointer and length, lent for the call; `Ptr[T]` as a pointer; and a `mut` number or `Ptr` as a pointer to the caller's variable, which is how C's out-parameters are written. A declaration can name the C symbol (`= extern "sqrt"`). A foreign function lists no error (E0901): a trusted wrapper turns what C returned into `fail(...)`. `Ptr[T]` is read, written and moved only inside a `trusted fn` (E0903), so the rest of a program cannot reach memory through one, and `starnite check --list-trusted` prints every trusted and foreign function of a program. A build links only the libraries whose functions the generated code calls. The interpreter cannot call C: it stands in for a few functions of the C library (`malloc`, `free`, `fopen`, `getline`, `fwrite`, `strlen` and others), on a memory of its own, so that the corpus runs on it too. `tests/run/foreign_c_library.stn`, and `tests/run/file_copy_with.stn`, which copies a file a line at a time with files as resources under `with`, puts a failure in at each step in turn, and counts the files left open: none.
+- **What it costs** (`bench/m4/run.sh`, against C at `-O2`, nanoseconds per turn): an operation performed and resumed in a loop 0.25 (C through a function pointer 1.7); an operation three calls down 0.63 (2.5); an arm that does not resume, three calls up, 3.3 (`setjmp` and `longjmp` 7.8); a failure caught three calls up 3.4 (a status returned in C 2.1: a failure allocates its value, as before this work); `with` 0.26, the same as consuming by hand and as C; a call of a C function 3.9, as in C. The file copy runs at 800 MB/s against 1090 for the same loop in C, 1.37 times its time: each line is copied into a text of its own and checked to be UTF-8, which the C loop does not do. Both hold 1.7 MiB at their peak. The generated C of every program that was there before is what it was, apart from the numbering of names; checking and generating take 2% longer.
+- Not built yet: handlers that suspend (an arm that binds the continuation), which come with tasks in milestone 6; the sub-effects of `io` (`io.fs` and the rest) and the unused-effect warning; effects in trait methods, in functions that yield and in function values (a closure performs an effect for the handle it is written in); callbacks from C, `repr(c)` structs and `Ptr.to`; the manifest's `[libraries]`, `starnite deps` and `trusted = "deny"`, which wait on the package manager; the program rules of section 17.7; abandoning on a trap; and a `File` module in the standard library (the tests and the benchmark carry their own).
 
 ## Milestone 3 so far
 

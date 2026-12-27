@@ -2549,7 +2549,21 @@ and infer_handle c l (body : Syntax.expr) (how : Syntax.handler) exp : texpr =
       let visible (info : effect_info) =
         info.emodule = tb.cur || info.emodule = "core"
         || (info.eexport && match Hashtbl.find_opt tb.imports tb.cur with Some il -> List.exists (fun (_, m) -> m = info.emodule) il | None -> false) in
-      let has (info : effect_info) (a : harm) = List.exists (fun (op, _, _) -> op = a.hop) info.eops in
+      (* an arm names its operation, with the module of the effect before it or without *)
+      let arms = List.map (fun (a : harm) ->
+          match String.index_opt a.hop '.' with
+          | None -> (a, None)
+          | Some i ->
+              let alias = String.sub a.hop 0 i in
+              let m = match Hashtbl.find_opt tb.imports tb.cur with
+                | Some il -> (match List.assoc_opt alias il with Some m -> m | None -> err "E0103" a.hloc "unknown module '%s'" alias)
+                | None -> err "E0103" a.hloc "unknown module '%s'" alias in
+              ({ a with hop = String.sub a.hop (i + 1) (String.length a.hop - i - 1) }, Some m)) arms in
+      let arm_module = List.map (fun ((a : harm), m) -> (a.hop, m)) arms in
+      let arms = List.map fst arms in
+      let has (info : effect_info) (a : harm) =
+        List.exists (fun (op, _, _) -> op = a.hop) info.eops
+        && (match List.assoc_opt a.hop arm_module with Some (Some m) -> info.emodule = m | _ -> true) in
       (* each arm is an operation of one effect in scope; a handle may handle several effects,
          and has an arm for every operation of each *)
       let effect_of (a : harm) =

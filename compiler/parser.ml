@@ -361,6 +361,8 @@ and parse_unary st =
           | _ ->
               let al = loc st in
               let name = member_name st in
+              (* the operation of an effect of another module may be written with the module: m.op(x) -> ... *)
+              let name = if accept_op st "." then name ^ "." ^ member_name st else name in
               expect_op st "(";
               let ps = comma_list st ")" (parse_param ~lambda:true) in
               expect_op st ")";

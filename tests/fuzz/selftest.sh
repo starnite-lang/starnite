@@ -22,14 +22,14 @@ code_of() { "$starnite" check --json "$1" 2>&1 | head -1 | sed -n 's/.*"code":"\
 export REAL_STARNITE=$starnite
 with_fault() { fault=$1; shift; BUGGY=$fault STARNITE="$here/buggy.sh" "$fuzz" "$@"; }
 
-# a compiler that is right: all 100 violations are rejected, with the codes they have, and none of
-# the kinds was left out
+# a compiler that is right: all 200 violations are rejected, with the codes they have, and none of
+# the kinds was left out (with the kinds of milestone 4 there are too many for 100 to reach each)
 negative_fuzzing() {
-    out=$(STARNITE="$starnite" "$fuzz" --negative-only --count 100 --seed 1 2>&1); status=$?
+    out=$(STARNITE="$starnite" "$fuzz" --negative-only --count 200 --seed 1 2>&1); status=$?
     counts=$(printf '%s\n' "$out" | sed -n 's/^  .* \([0-9][0-9]*\), *[0-9][0-9]* made of.*/\1/p')
     kinds=$(printf '%s\n' "$counts" | grep -c .)
-    if [ $status != 0 ] || ! printf '%s\n' "$out" | grep -q '^100 of 100 agreed'; then
-        bad "negative fuzzing against the compiler: it did not agree on all of 100 mutations"; printf '%s\n' "$out" | head -20
+    if [ $status != 0 ] || ! printf '%s\n' "$out" | grep -q '^200 of 200 agreed'; then
+        bad "negative fuzzing against the compiler: it did not agree on all of 200 mutations"; printf '%s\n' "$out" | head -20
     elif [ "$kinds" -lt 10 ] || printf '%s\n' "$counts" | grep -qx 0; then
         bad "negative fuzzing: a kind of violation was never tried"; printf '%s\n' "$out" | tail -20
     else ok "negative fuzzing against the compiler ($kinds kinds of violation)"; fi
