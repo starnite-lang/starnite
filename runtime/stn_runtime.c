@@ -2927,7 +2927,7 @@ void stn_runtime_exit(int status) {
     }
     /* every scope that put something on the value stack took it back at its end, on every way
        out of it, an error among them */
-    if ((status == 0 || status == 1) && stn_vs.top != (stn_vs.blk && !stn_vs.blk->prev ? stn_vs.blk->data : NULL)
+    if ((status == 0 || status == 1) && (stn_vs.nbig != 0 || stn_vs.top != (stn_vs.blk && !stn_vs.blk->prev ? stn_vs.blk->data : NULL))
         && getenv("STN_ALLOW_LEAKS") == NULL) {
         fprintf(stderr, "debug runtime: the value stack is not empty at exit; a mark was not released\n");
         exit(3);
@@ -2967,6 +2967,8 @@ void* stn_vs_alloc_slow(size_t n) {
 
 #ifdef STN_DEBUG
 void stn_vs_poison(stn_vmark m) {
+    int64_t k = stn_vs.nbig;
+    for (stn_vblock* b = stn_vs.big; b && k > m.nbig; b = b->prev, k--) memset(b->data, 0xDB, b->size);
     if (m.blk == stn_vs.blk) {
         if (stn_vs.top > m.top) memset(m.top, 0xDB, (size_t)(stn_vs.top - m.top));
         return;
@@ -2978,6 +2980,12 @@ void stn_vs_poison(stn_vmark m) {
 #endif
 
 void stn_vs_unwind(stn_vmark m) {
+    while (stn_vs.nbig > m.nbig) {
+        stn_vblock* b = stn_vs.big;
+        stn_vs.big = b->prev;
+        stn_vs.nbig--;
+        free(b);
+    }
     /* a mark taken before the stack had a block keeps the first block it was given, empty: else
        the scope of every turn of a loop that is the only user of the stack would take a block
        and give it back, by the slow path both times */
@@ -3028,6 +3036,33 @@ void stn_vs_array_grow(StnArray** pa) {
         a->cap = cap;
         return;
     }
+    if (need > STN_VS_BLOCK) {
+        if (need > (size_t)STN_MAX_ALLOC) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+        /* alone in a large block of its own: that block grows, and nothing is left behind */
+        for (stn_vblock** link = &stn_vs.big; *link; link = &(*link)->prev) {
+            stn_vblock* blk = *link;
+            if ((char*)a != blk->data) continue;
+            stn_vblock* nb = (stn_vblock*)realloc(blk, sizeof(stn_vblock) + need);
+            if (!nb) stn_trap("out of memory", "<runtime>", 0, 0, "");
+            nb->size = need;
+            *link = nb;
+            StnArray* na = (StnArray*)nb->data;
+            na->cap = cap;
+            *pa = na;
+            return;
+        }
+        stn_vblock* nb = (stn_vblock*)malloc(sizeof(stn_vblock) + need);
+        if (!nb) stn_trap("out of memory", "<runtime>", 0, 0, "");
+        nb->size = need;
+        nb->prev = stn_vs.big;
+        stn_vs.big = nb;
+        stn_vs.nbig++;
+        memcpy(nb->data, a, sizeof(StnArray) + (size_t)a->len * sz);
+        StnArray* na = (StnArray*)nb->data;
+        na->cap = cap;
+        *pa = na;
+        return;
+    }
     StnArray* b = (StnArray*)stn_vs_alloc(need);
     memcpy(b, a, sizeof(StnArray) + (size_t)a->len * sz);
     b->cap = cap;
@@ -3037,7 +3072,12 @@ void stn_vs_array_grow(StnArray** pa) {
 StnStr stn_vs_str_concat_n(int n, StnStr* parts) {
     int64_t total = 0;
     for (int i = 0; i < n; i++) total += stn_str_len(parts[i]);
+#if defined(__SIZEOF_INT128__) && defined(STN_STR_WORDS)
+    /* short enough to be kept inline: the joining of stn_str_concat_n, without its second count */
+    if (total <= STN_STR_INLINE_MAX) return stn_str_concat_n_small(n, parts, total);
+#else
     if (total <= STN_STR_INLINE_MAX) return stn_str_concat_n(n, parts);
+#endif
     if ((uint64_t)total > STN_STR_LIMIT) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
     char* d = (char*)stn_vs_alloc(STN_VS_ROUND((size_t)total + 1));
     int64_t at = 0;
@@ -3082,9 +3122,10 @@ uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out) {
 /* ---- the region of a call (stn_runtime.h) ---- */
 #define STN_RG_FIRST ((size_t)1024)
 #define STN_RG_CLASSES 7                      /* 1 KiB to 64 KiB, each twice the last */
-#define STN_RG_KEEP 64                        /* blocks kept of each size */
+#define STN_RG_KEEP_BYTES ((size_t)1 << 20)   /* what the cache keeps, at most */
+#define STN_RG_LARGEST ((STN_RG_FIRST << (STN_RG_CLASSES - 1)) - sizeof(stn_vblock))
 static stn_vblock* stn_rg_cache[STN_RG_CLASSES];
-static int stn_rg_cached[STN_RG_CLASSES];
+static size_t stn_rg_cached_bytes;
 
 static int stn_rg_class(size_t size) {
     int c = 0;
@@ -3093,23 +3134,30 @@ static int stn_rg_class(size_t size) {
     return -1;
 }
 
+static stn_vblock* stn_rg_block(size_t size) {
+    if (size > (size_t)STN_MAX_ALLOC) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    stn_vblock* b = (stn_vblock*)malloc(sizeof(stn_vblock) + size);
+    if (!b) stn_trap("out of memory", "<runtime>", 0, 0, "");
+    b->size = size;
+    return b;
+}
+
 void* stn_rg_alloc_slow(stn_region* r, size_t n) {
-    /* the next block is twice the last, up to the largest size kept, and large enough for n */
-    size_t want = r->blk ? r->blk->size * 2 + sizeof(stn_vblock) : STN_RG_FIRST - sizeof(stn_vblock);
-    size_t largest = (STN_RG_FIRST << (STN_RG_CLASSES - 1)) - sizeof(stn_vblock);
-    if (want > largest) want = largest;
-    while (want < n && want < largest) want = want * 2 + sizeof(stn_vblock);
-    stn_vblock* b = NULL;
-    if (want >= n) {
-        int c = stn_rg_class(want);
-        if (c >= 0 && stn_rg_cache[c]) { b = stn_rg_cache[c]; stn_rg_cache[c] = b->prev; stn_rg_cached[c]--; }
-    } else want = n;
-    if (!b) {
-        if (n > (size_t)STN_MAX_ALLOC) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
-        b = (stn_vblock*)malloc(sizeof(stn_vblock) + want);
-        if (!b) stn_trap("out of memory", "<runtime>", 0, 0, "");
-        b->size = want;
+    if (n > STN_RG_LARGEST) {
+        /* a block of its own, on the list of large ones; the current block stays current */
+        stn_vblock* b = stn_rg_block(n);
+        b->prev = r->big;
+        r->big = b;
+        return b->data;
     }
+    /* the next block is twice the last, up to the largest size, and large enough for n */
+    size_t want = r->blk ? r->blk->size * 2 + sizeof(stn_vblock) : STN_RG_FIRST - sizeof(stn_vblock);
+    if (want > STN_RG_LARGEST) want = STN_RG_LARGEST;
+    while (want < n) want = want * 2 + sizeof(stn_vblock);
+    stn_vblock* b = NULL;
+    int c = stn_rg_class(want);
+    if (c >= 0 && stn_rg_cache[c]) { b = stn_rg_cache[c]; stn_rg_cache[c] = b->prev; stn_rg_cached_bytes -= b->size; }
+    if (!b) b = stn_rg_block(want);
     b->prev = r->blk;
     r->blk = b;
     r->top = b->data + n;
@@ -3118,19 +3166,27 @@ void* stn_rg_alloc_slow(stn_region* r, size_t n) {
 }
 
 void stn_rg_free_blocks(stn_region* r) {
-    stn_vblock* b = r->blk;
-    while (b) {
+    for (stn_vblock* b = r->blk; b;) {
         stn_vblock* prev = b->prev;
 #ifdef STN_DEBUG
         /* what the region gave back is poisoned, as the value stack's is */
         memset(b->data, 0xDB, b->size);
 #endif
         int c = stn_rg_class(b->size);
-        if (c >= 0 && stn_rg_cached[c] < STN_RG_KEEP) { b->prev = stn_rg_cache[c]; stn_rg_cache[c] = b; stn_rg_cached[c]++; }
-        else free(b);
+        if (c >= 0 && stn_rg_cached_bytes + b->size <= STN_RG_KEEP_BYTES) {
+            b->prev = stn_rg_cache[c]; stn_rg_cache[c] = b; stn_rg_cached_bytes += b->size;
+        } else free(b);
         b = prev;
     }
-    r->blk = NULL; r->top = NULL; r->end = NULL;
+    for (stn_vblock* b = r->big; b;) {
+        stn_vblock* prev = b->prev;
+#ifdef STN_DEBUG
+        memset(b->data, 0xDB, b->size);
+#endif
+        free(b);
+        b = prev;
+    }
+    r->blk = NULL; r->big = NULL; r->top = NULL; r->end = NULL;
 }
 
 StnArray* stn_rg_array_new(stn_region* r, const StnElemOps* ops, int64_t cap) {
@@ -3157,6 +3213,20 @@ void stn_rg_array_grow(stn_region* r, StnArray** pa) {
     if ((char*)a + old == r->top && (size_t)(r->end - (char*)a) >= need) {
         r->top = (char*)a + need;
         a->cap = cap;
+        return;
+    }
+    /* alone in a large block of its own: that block grows, and nothing is left behind */
+    for (stn_vblock** link = &r->big; *link; link = &(*link)->prev) {
+        stn_vblock* b = *link;
+        if ((char*)a != b->data) continue;
+        if (need > (size_t)STN_MAX_ALLOC) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+        stn_vblock* nb = (stn_vblock*)realloc(b, sizeof(stn_vblock) + need);
+        if (!nb) stn_trap("out of memory", "<runtime>", 0, 0, "");
+        nb->size = need;
+        *link = nb;
+        StnArray* na = (StnArray*)nb->data;
+        na->cap = cap;
+        *pa = na;
         return;
     }
     StnArray* b = (StnArray*)stn_rg_alloc(r, need);

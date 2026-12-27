@@ -930,24 +930,50 @@ let assigned (v : var) (body : texpr) : texpr list option =
    new value given in a loop the var was declared outside of must hold the old one (`keeps`),
    or the region would grow on every turn. The region lives as long as the call, not the var's
    scope, so a var declared inside a loop is left on the heap, where each turn's would be freed;
-   and so is one in a function that calls itself, directly or through others, where each of the
-   calls open at once would hold a region of its own. The code that pushes or assigns must be the
+   and so is one in a function that may call itself, directly or through others, by name, a
+   trait's method or a function value ([recursive]), where each of the calls open at once would
+   hold a region of its own. The code that pushes or assigns must be the
    function's own, not a closure's or the body of a loop over an iterator, which may be written
    as a function of its own; and a value given to a var there calls no builder, whose `__in` copy
    makes what it builds on the value stack. By the vid. *)
 let region_vars : (int, unit) Hashtbl.t = Hashtbl.create 16
 let in_region (v : var) = Hashtbl.mem region_vars v.vid
 
-(* the functions that may call themselves, through named calls *)
+(* the functions that may call themselves, directly or through others: by a named call, a method
+   of a trait (any impl of it that has the method; one that has not runs a default, which is not
+   followed, so the call is taken to reach any function), or a call of a function value (which may
+   be any function named as a value, or any closure or local function, which are inside the
+   function that writes them). Conservative: a cycle that is not there leaves a region out. *)
 let recursive : (string, unit) Hashtbl.t = Hashtbl.create 16
 
 let compute_recursive (prog : tprog) : unit =
   Hashtbl.reset recursive;
+  (* the functions a call of a function value may reach *)
+  let as_values = ref [] in
+  Hashtbl.iter (fun name (f : tfn) ->
+      let taken = ref false in
+      each_expr (fun s -> match s.st with SLocalFn _ -> taken := true | _ -> ())
+        (fun e -> match e.e with
+           | XFnRef (g, _) -> as_values := g :: !as_values
+           | XLambda _ -> taken := true
+           | _ -> ()) f.fbody;
+      if !taken then as_values := name :: !as_values) prog.fns;
+  let everything = Hashtbl.fold (fun name _ acc -> name :: acc) prog.fns [] in
   let callees = Hashtbl.create 64 in
   Hashtbl.iter (fun name (f : tfn) ->
       let cs = ref [] in
-      each_expr (fun _ -> ()) (fun e -> match e.e with XCall (CFn (g, _), _, _) -> cs := g :: !cs | _ -> ()) f.fbody;
-      Hashtbl.replace callees name !cs) prog.fns;
+      each_expr (fun _ -> ()) (fun e -> match e.e with
+          | XCall (CFn (g, _), _, _) -> cs := g :: !cs
+          | XCall (CClosure _, _, _) -> cs := !as_values @ !cs
+          | XCall (CTrait (tr, _, m, _, _), _, _) ->
+              (match Hashtbl.find_opt impls_of tr with
+               | Some impls ->
+                   List.iter (fun methods -> match List.assoc_opt m methods with
+                       | Some g -> cs := g :: !cs
+                       | None -> cs := everything @ !cs) impls
+               | None -> ())
+          | _ -> ()) f.fbody;
+      Hashtbl.replace callees name (List.sort_uniq compare !cs)) prog.fns;
   Hashtbl.iter (fun name _ ->
       let seen = Hashtbl.create 16 in
       let rec reach g =

@@ -70,7 +70,7 @@ expect "built_here on the value stack" "$(placed_in tests/run/built_here.stn "$v
 expect "built_here in the region" "$(placed_in tests/run/built_here.stn "$region")" \
     "after_string" "last_only kept count_down"
 expect "call_region in the region" "$(placed_in tests/run/call_region.stn "$region")" \
-    "list_after_string list_after_builder array_after_string big_array early failing breaking nested" \
-    "inside deep from_closure over_iter"
+    "list_after_string list_after_builder array_after_string big_array early failing breaking nested grow_while_looping" \
+    "inside deep from_closure over_iter by_value by_trait"
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

@@ -4187,6 +4187,11 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
          that grows on the value stack needs none: a push can only add after the elements the
          loop reads, and what it moves from stays where it is until the scope ends *)
       let grown = match a.e with XVar v -> grows_off_heap v | _ -> false in
+      (* an array that grows on the value stack or in the region of the call may move when it
+         grows past the usual size of a block, with realloc, and leave nothing behind: each element
+         is read from where the array is now, which holds the same elements the loop started with,
+         and more after them *)
+      let moving = grown in
       let av = if grown then tmp fc a.ty (expr fc a).c else tmp fc a.ty (own fc (expr fc a) a.ty) in
       if not grown then own_in fc av a.ty;
       let i = fresh st "_i" in
@@ -4202,7 +4207,9 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       line fc "for (int64_t %s = 0; %s < %s; %s++) {" i i len i;
       fc.ind <- fc.ind + 1;
       push fc FLoop;
-      let x = tmp fc et (Printf.sprintf "%s[%s]" data i) in
+      let x =
+        if moving then tmp fc et (Printf.sprintf "((%s const*)%s->data)[%s]" (ct fc et) (expr fc a).c i)
+        else tmp fc et (Printf.sprintf "%s[%s]" data i) in
       let _, binds = pat_test fc et p x in
       bind_pattern fc binds;
       push fc FScope;

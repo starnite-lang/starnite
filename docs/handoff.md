@@ -143,8 +143,7 @@ at the start of a function that has such a var (`uses_region`, `region_active`),
 outermost frame as `__region`, so every exit releases it; a closure's code sets `region_active`
 false. Arrays: `stn_rg_array_new`, `STN_RG_PUSH` (`rg_grown`, `grows_in_region`). Data: the spine
 of `stmt_at` with `spine_rg`, and `construct ~where:"&_rg"`. The runtime (`stn_rg_*`) has blocks of
-1 KiB doubling to 64 KiB, larger ones for a larger allocation, and a cache of 64 blocks of each
-size. `tests/run/call_region.stn`; `tests/stack.sh` checks which functions have a region.
+1 KiB doubling to 64 KiB, larger ones on a list apart, and a cache of up to 1 MiB of blocks. `tests/run/call_region.stn`; `tests/stack.sh` checks which functions have a region.
 
 Found while measuring, and fixed in the runtime: `stn_show_i64` and `stn_show_u64` called
 `snprintf` (now `stn_digits`, two digits at a time: the region benchmark went from 16.2 to 5.3
@@ -153,6 +152,19 @@ value stack was released, so every turn of a loop that was its only user took th
 (the first block is now kept, and the exit check of a debug build allows it, empty). In `cgen`, the
 old value of a var built here is no longer counted when it becomes a field of the new one or
 released when it is replaced (`built_var`): it is never counted.
+
+A review on 2026-12-27 (two passes, no memory-safety bug) found two costs, both fixed:
+`compute_recursive` followed only named calls, so a function that called itself through a trait's
+method or a function value held a region in every open call (40 MB where the heap took 11 at a
+depth of 30,000); it now follows trait methods to every impl (a default method to any function)
+and a call of a function value to every function named as a value or holding a closure. And an
+array that grew past 64 KiB, in a region or on the value stack, kept every copy it grew out of to
+the end of its scope (2.7 times the memory of the heap): both now give such an array a block of
+its own on a list apart (`big`), which it grows in with `realloc`. Marks of the value stack count
+that list (`nbig`), since `realloc` may move a block, and the `for` loop over an array that grows
+off the heap reads each element from where the array is now (`moving` in `loop_over`), since a push
+in the body may move it. Also: `stn_vs_str_concat_n` joins a short string without counting its
+parts a second time.
 
 ## Next work
 
