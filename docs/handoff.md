@@ -139,3 +139,10 @@ variables the body names (`each_caught`) while it runs. No benchmark's C changed
 
 - None. #41 to #45 were merged after review; merging later work is still the owner's
   call.
+
+## The native backend
+
+`starnite build --native` (or `STN_BACKEND=native`) compiles a program to x86-64 Linux code
+without the C compiler, which then only builds the runtime and links. It is in `compiler/native/`
+and reads the C that `cgen.ml` writes. `docs/native-backend.md` has its design, its tests
+(`tests/native.sh`), its numbers (`bench/native.sh`) and what is left of milestone 12.

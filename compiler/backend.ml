@@ -100,6 +100,10 @@ let runtime_object o flags dir =
         end
       end
 
+(* The native backend (section 11.7): --native, or STN_BACKEND=native, has the program's own code
+   compiled by this compiler; the C compiler then only builds the runtime and links. *)
+let native = ref (Sys.getenv_opt "STN_BACKEND" = Some "native")
+
 let build o (prog : Types.tprog) (exe : string) =
   let c = Cgen.emit ?explain:o.explain ~profile:o.profile prog ~debug:(not o.release) in
   let dir = scratch_dir () in
@@ -127,12 +131,30 @@ let build o (prog : Types.tprog) (exe : string) =
   (* for the tests: a release build that still checks what the compiler took to be unique *)
   let flags = if Sys.getenv_opt "STN_CHECK_UNIQUE" <> None then flags ^ " -DSTN_CHECK_UNIQUE" else flags in
   let runtime = runtime_object o flags dir in
+  let main =
+    if not !native then cfile
+    else begin
+      (* what the flags above define for the C compiler, the reader of the native backend is told too *)
+      let defines =
+        (if o.profile then [ ("STN_PROFILE_COPIES", "1") ] else [])
+        @ (if o.counters then [ ("STN_COUNTERS", "1") ] else [])
+        @ (if Sys.getenv_opt "STN_CHECK_UNIQUE" <> None then [ ("STN_CHECK_UNIQUE", "1") ] else [])
+        (* the checks of ranges left in on request (milestone 5): the flag its build gives the C compiler *)
+        @ (if Sys.getenv_opt "STN_CHECK_RANGES" <> None then [ ("STN_CHECK_RANGES", "1") ] else [])
+        in
+      let obj =
+        try Stn_native.Native.compile ~optimize:o.release ~header:Runtime_src.header ~defines ~file:"main.c" c
+        with Stn_native.Native.Error m -> Printf.eprintf "error: %s\n" m; exit 1 in
+      let ofile = Filename.concat dir "main.o" in
+      write ofile obj;
+      ofile
+    end in
   let cmd =
     Printf.sprintf "%s -std=c11 %s -w -I%s -o %s %s %s -lm" (cc_cmd o) flags (Filename.quote dir) (Filename.quote exe)
-      (Filename.quote cfile) (Filename.quote runtime)
+      (Filename.quote main) (Filename.quote runtime)
   in
   let status = Sys.command cmd in
-  List.iter (fun f -> try Sys.remove (Filename.concat dir f) with _ -> ()) [ "stn_runtime.h"; "stn_runtime.c"; "main.c" ];
+  List.iter (fun f -> try Sys.remove (Filename.concat dir f) with _ -> ()) [ "stn_runtime.h"; "stn_runtime.c"; "main.c"; "main.o" ];
   (try Unix.rmdir dir with _ -> ());
   if status <> 0 then begin
     Printf.eprintf "error: the C compiler failed (%s)\n" cmd;

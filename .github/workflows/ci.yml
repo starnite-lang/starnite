@@ -126,6 +126,38 @@ jobs:
           path: fuzz-failures/
           if-no-files-found: ignore
 
+  native:
+    name: native backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      STN_RUNTIME_CACHE: /tmp/stn-runtime
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OCaml, dune, the C compiler and the assembler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ocaml-nox ocaml-dune gcc binutils
+      - name: Build
+        run: dune build
+      - name: The backend's tests, the corpus and the other suites
+        # the encoder against GNU as, C programs against the C compiler, then every program
+        # of the corpus, debug and release, with the verifier of the SSA form on, and the
+        # deep, copies, yield and stack suites (tests/native.sh)
+        timeout-minutes: 15
+        run: tests/native.sh
+      - name: Differential fuzzing
+        # the fuzz job's campaign, with each program built by the native backend
+        timeout-minutes: 10
+        run: STN_BACKEND=native STN_NATIVE_VERIFY=1 STN_CHECK_UNIQUE=1 tests/fuzz/campaign.sh --count 300 --keep fuzz-failures
+      - name: Keep failing programs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures-native
+          path: fuzz-failures/
+          if-no-files-found: ignore
+
   fuzz-selftest:
     name: fuzz (self-test)
     runs-on: ubuntu-24.04
