@@ -31,7 +31,8 @@ let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : fu
         if Inline.run f pick then begin
           Ssa.run f;
           Opt.simplify f
-        end
+        end;
+        if Gvn.run f then Opt.simplify f
       end;
       Hashtbl.replace sizes f.name (Opt.size f);
       Hashtbl.replace state f.name 2

@@ -380,11 +380,17 @@ let sel st (i : instr) =
           else ins st (X.Movzx (X.L, d, msz from, X.Reg (ireg st I32 a)))
       | Sext -> ins st (X.Movsx (sz ty, d, msz from, X.Reg (ireg st from a)))
       | Trunc -> ins st (X.Mov (X.L, X.Reg d, X.Reg (ireg st from a)))
-      | SiToF -> ins st (X.Cvtsi2f (fsz ty, sz from, d, X.Reg (ireg st from a)))
+      | SiToF ->
+          (* the conversion keeps the upper part of its destination: cleared first, it does not
+             wait for whatever last wrote that register *)
+          let ra = ireg st from a in
+          ins st (X.Fxor (X.FS, d, X.Reg d));
+          ins st (X.Cvtsi2f (fsz ty, sz from, d, X.Reg ra))
       | UiToF ->
           if from <> I64 then begin
             let t = tmp st I64 in
             ins_keep st (X.Mov (X.L, X.Reg t, X.Reg (ireg st I32 a)));
+            ins st (X.Fxor (X.FS, d, X.Reg d));
             ins st (X.Cvtsi2f (fsz ty, X.Q, d, X.Reg t))
           end else begin
             (* a value with its top bit set is halved, keeping the bit that rounding needs, and doubled after *)
