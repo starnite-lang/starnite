@@ -1177,6 +1177,188 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
 #  define STN_NOINLINE
 #endif
 
+/* ---- pools and generational references (section 12) ---- */
+/* A Pool[T] owns its elements, stored inline one per slot. A Ref[T] names a slot and the
+   generation the slot had when the element was put there: 8 bytes, a value like a number. A
+   slot's generation is odd while it holds an element; it goes up by one when the slot is filled
+   and by one when it is emptied, so a ref whose element was taken out matches nothing, and a
+   slot whose generation would wrap is never filled again. A pool is shared and copied on a write
+   like an array, and a ref is as good in the copy.
+   All of it is here, as static inline functions, so that a program with no pool carries none of
+   it. */
+typedef struct {
+    uint32_t slot, gen;
+#ifdef STN_DEBUG
+    uint64_t pool;       /* a debug build says which pool made the ref, and traps on another (12.4) */
+#endif
+} stn_ref;
+
+typedef struct StnPool {
+    stn_header h;
+    uint32_t len;        /* elements held */
+    uint32_t used;       /* slots given out so far: every ref's slot is below this */
+    uint32_t cap;        /* slots there is room for */
+    uint32_t free_len;   /* emptied slots waiting to be filled again */
+    uint32_t free_cap;
+    const StnElemOps* ops;
+    uint32_t* gens;      /* a generation for each slot; odd: the slot holds an element */
+    uint32_t* free;      /* the emptied slots, the last emptied the first filled */
+    char* items;         /* the elements, inline */
+#ifdef STN_DEBUG
+    uint64_t id;
+#endif
+} StnPool;
+
+/* the buffers of a pool: counted with the allocations of a bench, never NULL on return */
+void* stn_raw_realloc(void* p, size_t bytes);
+void  stn_raw_free(void* p);
+#ifdef STN_DEBUG
+extern uint64_t stn_pool_ids;
+#endif
+
+static inline StnPool* stn_pool_new(const StnElemOps* ops) {
+    StnPool* p = (StnPool*)stn_alloc(sizeof(StnPool));
+    p->len = 0; p->used = 0; p->cap = 0; p->free_len = 0; p->free_cap = 0;
+    p->ops = ops; p->gens = NULL; p->free = NULL; p->items = NULL;
+#ifdef STN_DEBUG
+    p->id = ++stn_pool_ids;
+#endif
+    return p;
+}
+
+static inline void stn_pool_release(void* q) {
+    StnPool* p = (StnPool*)q;
+    if (p->ops->drop) {
+        if (stn_release_enter(q, stn_pool_release)) return;
+        size_t sz = p->ops->size;
+        for (uint32_t s = 0; s < p->used; s++) if (p->gens[s] & 1) p->ops->drop(p->items + (size_t)s * sz);
+    } else if (__builtin_expect(--stn_release_left < 0, 0)) { stn_release_defer(q, stn_pool_release); return; }
+    if (p->gens) stn_raw_free(p->gens);
+    if (p->free) stn_raw_free(p->free);
+    if (p->items) stn_raw_free(p->items);
+    int nests = p->ops->drop != NULL;
+    stn_free(p);
+    if (nests) stn_release_leave();
+}
+
+/* room for at least `slots` slots; a pool never has a slot 0xFFFFFFFF, which stands for no ref */
+static inline void stn_pool_room(StnPool* p, uint64_t slots) {
+    size_t sz = p->ops->size;
+    if (slots >= UINT64_C(0xFFFFFFFF) || slots > (uint64_t)STN_MAX_ALLOC / (sz ? sz : 1))
+        stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    p->gens = (uint32_t*)stn_raw_realloc(p->gens, (size_t)slots * sizeof(uint32_t));
+    p->items = (char*)stn_raw_realloc(p->items, (size_t)slots * sz + (sz ? 0 : 1));
+    p->cap = (uint32_t)slots;
+}
+
+/* a pool of its own with the same slots, each element counted once more: refs stay good in it */
+static inline StnPool* stn_pool_clone(const StnPool* p) {
+#ifdef STN_PROFILE_COPIES
+    stn_profile_event(STN_PROFILE_ARRAY);
+#endif
+    STN_COUNT_COPY();
+    StnPool* c = stn_pool_new(p->ops);
+#ifdef STN_DEBUG
+    c->id = p->id;
+#endif
+    if (p->used) {
+        size_t sz = p->ops->size;
+        stn_pool_room(c, p->used);
+        memcpy(c->gens, p->gens, (size_t)p->used * sizeof(uint32_t));
+        memcpy(c->items, p->items, (size_t)p->used * sz);
+        if (p->ops->dup) for (uint32_t s = 0; s < p->used; s++) if (p->gens[s] & 1) p->ops->dup(c->items + (size_t)s * sz);
+    }
+    if (p->free_len) {
+        c->free = (uint32_t*)stn_raw_realloc(NULL, (size_t)p->free_len * sizeof(uint32_t));
+        memcpy(c->free, p->free, (size_t)p->free_len * sizeof(uint32_t));
+        c->free_cap = p->free_len;
+    }
+    c->len = p->len; c->used = p->used; c->free_len = p->free_len;
+    return c;
+}
+
+static inline void stn_pool_copy_for_write(StnPool** pp) {
+    StnPool* c = stn_pool_clone(*pp);
+    stn_drop(*pp, stn_pool_release);
+    *pp = c;
+}
+/* a write needs the pool unshared (section 4.5) */
+static inline __attribute__((always_inline)) void stn_pool_make_unique(StnPool** pp) {
+    if (__builtin_expect(!stn_unique(*pp), 0)) stn_pool_copy_for_write(pp);
+}
+
+static inline __attribute__((always_inline)) stn_ref stn_pool_ref(const StnPool* p, uint32_t slot) {
+    stn_ref r; r.slot = slot; r.gen = p->gens[slot];
+#ifdef STN_DEBUG
+    r.pool = p->id;
+#endif
+    return r;
+}
+
+/* two refs are equal when they name one slot at one generation; a ref is hashed as those 64 bits */
+static inline __attribute__((always_inline)) uint8_t stn_ref_eq(stn_ref a, stn_ref b) { return a.slot == b.slot && a.gen == b.gen; }
+static inline __attribute__((always_inline)) uint64_t stn_ref_bits(stn_ref r) { return ((uint64_t)r.slot << 32) | r.gen; }
+
+/* takes the element at elem: into the slot emptied last, or a new one */
+static inline stn_ref stn_pool_add_slow(StnPool** pp, const void* elem) {
+    stn_pool_make_unique(pp);
+    StnPool* p = *pp;
+    uint32_t slot;
+    if (p->free_len) { slot = p->free[--p->free_len]; p->gens[slot]++; }
+    else {
+        if (p->used == p->cap) stn_pool_room(p, p->cap ? (uint64_t)p->cap * 2 : 4);
+        slot = p->used++; p->gens[slot] = 1;
+    }
+    memcpy(p->items + (size_t)slot * p->ops->size, elem, p->ops->size);
+    p->len++;
+    return stn_pool_ref(p, slot);
+}
+/* with the element type known: a new slot in a pool nothing shares is a typed store */
+#define STN_POOL_ADD(pp, T, v, r) do {                                                       \
+        StnPool* stn_pl_ = *(pp);                                                            \
+        if (__builtin_expect(stn_unique(stn_pl_) && !stn_pl_->free_len && stn_pl_->used < stn_pl_->cap, 1)) { \
+            uint32_t stn_s_ = stn_pl_->used++;                                               \
+            ((T*)stn_pl_->items)[stn_s_] = (v); stn_pl_->gens[stn_s_] = 1; stn_pl_->len++;   \
+            (r) = stn_pool_ref(stn_pl_, stn_s_);                                             \
+        } else { T stn_pv_ = (v); (r) = stn_pool_add_slow((pp), &stn_pv_); }                 \
+    } while (0)
+
+_Noreturn static inline void stn_ref_trap(const char* file, int line, int col) {
+    stn_trap("stale ref", file, line, col, "the Pool no longer holds the element of this Ref");
+}
+/* whether the pool holds the element of r: the slot is one it gave out, and has the generation
+   the ref was made with */
+static inline __attribute__((always_inline)) int stn_pool_has(const StnPool* p, stn_ref r, const char* file, int line, int col) {
+#ifdef STN_DEBUG
+    if (r.pool != p->id) stn_trap("ref of another pool", file, line, col, "this Ref was made by another Pool");
+#else
+    (void)file; (void)line; (void)col;
+#endif
+    return r.slot < p->used && p->gens[r.slot] == r.gen;
+}
+/* the slot of r, for pool[r]: a ref whose element is gone traps */
+static inline __attribute__((always_inline)) uint32_t stn_pool_at(const StnPool* p, stn_ref r, const char* file, int line, int col) {
+    if (__builtin_expect(!stn_pool_has(p, r, file, line, col), 0)) stn_ref_trap(file, line, col);
+    return r.slot;
+}
+/* moves the element of r to out and empties its slot; 0 when the pool does not hold it */
+static inline int stn_pool_remove(StnPool** pp, stn_ref r, void* out, const char* file, int line, int col) {
+    if (!stn_pool_has(*pp, r, file, line, col)) return 0;
+    stn_pool_make_unique(pp);
+    StnPool* p = *pp;
+    memcpy(out, p->items + (size_t)r.slot * p->ops->size, p->ops->size);
+    p->len--;
+    /* a generation that would wrap retires its slot: it stays even, and is never filled again */
+    if (++p->gens[r.slot] == 0) return 1;
+    if (p->free_len == p->free_cap) {
+        uint32_t cap = p->free_cap ? (p->free_cap < UINT32_C(0x80000000) ? p->free_cap * 2 : UINT32_C(0xFFFFFFFF)) : 4;
+        p->free = (uint32_t*)stn_raw_realloc(p->free, (size_t)cap * sizeof(uint32_t));
+        p->free_cap = cap;
+    }
+    p->free[p->free_len++] = r.slot;
+    return 1;
+}
+
 /* ---- integer arithmetic that traps (section 17.1) ---- */
 #define STN_ARITH(T, N)                                                                      \
     static inline T stn_add_##N(T a, T b, const char* f, int l, int c) {                     \

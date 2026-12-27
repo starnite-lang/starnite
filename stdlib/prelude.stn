@@ -10,6 +10,9 @@ type ParseError* = InvalidNumber(text: Str) | OutOfRange(text: Str)
 # Map and Set (section 3.6): built into the backends as one insertion-ordered hash table
 type Map*[K, V]
 type Set*[K]
+# Pool and Ref (section 12): a Pool owns its elements, and a Ref names one of them by slot and generation
+type Pool*[T]
+type Ref*[T]
 # what a function declared `-> yield T` gives: its values, one at a time, as they are asked for
 type Iter*[T, E]
 
@@ -104,6 +107,24 @@ fn add*[K: Hash + Eq](mut s: Set[K], take k: K)
 fn remove*[K: Hash + Eq](mut s: Set[K], k: K) -> Bool
 fn clear*[K](mut s: Set[K])
 
+# ---- pools (section 12) ----
+# `Pool()` is an empty pool, `p[r]` the element of r (a ref whose element was removed traps), and
+# `for (r, x) in p` visits the elements in slot order.
+fn len*[T](p: Pool[T]) -> Int
+# puts x in a free slot, or in a new one, and gives the ref that names it from now on
+fn add*[T](mut p: Pool[T], take x: T) -> Ref[T]
+# the element of r, or None when the pool no longer holds it
+fn get*[T](p: Pool[T], r: Ref[T]) -> T?
+fn contains*[T](p: Pool[T], r: Ref[T]) -> Bool
+# takes the element of r out; every ref to it is stale from then on
+fn remove*[T](mut p: Pool[T], r: Ref[T]) -> T?
+# one more than the largest slot the pool has given out: the length of an array with an entry for
+# each slot, indexed by slot(r)
+fn slots*[T](p: Pool[T]) -> Int
+# the slot a ref names, below slots(p) of the pool that made it
+fn slot*[T](r: Ref[T]) -> Int
+fn generation*[T](r: Ref[T]) -> Int
+
 # ---- numbers ----
 fn sqrt*(x: Float) -> Float
 fn sin*(x: Float) -> Float
@@ -190,6 +211,18 @@ impl[K: Show] Show for Set[K]:
             for k in s:
                 parts.push(f"{k}")
             "{" + join(parts, ", ") + "}"
+
+impl[T] Show for Ref[T]:
+    fn show(r: Ref[T]) -> Str:
+        f"Ref({slot(r)}, {generation(r)})"
+
+# a Pool is shown as its elements, each after its slot
+impl[T: Show] Show for Pool[T]:
+    fn show(p: Pool[T]) -> Str:
+        var parts: Array[Str] = []
+        for (r, x) in p:
+            parts.push(f"{slot(r)}: {x}")
+        "Pool(" + join(parts, ", ") + ")"
 
 impl Show for ParseError:
     fn show(e: ParseError) -> Str:

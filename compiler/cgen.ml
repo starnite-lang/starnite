@@ -231,7 +231,7 @@ let sig_can_fail_sg (sg : fsig) =
 let rec needs_rc st t =
   match repr t with
   | TStr | TArray _ | TFn _ | TErr _ | TAny _ -> true
-  | TNamed (("Map" | "Set" | "Iter"), _) -> true
+  | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> true
   | TTuple ts -> List.exists (needs_rc st) ts
   | TNamed _ when is_struct st t -> List.exists (fun (_, t) -> needs_rc st t) (struct_fields st t)
   | TNamed _ when is_data st t -> layout st t = LBoxed || List.exists (fun (_, fs) -> List.exists (fun (_, t) -> needs_rc st t) fs) (variants st t)
@@ -248,6 +248,8 @@ let rec cty st t : string =
   | TDur | TBytes -> "int64_t"
   | TArray _ -> "StnArray*"
   | TNamed (("Map" | "Set"), _) -> "StnMap*"
+  | TNamed ("Pool", _) -> "StnPool*"
+  | TNamed ("Ref", _) -> "stn_ref"
   | TFn _ -> "StnClosure*"
   | TNamed ("Iter", _) -> "StnIter*"
   | TErr _ -> "StnError"
@@ -393,7 +395,7 @@ and dup_stmt st t e =
   match repr t with
   (* a Str is assigned its duplicate: the duplicate of a view is a buffer of its own *)
   | TStr -> Printf.sprintf "%s = stn_str_dup(%s);" e e
-  | TArray _ | TFn _ | TNamed (("Map" | "Set" | "Iter"), _) -> Printf.sprintf "stn_dup(%s);" e
+  | TArray _ | TFn _ | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> Printf.sprintf "stn_dup(%s);" e
   | TErr _ -> Printf.sprintf "stn_error_dup(%s);" e
   | _ -> ensure_type st t; Printf.sprintf "%s = dup_%s(%s);" e (mangle t) e
 
@@ -419,6 +421,7 @@ and drop_stmt st t e =
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_drop(%s, stn_map_release);" e
+  | TNamed ("Pool", _) -> Printf.sprintf "stn_drop(%s, stn_pool_release);" e
   | TFn _ -> Printf.sprintf "stn_closure_drop(%s);" e
   | TNamed ("Iter", _) -> Printf.sprintf "stn_iter_drop(%s);" e
   | TErr _ -> Printf.sprintf "stn_error_drop(%s);" e
@@ -518,7 +521,7 @@ let holds_iter st (t : ty) : bool =
     | TNamed ("Iter", _) -> true
     | TArray e -> go e
     | TTuple ts -> List.exists go ts
-    | TNamed (("Map" | "Set"), args) -> List.exists go args
+    | TNamed (("Map" | "Set" | "Pool"), args) -> List.exists go args
     | TNamed _ as t when is_struct st t || is_data st t ->
         let k = mangle t in
         if Hashtbl.mem seen k then false
@@ -549,7 +552,7 @@ let dup_expr st t e =
     | TNamed ("Iter", _) ->
         raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
           "an iterator cannot be copied: it is used again after this, or it is a parameter that is only lent. Hand it over at its last use, declare the parameter 'take', or make a second iterator"))
-    | TArray _ | TFn _ | TNamed (("Map" | "Set"), _) -> Printf.sprintf "(stn_dup(%s), %s)" e e
+    | TArray _ | TFn _ | TNamed (("Map" | "Set" | "Pool"), _) -> Printf.sprintf "(stn_dup(%s), %s)" e e
     | TErr _ -> Printf.sprintf "stn_error_dup(%s)" e
     | _ -> Printf.sprintf "dup_%s(%s)" (mangle t) e
 
@@ -662,7 +665,7 @@ let type_exists st (p : ty -> bool) (t : ty) : bool =
     || (match t with
         | TArray et -> go et
         | TTuple ts -> List.exists go ts
-        | TNamed (("Map" | "Set"), args) -> List.exists go args
+        | TNamed (("Map" | "Set" | "Pool"), args) -> List.exists go args
         | TNamed _ when is_struct st t || is_data st t ->
             let k = mangle t in
             if Hashtbl.mem seen k then false
@@ -676,7 +679,7 @@ let type_exists st (p : ty -> bool) (t : ty) : bool =
    uniqueness does not look inside them. *)
 let is_box st (t : ty) =
   match repr t with
-  | TArray _ | TNamed (("Map" | "Set"), _) -> true
+  | TArray _ | TNamed (("Map" | "Set" | "Pool"), _) -> true
   | TNamed _ as t when is_data st t -> layout st t = LBoxed
   | _ -> false
 
@@ -690,7 +693,7 @@ let flat st t =
   let t = repr t in
   match t with
   | TArray et -> not (boxy st et)
-  | TNamed (("Map" | "Set"), args) -> not (List.exists (boxy st) args)
+  | TNamed (("Map" | "Set" | "Pool"), args) -> not (List.exists (boxy st) args)
   | _ -> not (boxy st t)
 
 (* deepcopy_M: a copy of x that shares no block with it (the copy() of section 6.2). x is read, not
@@ -734,6 +737,14 @@ let rec deep_into st (t : ty) : string =
             | _ -> "" in
           (* the clone keeps the order, so the entries of the two are walked side by side *)
           Printf.sprintf "StnMap* m = stn_map_clone(*src); int64_t pos = 0, opos = 0; for (char* e; (e = stn_map_next(m, &pos)) != NULL; ) { const char* o = stn_map_next(*src, &opos); (void)o; %s } *dst = m;" parts
+      | TNamed ("Pool", [ et ]) ->
+          let ec = cty st et in
+          (* the clone counted each element once more; the copy takes its place, slot for slot *)
+          Printf.sprintf "StnPool* p = stn_pool_clone(*src); %s *dst = p;"
+            (if boxy st et then
+               Printf.sprintf "for (uint32_t s = 0; s < p->used; s++) if (p->gens[s] & 1) { %s* e = &((%s*)p->items)[s]; %s %s(e, &((%s*)(*src)->items)[s]); }"
+                 ec ec (drop_stmt st et "*e") (deep_into st et) ec
+             else "")
       | TTuple ts ->
           String.concat " " (List.mapi (fun i ft -> put ft (Printf.sprintf "dst->f%d" i) (Printf.sprintf "src->f%d" i)) ts)
       | TNamed _ when is_struct st t ->
@@ -1540,6 +1551,14 @@ let natural_bound fc (e : texpr) =
        | _ -> None)
   | _ -> natural_value fc e
 
+let is_pool (t : ty) = match repr t with TNamed ("Pool", _) -> true | _ -> false
+
+(* The slot of the ref [rv] in the pool [pv], for the access [at]: tested against the pool
+   (section 12.2), which traps when the element is gone. *)
+let pool_slot fc (at : texpr) pv rv loc =
+  ignore fc; ignore at;
+  Printf.sprintf "stn_pool_at(%s, %s, %s)" pv rv (loc_args loc)
+
 let array_index fc v (index : texpr) value len loc =
   match index.e with
   | XVar j when Hashtbl.find_opt index_below j.vid = Some v.vid -> value
@@ -1747,6 +1766,11 @@ and expr_at fc (e : texpr) : r =
   | XTupleGet (b, i) ->
       let bv = borrow fc (expr fc b) b.ty in
       { c = Printf.sprintf "(%s).f%d" bv i; owned = false }
+  | XIndex (a, i) when is_pool (ts fc a.ty) ->
+      (* p[r]: the element where it is, once the pool is seen to hold it (section 12.2) *)
+      let av = hold_source fc a (expr fc a) i in
+      let rv = tmp fc i.ty (expr fc i).c in
+      { c = Printf.sprintf "((%s*)(%s)->items)[%s]" (ct fc t) av (pool_slot fc e av rv e.l); owned = false }
   | XIndex ({ e = XVar v; _ }, i) when Hashtbl.mem fc.cached v.vid ->
       let d, n = Hashtbl.find fc.cached v.vid in
       let iv = tmp fc (TInt IInt) (expr fc i).c in
@@ -2752,6 +2776,7 @@ and eq_call fc t a b : string =
   | TInt _ | TFloat | TF32 | TBool | TChar | TDur | TBytes -> Printf.sprintf "((%s) == (%s))" a b
   | TUnit | TNever -> "1"
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "((uint8_t)stn_map_eq(%s, %s))" a b
+  | TNamed ("Ref", _) -> Printf.sprintf "stn_ref_eq(%s, %s)" a b
   | _ -> (
       match Typecheck.impl_method_in (Typecheck.rtab_of_prog st.prog) "Eq" [] "eq" t with
       | Some (f, ftys) -> Printf.sprintf "%s(%s, %s)" (!request_instance st f ftys) a b
@@ -2796,6 +2821,7 @@ and hash_call fc t a : string =
   | TInt _ | TBool | TChar | TDur | TBytes -> Printf.sprintf "stn_hash_u64((uint64_t)(%s))" a
   | TFloat | TF32 -> Printf.sprintf "stn_hash_f64((double)(%s))" a
   | TUnit | TNever -> "((uint64_t)0)"
+  | TNamed ("Ref", _) -> Printf.sprintf "stn_hash_u64(stn_ref_bits(%s))" a
   | _ -> (
       match Typecheck.impl_method_in (Typecheck.rtab_of_prog st.prog) "Hash" [] "hash" t with
       | Some (f, ftys) -> Printf.sprintf "stn_hash_u64((uint64_t)%s(%s))" (!request_instance st f ftys) a
@@ -2819,7 +2845,7 @@ and holds_itself st (t : ty) : bool =
     let children = match u with
       | TArray et -> [ et ]
       | TTuple ts -> ts
-      | TNamed (("Map" | "Set"), args) -> args
+      | TNamed (("Map" | "Set" | "Pool"), args) -> args
       | TNamed _ when is_struct st u || is_data st u -> by_value_children st u
       | _ -> [] in
     List.exists (fun c ->
@@ -2834,6 +2860,7 @@ and hash_feed fc t a : string =
   | TInt _ | TBool | TChar | TDur | TBytes -> Printf.sprintf "stn_sip_word(&s, (uint64_t)(%s));" a
   | TFloat | TF32 -> Printf.sprintf "{ double _d = (double)(%s); uint64_t _b; if (_d == 0) _d = 0; memcpy(&_b, &_d, 8); stn_sip_word(&s, _b); }" a
   | TUnit | TNever -> ""
+  | TNamed ("Ref", _) -> Printf.sprintf "stn_sip_word(&s, stn_ref_bits(%s));" a
   | TStr -> Printf.sprintf "stn_sip_word(&s, %s);" (hash_call fc t a)
   | _ when Typecheck.impl_method_in (Typecheck.rtab_of_prog st.prog) "Hash" [] "hash" t <> None ->
       Printf.sprintf "stn_sip_word(&s, %s);" (hash_call fc t a)
@@ -3759,6 +3786,11 @@ and place_lvalue ?(write = true) fc (p : place) : string =
     | PTupleIx i :: rest ->
         let ft = match repr t with TTuple ts_ -> List.nth ts_ i | _ -> assert false in
         go (Printf.sprintf "%s.f%d" lv i) ft rest
+    | PIndex ix :: rest when is_pool t ->
+        let et = match repr t with TNamed ("Pool", [ et ]) -> et | _ -> assert false in
+        let rv = tmp fc ix.ty (expr fc ix).c in
+        if write then (if sure then line fc "STN_ASSUME_UNIQUE(%s);" lv else line fc "stn_pool_make_unique(&%s);" lv);
+        go (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ix lv rv ix.l)) et rest
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -3791,6 +3823,14 @@ and place_deferred ?(write = true) fc (p : place) : unit -> string =
         let ft = match repr t with TTuple ts_ -> List.nth ts_ i | _ -> assert false in
         let k = go ft rest in
         fun lv -> k (Printf.sprintf "%s.f%d" lv i)
+    | PIndex ix :: rest when is_pool t ->
+        let et = match repr t with TNamed ("Pool", [ et ]) -> et | _ -> assert false in
+        let rv = tmp fc ix.ty (expr fc ix).c in
+        let k = go et rest in
+        fun lv ->
+          if write then (if p.via = None && Hashtbl.mem u_vars p.root.vid then line fc "STN_ASSUME_UNIQUE(%s);" lv
+                         else line fc "stn_pool_make_unique(&%s);" lv);
+          k (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ix lv rv ix.l))
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -4145,6 +4185,32 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
         else (kt, tmp fc kt (Printf.sprintf "*(%s*)(%s + %s->koff)" (ct fc kt) e mv))
       in
       let _, binds = pat_test fc et p x in
+      bind_pattern fc binds;
+      push fc FScope;
+      body ();
+      pop fc;
+      pop fc;
+      fc.ind <- fc.ind - 1;
+      line fc "}"
+  | IArray ({ e = XCall (CBuiltin ("entries@Pool", tys), [ src ], _); _ }, _) ->
+      (* a Pool is walked where it is, slot by slot, with no array of its elements made first. The
+         loop holds a reference of its own, so a write in the body makes the variable a pool of its
+         own and the walk goes on over the one it started with. *)
+      let et = ts fc (List.hd tys) in
+      let pt = ts fc src.a.ty in
+      let pv = tmp fc pt (own fc (expr fc src.a) pt) in
+      own_in fc pv pt;
+      let sl = fresh st "_s" in
+      before ();
+      (* a comprehension over it is told how many elements are coming *)
+      Option.iter (fun k -> k (Printf.sprintf "(uint64_t)%s->len" pv)) count;
+      line fc "for (uint32_t %s = 0; %s < %s->used; %s++) {" sl sl pv sl;
+      fc.ind <- fc.ind + 1;
+      line fc "if (!(%s->gens[%s] & 1)) continue;" pv sl;
+      push fc FLoop;
+      let pair = TTuple [ TNamed ("Ref", [ et ]); et ] in
+      let x = tmp fc pair (Printf.sprintf "(%s){ stn_pool_ref(%s, %s), ((%s*)%s->items)[%s] }" (ct fc pair) pv sl (ct fc et) pv sl) in
+      let _, binds = pat_test fc pair p x in
       bind_pattern fc binds;
       push fc FScope;
       body ();
@@ -4789,7 +4855,7 @@ and moves fc (e : texpr) (v : var) =
 and movable_type st (t : ty) : bool =
   let rec part t =
     match repr t with
-    | TStr | TArray _ | TNamed (("Map" | "Set" | "Iter"), _) -> true
+    | TStr | TArray _ | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> true
     | TTuple ts -> List.for_all part ts
     | TNamed _ as t when is_struct st t -> List.for_all (fun (_, ft) -> part ft) (struct_fields st t)
     | TNamed _ as t when is_data st t ->
@@ -6689,6 +6755,67 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let lv = fin () in
       line fc "stn_map_put(&%s, &%s, NULL);" lv k;
       unit_ ()
+  (* ---- pools (section 12) ---- *)
+  | "lit@Pool" -> owned (Printf.sprintf "stn_pool_new(%s)" (elem_ops st (ts fc (elt ()))))
+  | "len@Pool" -> value (Printf.sprintf "((int64_t)(%s)->len)" (b 0))
+  | "slots@Pool" -> value (Printf.sprintf "((int64_t)(%s)->used)" (b 0))
+  | "slot@Ref" -> value (Printf.sprintf "((int64_t)(%s).slot)" (b 0))
+  | "generation@Ref" -> value (Printf.sprintf "((int64_t)(%s).gen)" (b 0))
+  | "add@Pool" ->
+      let fin = md 0 in
+      let x = o 1 in
+      let lv = fin () in
+      let r = fresh st "_ref" in
+      line fc "stn_ref %s;" r;
+      line fc "STN_POOL_ADD(&%s, %s, %s, %s);" lv (cty st (ts fc (elt ()))) x r;
+      value r
+  | "contains@Pool" ->
+      let pv = tmp fc (arg 0).a.ty (b 0) in
+      let rv = tmp fc (arg 1).a.ty (b 1) in
+      value (tmp fc TBool (Printf.sprintf "((uint8_t)stn_pool_has(%s, %s, %s))" pv rv la))
+  | "get@Pool" ->
+      let et = ts fc (elt ()) in
+      let pv = tmp fc (arg 0).a.ty (b 0) in
+      let rv = tmp fc (arg 1).a.ty (b 1) in
+      let res = fresh st "_r" in
+      line fc "%s %s;" (ct fc t) res;
+      line fc "if (stn_pool_has(%s, %s, %s)) {" pv rv la;
+      let held = tmp fc et (dup_expr st et (Printf.sprintf "((%s*)(%s)->items)[(%s).slot]" (cty st et) pv rv)) in
+      let sv = construct fc t 1 [ held ] in
+      line fc "  %s = %s;" res sv.c;
+      line fc "} else {";
+      let nv = construct fc t 0 [] in
+      line fc "  %s = %s;" res nv.c;
+      line fc "}";
+      { c = res; owned = true }
+  | "remove@Pool" ->
+      let et = ts fc (elt ()) in
+      let fin = md 0 in
+      let rv = tmp fc (arg 1).a.ty (b 1) in
+      let lv = fin () in
+      let out = fresh st "_x" and res = fresh st "_r" in
+      line fc "%s %s; %s %s;" (cty st et) out (ct fc t) res;
+      line fc "if (stn_pool_remove(&%s, %s, &%s, %s)) {" lv rv out la;
+      let sv = construct fc t 1 [ out ] in
+      line fc "  %s = %s;" res sv.c;
+      line fc "} else {";
+      let nv = construct fc t 0 [] in
+      line fc "  %s = %s;" res nv.c;
+      line fc "}";
+      { c = res; owned = true }
+  | "entries@Pool" ->
+      (* the (ref, element) pairs of the occupied slots as an array, for a comprehension; a for
+         loop walks the pool where it is (loop_over) *)
+      let et = ts fc (elt ()) in
+      let pair = TTuple [ TNamed ("Ref", [ et ]); et ] in
+      let pv = tmp fc (arg 0).a.ty (b 0) in
+      let a = tmp fc (TArray pair) (Printf.sprintf "stn_array_new(%s, (%s)->len > 0 ? (int64_t)(%s)->len : 1)" (elem_ops st pair) pv pv) in
+      let sl = fresh st "_s" in
+      line fc "for (uint32_t %s = 0; %s < (%s)->used; %s++) if ((%s)->gens[%s] & 1) {" sl sl pv sl pv sl;
+      line fc "  %s _v = ((%s*)(%s)->items)[%s];" (cty st et) (cty st et) pv sl;
+      line fc "  ((%s*)%s->data)[%s->len++] = (%s){ stn_pool_ref(%s, %s), %s };" (cty st pair) a a (cty st pair) pv sl (dup_expr st et "_v");
+      line fc "}";
+      { c = a; owned = true }
   | "remove@Map" ->
       let vt = List.nth tys 1 in
       let fin = md 0 in

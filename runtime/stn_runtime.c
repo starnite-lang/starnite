@@ -85,6 +85,17 @@ void* stn_alloc(size_t size) {
     return h;
 }
 
+/* ---- the buffers of a pool (section 12) ---- */
+void* stn_raw_realloc(void* p, size_t bytes) {
+    void* q = realloc(p, bytes ? bytes : 1);
+    if (!q) { fputs("trap: out of memory\n", stderr); exit(2); }
+    return q;
+}
+void stn_raw_free(void* p) { free(p); }
+#ifdef STN_DEBUG
+uint64_t stn_pool_ids = 0;
+#endif
+
 /* ---- releasing large structures (section 9.7) ---- */
 int32_t stn_release_depth = 0;
 int64_t stn_release_left = INT64_MAX;

@@ -1,0 +1,11 @@
+# a write through a stale ref traps, and leaves the pool as it was
+type Cell = struct(n: Int, tags: Array[Str])
+
+fn main() ! io:
+    var p: Pool[Cell] = Pool()
+    let a = p.add(Cell(1, []))
+    p[a].tags.push("x")
+    let old = p.remove(a) ?: Cell(0, [])
+    print(f"{old.n} {old.tags} {len(p)}")
+    p[a].n += 1
+    print("not reached")

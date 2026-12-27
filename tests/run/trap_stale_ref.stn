@@ -1,0 +1,10 @@
+# p[r] on a ref whose element was removed traps; p.get(r) gives None (section 12.2)
+fn main() ! io:
+    var p: Pool[Int] = Pool()
+    let a = p.add(1)
+    let b = p.add(2)
+    print(f"{p[a]} {p[b]}")
+    p.remove(a)
+    let c = p.add(3)
+    print(f"{slot(a) == slot(c)} {p.get(a)} {p[c]}")
+    print(f"{p[a]}")

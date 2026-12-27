@@ -463,7 +463,12 @@ and derive_in tb ~bounds trait self =
             | DData vs -> List.for_all (fun v -> List.for_all (fun fi -> f (subst s fi.fty)) v.vfields) vs
             | DAlias _ -> false
             (* a Map or a Set is equal to another when its keys and values are; neither is hashed *)
-            | DBuiltin -> trait = "Eq" && n <> "Iter" && List.for_all f args)
+            | DBuiltin -> (
+                match n with
+                (* a Ref is its slot and generation, whatever it refers to; a Pool is neither compared nor hashed *)
+                | "Ref" -> true
+                | "Pool" -> false
+                | _ -> trait = "Eq" && n <> "Iter" && List.for_all f args))
         | None -> false)
     | _ -> false
   in
@@ -1424,6 +1429,12 @@ and check_iter c (it : Syntax.expr) mode : titer * ty =
        | TNamed ("Set", [ k ]) ->
            if mode = MMut then err "E0201" it.loc "the keys of a Set cannot be visited with mut";
            (IArray (mk (XCall (CBuiltin ("items@Set", [ k ]), [ { amode = MBorrow; a = te } ], [])) (TArray k) it.loc, MBorrow), k)
+       (* a Pool is visited as its (ref, element) pairs in slot order (section 12.2): the loop runs
+          over what the pool held when it started *)
+       | TNamed ("Pool", [ t ]) ->
+           if mode = MMut then err "E0201" it.loc "the elements of a Pool cannot be visited with mut; assign p[r] in the loop";
+           let pair = TTuple [ TNamed ("Ref", [ t ]); t ] in
+           (IArray (mk (XCall (CBuiltin ("entries@Pool", [ t ]), [ { amode = MBorrow; a = te } ], [])) (TArray pair) it.loc, MBorrow), pair)
        | TStr -> err "E0201" it.loc "iterate over chars(s) to visit the characters of a Str"
        | t -> err "E0204" it.loc "%s cannot be iterated; for loops take an Array, a Map, a Set or a range" (show_ty t))
 
@@ -2223,6 +2234,13 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
           in
           mk (XFail te) TNever l
       | _ -> err "E0203" l "fail takes one argument")
+  | Name "Pool" when args = [] && lookup c "Pool" = None ->
+      (* an empty Pool (section 12); what it holds comes from the expected type or from its uses *)
+      let t = TNamed ("Pool", [ fresh () ]) in
+      (match exp with Some e -> (try unify e t with _ -> ()) | None -> ());
+      let tys = match t with TNamed (_, ts) -> ts | _ -> [] in
+      List.iter (fun x -> c.unsolved <- (x, l, "what this Pool holds is never settled; add an annotation") :: c.unsolved) tys;
+      mk (XCall (CBuiltin ("lit@Pool", tys), [], [])) t l
   | Name ("Map" | "Set" as n) when args = [] && lookup c n = None ->
       (* an empty Map or Set; what it holds comes from the expected type or from its uses *)
       let t = if n = "Map" then TNamed ("Map", [ fresh (); fresh () ]) else TNamed ("Set", [ fresh () ]) in
@@ -2622,6 +2640,11 @@ and infer_bracket c l (b : Syntax.expr) (args : Syntax.barg list) exp : texpr =
               let tk = check c i k in
               mk (XCall (CBuiltin ("index@Map", [ k; v ]), [ { amode = MBorrow; a = tb }; { amode = MBorrow; a = tk } ], [])) v l
           | TNamed ("Set", _) -> err "E0201" l "a Set has no elements to index; ask s.contains(x)"
+          | TNamed ("Pool", [ t ]) ->
+              (* p[r] is the element of r where it is, as xs[i] is; a ref whose element is gone traps,
+                 and p.get(r) gives an option (section 12.2) *)
+              let ti = check c i (TNamed ("Ref", [ t ])) in
+              mk (XIndex (tb, ti)) t l
           | _ -> index_call c l ~mut_:false tb i)
   | [ BType t ] -> err "E0102" (ty_loc t) "type in brackets after a name that is not generic"
   | _ -> err "E0201" l "indexing takes one index"
@@ -2826,6 +2849,7 @@ and place_of_raw ?(map_top = false) c (top : Syntax.expr) : place =
         let p = go b in
         match repr p.pty with
         | TArray t -> { p with path = p.path @ [ PIndex (check c i (TInt IInt)) ]; pty = t }
+        | TNamed ("Pool", [ t ]) -> { p with path = p.path @ [ PIndex (check c i (TNamed ("Ref", [ t ]))) ]; pty = t }
         | TNamed ("Map", [ k; v ]) ->
             if map_top && e == top then raise (Map_place (p, i, e));
             need_key c e.loc k;
@@ -2865,7 +2889,7 @@ and fix_place_types c (te : texpr) : texpr =
   | XVar _ | XCall _ -> te
   | XField (b, i, f) -> let b = fix_place_types c b in { (field_of c te.l b f) with l = te.l }
   | XTupleGet (b, i) -> let b = fix_place_types c b in (match repr b.ty with TTuple ts -> { te with e = XTupleGet (b, i); ty = List.nth ts i } | _ -> te)
-  | XIndex (b, i) -> let b = fix_place_types c b in (match repr b.ty with TArray t -> { te with e = XIndex (b, i); ty = t } | _ -> te)
+  | XIndex (b, i) -> let b = fix_place_types c b in (match repr b.ty with TArray t | TNamed ("Pool", [ t ]) -> { te with e = XIndex (b, i); ty = t } | _ -> te)
   | _ -> te
 
 and check_assign c l (lhs : Syntax.expr) op (rhs : Syntax.expr) : tstmt =
