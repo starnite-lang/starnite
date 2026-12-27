@@ -449,8 +449,26 @@ void stn_str_slice_self(StnStr* s, int64_t lo, int64_t hi, const char* file, int
     }
 }
 
-StnStr stn_show_i64(int64_t v) { char b[32]; int n = snprintf(b, sizeof b, "%lld", (long long)v); return stn_str_new(b, n); }
-StnStr stn_show_u64(uint64_t v) { char b[32]; int n = snprintf(b, sizeof b, "%llu", (unsigned long long)v); return stn_str_new(b, n); }
+/* The digits of a whole number, written two at a time from the end of a buffer of 24 bytes (the
+   longest is 20 digits and a sign): what snprintf writes, at a fraction of its cost, which in a
+   loop that joins numbers into strings was most of the time. Returns where the text starts. */
+static char* stn_digits(uint64_t u, char* end) {
+    static const char pairs[] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char* p = end;
+    while (u >= 100) { unsigned r = (unsigned)(u % 100); u /= 100; p -= 2; memcpy(p, pairs + 2 * r, 2); }
+    if (u >= 10) { p -= 2; memcpy(p, pairs + 2 * u, 2); } else *--p = (char)('0' + u);
+    return p;
+}
+StnStr stn_show_i64(int64_t v) {
+    char b[24]; char* e = b + sizeof b;
+    char* p = stn_digits(v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v, e);
+    if (v < 0) *--p = '-';
+    return stn_str_new(p, (int64_t)(e - p));
+}
+StnStr stn_show_u64(uint64_t v) { char b[24]; char* e = b + sizeof b; char* p = stn_digits(v, e); return stn_str_new(p, (int64_t)(e - p)); }
 
 /* Float text: the shortest digits that read back as the same value, in fixed notation
    when the decimal exponent is in [-4, 16), else scientific. The reference interpreter
@@ -2909,7 +2927,8 @@ void stn_runtime_exit(int status) {
     }
     /* every scope that put something on the value stack took it back at its end, on every way
        out of it, an error among them */
-    if ((status == 0 || status == 1) && stn_vs.top != NULL && getenv("STN_ALLOW_LEAKS") == NULL) {
+    if ((status == 0 || status == 1) && stn_vs.top != (stn_vs.blk && !stn_vs.blk->prev ? stn_vs.blk->data : NULL)
+        && getenv("STN_ALLOW_LEAKS") == NULL) {
         fprintf(stderr, "debug runtime: the value stack is not empty at exit; a mark was not released\n");
         exit(3);
     }
@@ -2959,6 +2978,20 @@ void stn_vs_poison(stn_vmark m) {
 #endif
 
 void stn_vs_unwind(stn_vmark m) {
+    /* a mark taken before the stack had a block keeps the first block it was given, empty: else
+       the scope of every turn of a loop that is the only user of the stack would take a block
+       and give it back, by the slow path both times */
+    if (!m.blk) {
+        while (stn_vs.blk && stn_vs.blk->prev) {
+            stn_vblock* b = stn_vs.blk;
+            stn_vs.blk = b->prev;
+            if (!stn_vs_spare && b->size == STN_VS_BLOCK) stn_vs_spare = b; else free(b);
+        }
+        if (stn_vs.blk && stn_vs.blk->size != STN_VS_BLOCK) { free(stn_vs.blk); stn_vs.blk = NULL; }
+        stn_vs.top = stn_vs.blk ? stn_vs.blk->data : NULL;
+        stn_vs.end = stn_vs.blk ? stn_vs.blk->data + stn_vs.blk->size : NULL;
+        return;
+    }
     while (stn_vs.blk != m.blk) {
         stn_vblock* b = stn_vs.blk;
         stn_vs.blk = b->prev;
@@ -3044,4 +3077,90 @@ uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out) {
         a = root->active ? root->active : root;
         r = a->resume(a, out);
     }
+}
+
+/* ---- the region of a call (stn_runtime.h) ---- */
+#define STN_RG_FIRST ((size_t)1024)
+#define STN_RG_CLASSES 7                      /* 1 KiB to 64 KiB, each twice the last */
+#define STN_RG_KEEP 64                        /* blocks kept of each size */
+static stn_vblock* stn_rg_cache[STN_RG_CLASSES];
+static int stn_rg_cached[STN_RG_CLASSES];
+
+static int stn_rg_class(size_t size) {
+    int c = 0;
+    for (size_t s = STN_RG_FIRST - sizeof(stn_vblock); c < STN_RG_CLASSES; c++, s = s * 2 + sizeof(stn_vblock))
+        if (s == size) return c;
+    return -1;
+}
+
+void* stn_rg_alloc_slow(stn_region* r, size_t n) {
+    /* the next block is twice the last, up to the largest size kept, and large enough for n */
+    size_t want = r->blk ? r->blk->size * 2 + sizeof(stn_vblock) : STN_RG_FIRST - sizeof(stn_vblock);
+    size_t largest = (STN_RG_FIRST << (STN_RG_CLASSES - 1)) - sizeof(stn_vblock);
+    if (want > largest) want = largest;
+    while (want < n && want < largest) want = want * 2 + sizeof(stn_vblock);
+    stn_vblock* b = NULL;
+    if (want >= n) {
+        int c = stn_rg_class(want);
+        if (c >= 0 && stn_rg_cache[c]) { b = stn_rg_cache[c]; stn_rg_cache[c] = b->prev; stn_rg_cached[c]--; }
+    } else want = n;
+    if (!b) {
+        if (n > (size_t)STN_MAX_ALLOC) stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+        b = (stn_vblock*)malloc(sizeof(stn_vblock) + want);
+        if (!b) stn_trap("out of memory", "<runtime>", 0, 0, "");
+        b->size = want;
+    }
+    b->prev = r->blk;
+    r->blk = b;
+    r->top = b->data + n;
+    r->end = b->data + b->size;
+    return b->data;
+}
+
+void stn_rg_free_blocks(stn_region* r) {
+    stn_vblock* b = r->blk;
+    while (b) {
+        stn_vblock* prev = b->prev;
+#ifdef STN_DEBUG
+        /* what the region gave back is poisoned, as the value stack's is */
+        memset(b->data, 0xDB, b->size);
+#endif
+        int c = stn_rg_class(b->size);
+        if (c >= 0 && stn_rg_cached[c] < STN_RG_KEEP) { b->prev = stn_rg_cache[c]; stn_rg_cache[c] = b; stn_rg_cached[c]++; }
+        else free(b);
+        b = prev;
+    }
+    r->blk = NULL; r->top = NULL; r->end = NULL;
+}
+
+StnArray* stn_rg_array_new(stn_region* r, const StnElemOps* ops, int64_t cap) {
+    if (cap < 0 || cap > STN_MAX_ALLOC || (uint64_t)cap > (uint64_t)STN_MAX_ALLOC / (ops->size ? ops->size : 1))
+        stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    StnArray* a = (StnArray*)stn_rg_alloc(r, STN_VS_ROUND(sizeof(StnArray) + (size_t)cap * ops->size));
+#ifdef STN_DEBUG
+    a->h = (stn_header){ .rc = 1, .flags = 0 };
+#else
+    a->h = (stn_header){ .rc = 1, .flags = STN_NOCOUNT };
+#endif
+    a->len = 0; a->cap = cap; a->ops = ops;
+    return a;
+}
+
+void stn_rg_array_grow(stn_region* r, StnArray** pa) {
+    StnArray* a = *pa;
+    size_t sz = a->ops->size;
+    int64_t cap = a->cap < 4 ? 8 : a->cap * 2;
+    if (cap > STN_MAX_ALLOC || (uint64_t)cap > (uint64_t)STN_MAX_ALLOC / (sz ? sz : 1))
+        stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    size_t old = STN_VS_ROUND(sizeof(StnArray) + (size_t)a->cap * sz);
+    size_t need = STN_VS_ROUND(sizeof(StnArray) + (size_t)cap * sz);
+    if ((char*)a + old == r->top && (size_t)(r->end - (char*)a) >= need) {
+        r->top = (char*)a + need;
+        a->cap = cap;
+        return;
+    }
+    StnArray* b = (StnArray*)stn_rg_alloc(r, need);
+    memcpy(b, a, sizeof(StnArray) + (size_t)a->len * sz);
+    b->cap = cap;
+    *pa = b;
 }

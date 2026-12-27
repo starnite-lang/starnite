@@ -8,9 +8,10 @@ file says what is open and how to work on it.
 - `main` has milestone 2 and milestone 3 so far: #41 (fixes), #40 (strings and data that stay,
   allocator passing) and #42 (arrays that grow on the value stack, security fixes), merged on
   2026-12-12; #43 (structs in arrays that stay, the stack-overflow trap for large frames), merged
-  on 2026-12-15; #44 (data a function builds itself on the value stack, below) and #45 (the
-  uniqueness check and loops written as functions, below), merged on 2026-12-27.
-- `claude/starnite-next-z8fn0z` is where the next work starts, from that `main`.
+  on 2026-12-15; #44 (data a function builds itself on the value stack) and #45 (the uniqueness
+  check and loops written as functions), merged on 2026-12-27.
+- `claude/starnite-next-z8fn0z` adds the region of a call (below), in its own pull request. Other
+  milestones are being started on branches of their own from the same `main`.
 
 ## Building and testing
 
@@ -129,11 +130,36 @@ the compiler's own check (`STN_CHECK_UNIQUE`) stopped the build. The read-ahead 
 variables the body names (`each_caught`) while it runs. No benchmark's C changed.
 `tests/run/each_loop_unique.stn`.
 
+## The region of a call (this branch)
+
+`Escape.region_vars`: an array that grows or a var of data built here that passes every check of
+the value stack but the order of marks (`pushes_safe ~marks:false`, `assigns_safe ~marks:false`)
+goes in the region of the call when `region_home` holds (declared outside every loop, closure and
+local function; pushed and assigned only in the function's own code, not a closure's or the body
+of a loop over an iterator, which `each_loop` may write as a function of its own), the function
+is not in a cycle of named calls (`compute_recursive`), and, for data, no value given to it calls a
+builder (whose `__in` copy builds on the value stack). `cgen` declares `stn_region _rg = { 0 }`
+at the start of a function that has such a var (`uses_region`, `region_active`), owned by its
+outermost frame as `__region`, so every exit releases it; a closure's code sets `region_active`
+false. Arrays: `stn_rg_array_new`, `STN_RG_PUSH` (`rg_grown`, `grows_in_region`). Data: the spine
+of `stmt_at` with `spine_rg`, and `construct ~where:"&_rg"`. The runtime (`stn_rg_*`) has blocks of
+1 KiB doubling to 64 KiB, larger ones for a larger allocation, and a cache of 64 blocks of each
+size. `tests/run/call_region.stn`; `tests/stack.sh` checks which functions have a region.
+
+Found while measuring, and fixed in the runtime: `stn_show_i64` and `stn_show_u64` called
+`snprintf` (now `stn_digits`, two digits at a time: the region benchmark went from 16.2 to 5.3
+microseconds a number); `stn_vs_unwind` gave back the only block when a mark taken on an empty
+value stack was released, so every turn of a loop that was its only user took the slow path twice
+(the first block is now kept, and the exit check of a debug build allows it, empty). In `cgen`, the
+old value of a var built here is no longer counted when it becomes a field of the new one or
+released when it is replaced (`built_var`): it is never counted.
+
 ## Next work
 
-1. A region for a whole call (section 10.3), which the value stack's marks stand in for now; with
-   it, possibly data a non-builder rebuilds, if the garbage it leaves can be bounded.
-2. Then milestone 4 (resource types, typestate, `with`, effects and handlers, foreign functions).
+1. The `where` argument of section 10.4 for builders' `__in` copies, so that a value that calls a
+   builder can go in the caller's region; with it, possibly data a non-builder rebuilds, if the
+   garbage it leaves can be bounded.
+2. Milestone 4 and the later milestones, which are being started on branches of their own.
 
 ## Open decisions for the owner
 
