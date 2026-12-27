@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+## The larger of two numbers.
+fn larger*(a: Float, b: Float) -> Float:
+    if a > b: a else: b

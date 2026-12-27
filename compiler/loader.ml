@@ -8,14 +8,23 @@
 
 open Syntax
 
-let read_file f = In_channel.with_open_bin f In_channel.input_all
-
 let canonical f = try Unix.realpath f with Unix.Unix_error _ -> f
+
+(* Files whose text is not the one on disk: the documents open in an editor, by their canonical
+   path (the language server, section 19.5). Empty in every other run. *)
+let overlay : (string, string) Hashtbl.t = Hashtbl.create 8
+
+let read_file f =
+  match (if Hashtbl.length overlay = 0 then None else Hashtbl.find_opt overlay (canonical f)) with
+  | Some text -> text
+  | None -> In_channel.with_open_bin f In_channel.input_all
 
 (* The modules that [user], the module of the file [entry], imports, directly or not, as
    (path, syntax) pairs: each one after the modules it imports. *)
-let load ~(entry : string) (user : Syntax.file) : (string * Syntax.file) list =
-  let root = Filename.dirname entry in
+let load ?root ~(entry : string) (user : Syntax.file) : (string * Syntax.file) list =
+  (* [root]: the directory to look from, where it is not that of the entry (an editor opens a
+     module of a program on its own) *)
+  let root = match root with Some r -> r | None -> Filename.dirname entry in
   let loaded : (string, unit) Hashtbl.t = Hashtbl.create 8 in
   let order = ref [] in
   (* [stack] is the modules being loaded, the innermost first, with their files *)

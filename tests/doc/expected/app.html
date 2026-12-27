@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>app - Starnite documentation</title>
+<link rel="stylesheet" href="starnite-doc.css">
+</head>
+<body>
+<nav><a href="index.html">All modules</a></nav>
+<main>
+<h1>Module <code>app</code></h1>
+<h2>Functions</h2>
+<section id="fn.twice">
+<h3><code>fn twice(n: Int) -&gt; Int</code></h3>
+<p class="fx">Effects: none (worked out by the compiler).</p>
+<p>Doubles a number.</p>
+<pre>&gt;&gt;&gt; twice(21)
+42
+&gt;&gt;&gt; twice(-1)
+-2</pre>
+</section>
+<section id="fn.shout">
+<h3><code>fn shout(s: Str, times: Int = 1)</code></h3>
+<p class="fx">Effects: performs <code>io</code> (worked out by the compiler).</p>
+</section>
+<section id="fn.load">
+<h3><code>fn load(text: Str) -&gt; Int</code></h3>
+<p class="fx">Effects: can fail with <code>ParseError</code> (worked out by the compiler).</p>
+<p>Reads a number and doubles it.</p>
+</section>
+<section id="fn.main">
+<h3><code>fn main()</code></h3>
+<p class="fx">Effects: performs <code>io</code> (worked out by the compiler).</p>
+</section>
+</main>
+</body>
+</html>

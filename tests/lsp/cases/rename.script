@@ -1,0 +1,46 @@
+# Renaming a variable, a parameter or a function.
+open app.stn
+diagnostics app.stn
+prepare app.stn 16:5
+rename app.stn 16:5 doubled
+# a parameter, from a use
+rename app.stn 11:5 number
+# a variable assigned in a loop
+rename app.stn 26:9 acc
+# the variable of a loop that a comprehension's variable hides
+rename app.stn 25:9 item
+# refused: a name the function has, a keyword, an item's name, a name that is none
+rename app.stn 16:5 n
+rename app.stn 16:5 match
+rename app.stn 16:5 twice
+rename app.stn 16:5 Total
+# refused: what is none of them
+prepare app.stn 5:6
+rename app.stn 5:6 figure
+rename app.stn 14:16 parse
+# a function, from a call: its definition and every call, and not the variable of the same name
+open names.stn
+diagnostics names.stn
+prepare names.stn 12:13
+rename names.stn 12:13 gauge
+# from its definition
+rename app.stn 10:4 double
+# a function of a module, from the program that imports it: both files change
+rename app.stn 34:18 plus
+# refused: a name that is also the name of a field, and a name the program already has
+rename names.stn 5:4 extent
+rename app.stn 10:4 load
+# refused: an exported function, with only its own module open
+open lib.stn
+diagnostics lib.stn
+rename lib.stn 6:4 build
+# with a program that imports it open: both files change, and the example in its doc comment
+open user.stn
+diagnostics user.stn
+rename lib.stn 6:4 build
+rename user.stn 5:17 build
+# refused: main
+rename user.stn 4:4 start
+# refused: a program with an error
+edit app.stn 11:5-11:6 "q"
+rename app.stn 16:5 doubled

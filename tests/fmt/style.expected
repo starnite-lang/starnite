@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The one style of starnite fmt, on a file written without it.
+import lib.shapes as g
+
+type Shape* =
+    Circle(r: Float)
+    | Square(s: Float)
+    | Named(from ParseError)
+type P = struct(x: Int, y: Int = 0)
+type Wide = struct:
+    left: Int
+    right: Int = 2
+let LIMIT*: Int = 1_000
+let MASK = 0xFF_FF
+fn area*[T: Show + Eq](s: Shape, k: Int = -1) -> Float ! ParseError, io:
+    let x = -s.r * 2.5e-3 - 1  # trailing
+    let big = 5ms              # aligned with the one above
+    if x < 0 and not (x == 1):
+        return -x
+    # the comment of the next line
+    let ys = [i * 2 for i in 0..n if i % 2 == 0]
+    let m = {"a": 1, "b": 2}
+    let s = {1, 2, 3}
+    let v = m.get("a") ?: 0
+    let w = xs[i + 1..n]
+    let t = (a, b)
+    let r = [0; 8]
+    match x:
+        -1 -> print("neg")
+        Some(v) if v > 0 -> print(f"{v+1} {m["a"]} {  spaced  }")
+        [a, b, ..] -> a +% b
+        _ -> xs[i + 1..n].push(a, b)
+    foo(
+        a,
+        b(
+            c),
+    )
+    let total = a
+        + b
+        - c
+    x.or(0).fn(1)
+    # the last comment of the block
+
+fn parts(t: ((Int, Int), Int), g: fn() -> Int?) -> Int?:
+    let a = t.0 .1
+    let cb: fn() -> Int? = g ?: other
+    if a > 0: assert -1 < 0
+    if a > 0: assert (a > 0)
+    if a > 0: assert [1, 2] == xs
+    assert {1, 2, 3} == s
+    assert_fails[ParseError] -parse(x)
+    match a:
+        1 -> assert -a < 0
+        _ -> assert_snapshot (a)
+    catch(1)
+    g() ?: 0
+Int?: Show:
+    fn show(x): "opt"
+fn opt(x: Int?, f: fn(Int) -> Int ! pure) -> Int?:
+    lend mut x.items[0]
+    for (i, x) in pairs:
+        yield -i
+    while let Some(q) = next(mut it):
+        q
+    if let Some(q) = x:
+        q
+    let y = if a > b: a else: b
+fn long(a: Int,
+        b: Int) -> Int:
+    if a > 0
+            and b > 0:
+        return 1
+    0
+Book: Priced { price = .cents, label = .title }
+Signed: Priced, Show via .book
+Book: !Show
+type Tagged: Priced, !Show = struct(n: Int)
+impl[T: Show] Show for Box[T]:
+    fn show(b: Box[T]) -> Str: f"Box({b.v})"
+trait Iterable*[T]:
+    fn items(c: Self) -> lend mut Array[T]
+inplace fn bump(mut xs: Array[Int]):
+    xs[0] += 1
+
+test "a" for x: Int where x > 0:
+    assert (x > 0)
+    assert -x < 0
+    assert_fails[ParseError] parse_int("x")
+    try:
+        fail(Bad(1))
+    catch Bad(n):
+        print("bad")
+test rejects E0302 "moved":
+    let a = [1]
+    eat(take a)
+    print(len(a))

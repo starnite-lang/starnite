@@ -1,0 +1,11 @@
+:root{--fg:#1b1f24;--bg:#fff;--dim:#57606a;--line:#d0d7de;--code:#f6f8fa;--link:#0550ae}
+@media(prefers-color-scheme:dark){:root{--fg:#e6edf3;--bg:#0d1117;--dim:#8b949e;--line:#30363d;--code:#161b22;--link:#58a6ff}}
+body{color:var(--fg);background:var(--bg);font:16px/1.5 system-ui,sans-serif;max-width:52rem;margin:0 auto;padding:1rem}
+a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+nav{color:var(--dim);border-bottom:1px solid var(--line);padding-bottom:.5rem;margin-bottom:1rem}
+h1{font-size:1.6rem}h2{font-size:1.2rem;border-bottom:1px solid var(--line);margin-top:2rem}
+code,pre{font:.9em ui-monospace,monospace;background:var(--code);border-radius:4px}
+code{padding:.1em .3em}pre{padding:.6rem;overflow-x:auto}pre code{padding:0}
+section{margin:1.2rem 0}section>h3{font-size:1rem;margin:0}section>h3 code{display:block;padding:.5rem;white-space:pre-wrap}
+.fx{color:var(--dim);margin:.3rem 0}.priv{color:var(--dim);font-size:.8em}
+ul.idx{list-style:none;padding:0}ul.idx li{margin:.2rem 0}

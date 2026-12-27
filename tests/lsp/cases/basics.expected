@@ -1,0 +1,70 @@
+diagnostics app.stn
+  []
+hover app.stn 15:15
+  "```starnite\nfn twice(n: Int) -> Int\n```\n\nDoubles a number."
+hover app.stn 16:5
+  "```starnite\nm: Int\n```"
+hover app.stn 15:9
+  "```starnite\nm: Int\n```"
+hover app.stn 24:9
+  "```starnite\nvar sum: Int\n```"
+hover app.stn 14:16
+  "```starnite\nfn parse_int*(s: Str) -> Int ! ParseError\n```"
+hover app.stn 28:13
+  "```starnite\nfn len*[T](xs: Array[T]) -> Int\nfn len*(s: Str) -> Int\nfn len*[K, V](m: Map[K, V]) -> Int\nfn len*[K](s: Set[K]) -> Int\nfn len*[T](q: Deque[T]) -> Int\n```\n\nHere it gives `Int`."
+hover app.stn 20:22
+  "```starnite\nr: Float\n```"
+hover app.stn 20:16
+  "```starnite\nr: Float\n```"
+hover app.stn 26:16
+  "```starnite\nx: Int\n```"
+hover app.stn 27:20
+  "```starnite\nx: Int\n```"
+hover app.stn 39:32
+  "```starnite\nk: Int\n```"
+hover app.stn 34:18
+  "```starnite\nfn add(a: geometry.vec.Vec3, b: geometry.vec.Vec3) -> geometry.vec.Vec3\n```\n\nAdds two vectors, part by part."
+hover app.stn 34:26
+  "```starnite\ntype Vec3* = struct(x: Float, y: Float, z: Float)\n```\n\nA point or a direction."
+hover app.stn 35:24
+  "```starnite\nx: Float\n```"
+hover app.stn 27:45
+  "```starnite\nlet LIMIT = 10\n```"
+hover app.stn 18:13
+  "```starnite\ntype Shape = Circle(r: Float) | Square(s: Float)\n```"
+hover app.stn 13:1
+  null
+hover app.stn 2:10
+  null
+hover app.stn 38:28
+  null
+definition app.stn 15:15
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":9,"character":3},"end":{"line":9,"character":8}}}
+definition app.stn 16:9
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":13,"character":8},"end":{"line":13,"character":9}}}
+definition app.stn 21:25
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":20,"character":15},"end":{"line":20,"character":19}}}
+definition app.stn 27:20
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":26,"character":29},"end":{"line":26,"character":30}}}
+definition app.stn 27:45
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":6,"character":4},"end":{"line":6,"character":9}}}
+definition app.stn 34:18
+  {"uri":"$ROOT/geometry/vec.stn","range":{"start":{"line":7,"character":3},"end":{"line":7,"character":6}}}
+definition app.stn 34:26
+  {"uri":"$ROOT/geometry/vec.stn","range":{"start":{"line":4,"character":5},"end":{"line":4,"character":9}}}
+definition app.stn 35:34
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":4,"character":13},"end":{"line":4,"character":19}}}
+definition app.stn 35:53
+  {"uri":"$ROOT/geometry/vec.stn","range":{"start":{"line":11,"character":3},"end":{"line":11,"character":10}}}
+hover app.stn 35:53
+  "```starnite\nfn largest(v: geometry.vec.Vec3) -> Float\n```\n\nThe largest part of a vector."
+definition app.stn 18:13
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":4,"character":5},"end":{"line":4,"character":10}}}
+definition app.stn 39:16
+  {"uri":"$ROOT/app.stn","range":{"start":{"line":38,"character":8},"end":{"line":38,"character":15}}}
+definition app.stn 14:16
+  null
+hints app.stn
+  [{"position":{"line":12,"character":25},"label":"! ParseError","tooltip":"the effects the compiler worked out for this function","paddingLeft":true},{"position":{"line":13,"character":27},"label":"!","tooltip":"can fail with ParseError","paddingRight":true},{"position":{"line":29,"character":9},"label":"! io","tooltip":"the effects the compiler worked out for this function","paddingLeft":true},{"position":{"line":35,"character":24},"label":"!","tooltip":"can fail with ParseError","paddingRight":true}]
+symbols app.stn
+  [{"name":"Shape","kind":10,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":5},"end":{"line":4,"character":10}},"children":[{"name":"Circle","kind":22,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":13},"end":{"line":4,"character":19}}},{"name":"Square","kind":22,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":32},"end":{"line":4,"character":38}}}]},{"name":"LIMIT","kind":14,"range":{"start":{"line":6,"character":0},"end":{"line":6,"character":14}},"selectionRange":{"start":{"line":6,"character":4},"end":{"line":6,"character":9}}},{"name":"twice","kind":12,"range":{"start":{"line":9,"character":0},"end":{"line":10,"character":9}},"selectionRange":{"start":{"line":9,"character":3},"end":{"line":9,"character":8}}},{"name":"load","kind":12,"range":{"start":{"line":12,"character":0},"end":{"line":15,"character":9}},"selectionRange":{"start":{"line":12,"character":3},"end":{"line":12,"character":7}}},{"name":"area","kind":12,"range":{"start":{"line":17,"character":0},"end":{"line":20,"character":35}},"selectionRange":{"start":{"line":17,"character":3},"end":{"line":17,"character":7}}},{"name":"total","kind":12,"range":{"start":{"line":22,"character":0},"end":{"line":27,"character":22}},"selectionRange":{"start":{"line":22,"character":3},"end":{"line":22,"character":8}}},{"name":"main","kind":12,"range":{"start":{"line":29,"character":0},"end":{"line":39,"character":38}},"selectionRange":{"start":{"line":29,"character":3},"end":{"line":29,"character":7}}}]

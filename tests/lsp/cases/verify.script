@@ -1,0 +1,11 @@
+# The second step of a check: what is found while code is generated.
+open noalloc.stn
+diagnostics noalloc.stn
+# an error of the first step is shown without the second
+edit noalloc.stn 7:22-7:23 "x"
+diagnostics noalloc.stn
+edit noalloc.stn 7:22-7:23 "d"
+diagnostics noalloc.stn
+# with the cause taken out, the document is clean
+edit noalloc.stn 3:1-3:9 ""
+diagnostics noalloc.stn

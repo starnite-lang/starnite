@@ -14,6 +14,9 @@ commands:
   test <file>     run the test blocks of a file, and check the budgets of its bench blocks
   bench <file>    run the bench blocks of a file: counters, then times
   emit-c <file>   print the generated C
+  fmt <paths>     format source files in place (--check changes nothing and lists them; - reads standard input)
+  lsp             the language server, on standard input and output
+  doc <file>      write HTML documentation from the ## comments of a program and its modules (-o <directory>)
 
 options:
   --interp        run with the reference interpreter (section 21.1)
@@ -32,7 +35,7 @@ options:
 
 let json = ref false
 
-let read_file f = In_channel.with_open_bin f In_channel.input_all
+let read_file f = Loader.read_file f
 
 let source_line file line =
   try
@@ -261,7 +264,7 @@ let bench_blocks file (src : string) : string * int array * string list * string
   Array.iteri (fun i l -> List.iter (fun _ -> map := (i + 1) :: !map) (String.split_on_char '\n' l)) lines;
   (String.concat "\n" (Array.to_list lines), Array.of_list (List.rev !map), List.concat (List.rev !calls), prefix)
 
-let front_end ?(docs = false) ?(bench = false) file =
+let front_end ?root ?(docs = false) ?(bench = false) file =
   let original = read_file file in
   let src, line_map, bench_calls, prefix = bench_blocks file original in
   (* for a run of the benches, a main that calls each of them *)
@@ -287,7 +290,7 @@ let front_end ?(docs = false) ?(bench = false) file =
         | IFn f when f.fname = "main" -> None
         | IFn f when f.fname = prefix ^ "_main" -> Some (IFn { f with fname = "main" })
         | it -> Some it) user.items } in
-  let imported = Loader.load ~entry:file user in
+  let imported = Loader.load ?root ~entry:file user in
   (user, imported, Typecheck.check_program pre imported user)
 
 (* Where the snapshot of a test is kept: snapshots/<module>/<test>.snap beside the source, and
@@ -302,8 +305,11 @@ let snapshot_path file test nth =
 let rec mkdirs d = if d <> "" && d <> "." && d <> "/" && not (Sys.file_exists d) then (mkdirs (Filename.dirname d); Unix.mkdir d 0o755)
 
 (* starnite test: each test runs alone; a trap fails only that test (section 22.1). *)
-let run_tests_interp ~cases ~seed ~update file (user : Syntax.file) imported (prog : Types.tprog) =
+let run_tests_interp ?only ~cases ~seed ~update file (user : Syntax.file) imported (prog : Types.tprog) =
   let pass = ref 0 and failn = ref 0 in
+  (* [only] picks tests by name: the run then says nothing of the ones that pass (starnite doc) *)
+  let quiet = only <> None in
+  let chosen name = match only with Some f -> f name | None -> true in
   (* which test each snapshot file belongs to: two names can differ only in characters that a
      file name does not keep *)
   (* Tests that take snapshots and whose first snapshot file is the same: each is failed before
@@ -368,7 +374,7 @@ let run_tests_interp ~cases ~seed ~update file (user : Syntax.file) imported (pr
         | exception Stack_overflow -> Some "trap: stack overflow" in
       if inputs = [] then begin
         match attempt () with
-        | None -> incr pass; Interp.flush_out (); Printf.printf "ok   %s\n" name
+        | None -> incr pass; Interp.flush_out (); if not quiet then Printf.printf "ok   %s\n" name
         | Some why -> fail_with why
       end else begin
         let bind_all vs = List.iter2 (fun (v : Types.var) x -> Interp.bind env v x) inputs vs in
@@ -392,7 +398,7 @@ let run_tests_interp ~cases ~seed ~update file (user : Syntax.file) imported (pr
         | Proptest.Failed_case (why, shown, s) ->
             fail_with (Printf.sprintf "%s\n     smallest failing input: %s\n     seed %d (--seed %d runs it again)" why (String.concat ", " shown) s s)
       end)
-    prog.tests;
+    (List.filter (fun (name, _, _, _, _) -> chosen name) prog.tests);
   (* rejection tests: the body must fail to compile with the given code *)
   List.iter
     (fun (t : Syntax.test_def) ->
@@ -404,12 +410,42 @@ let run_tests_interp ~cases ~seed ~update file (user : Syntax.file) imported (pr
       | Some (c, _) when c = code -> incr pass; Printf.printf "ok   %s (rejects %s)\n" t.tsname code
       | Some (c, m) -> incr failn; Printf.printf "FAIL %s: expected %s, got %s: %s\n" t.tsname code c m
       | None -> incr failn; Printf.printf "FAIL %s: expected %s, but it compiled\n" t.tsname code)
-    (Typecheck.rejection_tests user);
-  Printf.printf "\n%d passed, %d failed\n" !pass !failn;
+    (if quiet then [] else Typecheck.rejection_tests user);
+  if not quiet then Printf.printf "\n%d passed, %d failed\n" !pass !failn;
   !failn > 0
+
+(* A text as pass 1 reads it: raises Error where it is not a program. *)
+let syntax_only file src =
+  let text, line_map, _, _ = bench_blocks file src in
+  Lexer.line_map := line_map;
+  Fun.protect ~finally:(fun () -> Lexer.line_map := [||]) (fun () -> Parser.parse_file file text)
 
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
+  (* the tools of section 19.5 read their own arguments *)
+  (match args with
+   | "fmt" :: rest -> exit (Fmt.main ~parse:(fun file src -> ignore (syntax_only file src)) ~report rest)
+   | "lsp" :: rest ->
+       exit (Lsp.main
+               { Lsp.parse = (fun file -> syntax_only file (read_file file));
+                 check = (fun ?root file -> let user, imported, prog = front_end ?root file in { Lsp.user; imported; prog });
+                 check_examples = (fun ?root file -> ignore (front_end ?root ~docs:true file));
+                 verify = Cgen.check ?explain:None;
+                 copies = (fun prog -> let found = ref [] in Cgen.check ~explain:found prog; !found);
+                 prelude = (fun () -> (load_prelude (), Runtime_src.prelude)) }
+               rest)
+   | "doc" :: rest ->
+       (* the examples of a module's doc comments, run as its doc tests (section 20.2) *)
+       let doc_tests ~root file =
+         let user, imported, prog = front_end ~root ~docs:true file in
+         let is_doc name = String.length name > 9 && String.sub name 0 9 = "doc line " in
+         run_tests_interp ~only:is_doc ~cases:100 ~seed:None ~update:false file user imported prog in
+       (try exit (Doc.main ~front_end:(fun file -> front_end file) ~doc_tests rest) with
+        | Error (code, l, msg) -> report code l msg; exit 1
+        | Unsupported (msg, l) -> report "" l ("not supported yet: " ^ msg); exit 1
+        | Sys_error m -> Printf.eprintf "error: %s\n" m; exit 1
+        | Unix.Unix_error (e, _, what) -> Printf.eprintf "error: %s: %s\n" what (Unix.error_message e); exit 1)
+   | _ -> ());
   let interp = ref false and release = ref false and out = ref None and cc = ref None and keep = ref false and explain = ref None and profile = ref false in
   let update = ref false and cases = ref 100 and seed = ref None in
   let rec parse_opts acc = function

@@ -1,0 +1,4 @@
+diagnostics copies.stn
+  []
+hints copies.stn
+  [{"position":{"line":2,"character":9},"label":"! io","tooltip":"the effects the compiler worked out for this function","paddingLeft":true},{"position":{"line":5,"character":4},"label":"copy","tooltip":"in 'main', this statement writes to an array, which is copied first if anything else holds it","paddingRight":true}]

@@ -1,0 +1,44 @@
+# What the server says of a program that checks.
+open app.stn
+diagnostics app.stn
+# a call of a function of this file: its head and its doc comment
+hover app.stn 15:15
+# a variable, where it is used and where it is bound
+hover app.stn 16:5
+hover app.stn 15:9
+hover app.stn 24:9
+# a function of the prelude, and one that it declares more than once
+hover app.stn 14:16
+hover app.stn 28:13
+# a pattern's variable, a loop's, a comprehension's and a lambda's parameter
+hover app.stn 20:22
+hover app.stn 20:16
+hover app.stn 26:16
+hover app.stn 27:20
+hover app.stn 39:32
+# a function and a type of the imported module, and a field
+hover app.stn 34:18
+hover app.stn 34:26
+hover app.stn 35:24
+# a constant and a type of this file
+hover app.stn 27:45
+hover app.stn 18:13
+# nothing: a keyword, a comment, the text of a string
+hover app.stn 13:1
+hover app.stn 2:10
+hover app.stn 38:28
+definition app.stn 15:15
+definition app.stn 16:9
+definition app.stn 21:25
+definition app.stn 27:20
+definition app.stn 27:45
+definition app.stn 34:18
+definition app.stn 34:26
+definition app.stn 35:34
+definition app.stn 35:53
+hover app.stn 35:53
+definition app.stn 18:13
+definition app.stn 39:16
+definition app.stn 14:16
+hints app.stn
+symbols app.stn

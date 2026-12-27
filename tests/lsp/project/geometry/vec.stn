@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import geometry.util
+
+## A point or a direction.
+type Vec3* = struct(x: Float, y: Float, z: Float)
+
+## Adds two vectors, part by part.
+fn add*(a: Vec3, b: Vec3) -> Vec3:
+    Vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+
+## The largest part of a vector.
+fn largest*(v: Vec3) -> Float:
+    util.larger(v.x, util.larger(v.y, v.z))

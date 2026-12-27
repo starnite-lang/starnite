@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+## Vectors in three dimensions.
+##
+## Every operation gives a new vector; none changes the one it is given.
+import geometry.unit
+
+## A point or a direction.
+type Vec3* = struct(x: Float, y: Float, z: Float)
+
+## Adds two vectors, part by part.
+##
+##     >>> add(Vec3(1.0, 2.0, 3.0), Vec3(1.0, 1.0, 1.0)).x
+##     2.0
+fn add*(a: Vec3, b: Vec3) -> Vec3:
+    Vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+
+## Reads the first part of a vector from `text`, as `parse_float` reads a number.
+fn parse*(text: Str) -> Float ! ParseError:
+    helper(text)
+
+# not exported, and so not listed
+fn helper(text: Str) -> Float:
+    parse_float(text)
+
+## How many parts a vector has.
+let PARTS* = 3
+
+## The vector with every part one.
+##
+##     >>> ones().y
+##     1.0
+fn ones*() -> Vec3:
+    Vec3(unit.ONE, unit.ONE, unit.ONE)
+
+## Anything with a size: a <b>tag</b> in a comment is text, not markup.
+trait Sized*:
+    ## The size, never negative.
+    fn size(s: Self) -> Float
+
+impl Sized for Vec3:
+    fn size(s: Vec3) -> Float: s.x + s.y + s.z
+
+## What a shape can be.
+type Shape* =
+    Dot
+    | Ball(r: Float)

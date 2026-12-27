@@ -1,0 +1,24 @@
+request starnite/unknown {}
+  {"error":"starnite lsp does not answer starnite/unknown"}
+request textDocument/hover {"textDocument":{"uri":"file:///nowhere.stn"},"position":{"line":0,"character":0}}
+  null
+diagnostics app.stn
+  []
+request textDocument/hover {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"line":900,"character":5}}
+  null
+request textDocument/hover {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"line":10,"character":900}}
+  null
+request textDocument/definition {"textDocument":{"uri":"$ROOT/app.stn"}}
+  null
+request textDocument/rename {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"line":15,"character":4}}
+  {"error":"'' is not a name a variable or a function can have"}
+flush
+  {"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"expected '\"' at byte 1"}}
+diagnostics app.stn
+  [{"range":{"start":{"line":10,"character":259},"end":{"line":10,"character":260}},"severity":1,"source":"starnite","message":"the program is nested too deeply to be compiled","code":"E0100"}]
+symbols app.stn
+  [{"name":"Shape","kind":10,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":5},"end":{"line":4,"character":10}},"children":[{"name":"Circle","kind":22,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":13},"end":{"line":4,"character":19}}},{"name":"Square","kind":22,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":32},"end":{"line":4,"character":38}}}]},{"name":"LIMIT","kind":14,"range":{"start":{"line":6,"character":0},"end":{"line":6,"character":14}},"selectionRange":{"start":{"line":6,"character":4},"end":{"line":6,"character":9}}},{"name":"twice","kind":12,"range":{"start":{"line":9,"character":0},"end":{"line":10,"character":287}},"selectionRange":{"start":{"line":9,"character":3},"end":{"line":9,"character":8}}},{"name":"load","kind":12,"range":{"start":{"line":12,"character":0},"end":{"line":15,"character":9}},"selectionRange":{"start":{"line":12,"character":3},"end":{"line":12,"character":7}}},{"name":"area","kind":12,"range":{"start":{"line":17,"character":0},"end":{"line":20,"character":35}},"selectionRange":{"start":{"line":17,"character":3},"end":{"line":17,"character":7}}},{"name":"total","kind":12,"range":{"start":{"line":22,"character":0},"end":{"line":27,"character":22}},"selectionRange":{"start":{"line":22,"character":3},"end":{"line":22,"character":8}}},{"name":"main","kind":12,"range":{"start":{"line":29,"character":0},"end":{"line":39,"character":38}},"selectionRange":{"start":{"line":29,"character":3},"end":{"line":29,"character":7}}}]
+diagnostics app.stn
+  []
+hover app.stn 15:15
+  "```starnite\nfn twice(n: Int) -> Int\n```\n\nDoubles a number."

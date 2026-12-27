@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+## Makes the number.
+##
+##     >>> make()
+##     7
+fn make*() -> Int:
+    7

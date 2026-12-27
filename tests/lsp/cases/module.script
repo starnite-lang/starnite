@@ -1,0 +1,7 @@
+# A module opened on its own imports from where its program is.
+open geometry/vec.stn
+diagnostics geometry/vec.stn
+hover geometry/vec.stn 13:10
+definition geometry/vec.stn 13:10
+hover geometry/vec.stn 13:19
+symbols geometry/vec.stn

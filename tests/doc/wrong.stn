@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A doc comment whose example is wrong: starnite doc writes nothing.
+
+## Doubles a number.
+##
+##     >>> twice(2)
+##     5
+fn twice(n: Int) -> Int:
+    n * 2
+
+fn main():
+    print(f"{twice(2)}")

@@ -1,0 +1,8 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; The client that tests/lsp.sh and bench/tools/run.sh drive the language server with.
+(executable
+ (name client)
+ (libraries unix)
+ (flags (:standard -w +a-4-9-26-27-32..42-44-45-69-70 -warn-error -a)))
+
+(copy_files ../../compiler/json.ml)

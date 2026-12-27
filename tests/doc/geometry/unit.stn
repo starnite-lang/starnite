@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+## The length that counts as one.
+let ONE* = 1.0

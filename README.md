@@ -32,9 +32,28 @@ starnite build examples/hello.stn -o hello # an executable
 starnite check --json file.stn             # diagnostics only, as JSON
 starnite test tests/unit/prelude_test.stn  # test blocks, including rejection tests
 starnite emit-c file.stn                   # the generated C
+starnite fmt src/                          # format files in place (--check lists them and changes none)
+starnite doc file.stn -o doc               # HTML documentation from ## comments
+starnite lsp                               # the language server, for an editor
 ```
 
 Exit status follows section 11.5: 0 on success, 1 when an error reaches `main`, 2 on a trap. A debug build also exits with 3 when reference counts do not balance at exit.
+
+## Tools: fmt, doc and lsp
+
+Milestone 11 of the specification (section 19.5) so far: the formatter, the documentation tool and the language server, all in the one `starnite` executable. Not started: stages 2 and 3 of automated review (section 3.8.7), which need the registry of milestone 10 and labelled quarantines.
+
+- **`starnite fmt <files or directories>`** rewrites source in the one style: four spaces a level, one space around binary operators and after `,` and `:`, none inside brackets, comments kept with one space after `#` and lined up where they end lines that follow one another, at most one empty line in a row. A line that continues a statement stands one level in from the line that opened its bracket (two when the statement opens a block, so that it is not taken for the block), and the variants of a data type that start with `|` line up. `--check` changes nothing, lists the files that are not formatted and exits with 1 if there are any; `-` formats standard input to standard output. Line breaks stay where the author put them. A file that does not parse is reported and left alone.
+
+  Differs from the spec, which has the formatter work on the syntax tree: the tree of pass 1 no longer has what was written (`if let`, `let ... else`, `try ... catch`, `yield from` and the short forms of an impl are read as what they stand for, and a number has lost its underscores), so printing from it would rewrite a program. The formatter parses the file to know it is a program, lays out its tokens, each with the spelling it had, and then reads its own result: it must give the lexer the same tokens in the same blocks, and hold the same comments, or nothing is written. So no fault of its rules can change what a program means. `tests/fmt.sh` checks the style on reviewed files, that every program of the repository and 80 of the fuzzer's format and are then left alone, that a program whose white space is spoilt formats back to the same text, and that each program of `tests/run`, formatted, still gives its golden output.
+
+- **`starnite doc <file.stn> [-o <directory>]`** writes HTML from `##` comments: a page for the file and one for each module it imports, each item with the head it was written with and its comment, and for a function the effects and errors the compiler worked out when its head lists none. The `>>>` examples are run first, as doc tests (section 20.2), and nothing is written if one fails (`--no-test` skips that). `--all` lists items that are not exported; a module that exports nothing is listed whole. Differs from the spec: an item is a section of its module's page, not a page of its own, and the typestate transitions of a function wait for typestate (milestone 4). The pages share one style sheet, hold no date, and a file whose text has not changed is not written again. `tests/doc.sh`.
+
+- **`starnite lsp`** is the language server, on standard input and output. It reports errors as you type (a document is checked once the editor has been quiet for 120 ms, with the passes `starnite check` runs, on the text the editor holds), and answers hover (the type of a name, a function's head and doc comment), go to definition (variables, functions, types, variants, the items of an imported module), the outline of a document, formatting, inlay hints (`!` after a call that can fail, the effects worked out for a function that lists none, `copy` where a write may copy a shared value), and rename for a variable, a parameter, or a function written at the top of a file. A rename is given only when the program checks before it and after it, every place the name is written is accounted for (a use the checker has, a local variable of the same name, or an example in the function's own doc comment, which is renamed too), and the new name is not already in use. A function is renamed in every file of every open program that has its module; an exported function is not renamed from its own module alone, since its calls would be left behind. A module opened on its own finds its imports from the directories above it, up to the folder the editor has open. `tests/lsp.sh` runs sessions against `tests/lsp/project` with the client `tests/lsp/client.ml`.
+
+  Not there yet, each for want of something the compiler does not have: more than one error at a time (the checker stops at the first), the fixes of diagnostics as code actions (diagnostics carry none before the format of section 19.4), rename of types, traits and methods, and checks that reuse what did not change (the queries of section 8.3). A check is in two steps, so that an error of names or types shows after the first, about a quarter of the whole; the checks made while code is generated run after it.
+
+`bench/tools/run.sh` measures the three on programs of 1,200, 11,600 and 58,000 lines.
 
 ## Layout
 

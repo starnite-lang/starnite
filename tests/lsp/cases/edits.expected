@@ -1,0 +1,32 @@
+diagnostics app.stn
+  []
+diagnostics app.stn
+  [{"range":{"start":{"line":10,"character":4},"end":{"line":10,"character":5}},"severity":1,"source":"starnite","message":"unknown name 'q'; did you mean 'n'?","code":"E0101"}]
+hover app.stn 15:15
+  "```starnite\nfn twice(n: Int) -> Int\n```\n\nDoubles a number."
+hints app.stn
+  []
+diagnostics app.stn
+  []
+diagnostics app.stn
+  [{"range":{"start":{"line":12,"character":12},"end":{"line":12,"character":17}},"severity":1,"source":"starnite","message":"unknown name 'twice'","code":"E0101"}]
+diagnostics app.stn
+  []
+diagnostics app.stn
+  [{"range":{"start":{"line":29,"character":8},"end":{"line":29,"character":9}},"severity":1,"source":"starnite","message":"expected a name, found ':'","code":"E0100"}]
+symbols app.stn
+  [{"name":"Shape","kind":10,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":5},"end":{"line":4,"character":10}},"children":[{"name":"Circle","kind":22,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":13},"end":{"line":4,"character":19}}},{"name":"Square","kind":22,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":48}},"selectionRange":{"start":{"line":4,"character":32},"end":{"line":4,"character":38}}}]},{"name":"LIMIT","kind":14,"range":{"start":{"line":6,"character":0},"end":{"line":6,"character":14}},"selectionRange":{"start":{"line":6,"character":4},"end":{"line":6,"character":9}}},{"name":"twice","kind":12,"range":{"start":{"line":9,"character":0},"end":{"line":10,"character":9}},"selectionRange":{"start":{"line":9,"character":3},"end":{"line":9,"character":8}}},{"name":"load","kind":12,"range":{"start":{"line":12,"character":0},"end":{"line":15,"character":9}},"selectionRange":{"start":{"line":12,"character":3},"end":{"line":12,"character":7}}},{"name":"area","kind":12,"range":{"start":{"line":17,"character":0},"end":{"line":20,"character":35}},"selectionRange":{"start":{"line":17,"character":3},"end":{"line":17,"character":7}}},{"name":"total","kind":12,"range":{"start":{"line":22,"character":0},"end":{"line":27,"character":22}},"selectionRange":{"start":{"line":22,"character":3},"end":{"line":22,"character":8}}},{"name":"main","kind":12,"range":{"start":{"line":29,"character":0},"end":{"line":39,"character":38}},"selectionRange":{"start":{"line":29,"character":3},"end":{"line":29,"character":7}}}]
+diagnostics app.stn
+  []
+diagnostics geometry/vec.stn
+  []
+diagnostics geometry/vec.stn
+  [{"range":{"start":{"line":8,"character":4},"end":{"line":8,"character":8}},"severity":1,"source":"starnite","message":"unknown name 'Vec4'","code":"E0101"}]
+diagnostics geometry/vec.stn
+  []
+diagnostics app.stn
+  []
+format app.stn
+  [{"range":{"start":{"line":0,"character":0},"end":{"line":3,"character":0}},"newText":"fn main():\n    let x = 1 + 2\n    print(f\"{x}\")\n"}]
+diagnostics app.stn
+  []

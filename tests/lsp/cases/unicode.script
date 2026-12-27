@@ -1,0 +1,7 @@
+# Columns after characters that are not ASCII.
+open unicode.stn
+diagnostics unicode.stn
+hover unicode.stn 5:18
+definition unicode.stn 5:19
+edit unicode.stn 5:18-5:22 "nope"
+diagnostics unicode.stn
