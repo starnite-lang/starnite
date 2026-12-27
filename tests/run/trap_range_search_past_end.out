@@ -1,0 +1,4 @@
+2
+trap: index out of range at tests/run/trap_range_search_past_end.stn:8:18
+index 3, length 3
+exit 2

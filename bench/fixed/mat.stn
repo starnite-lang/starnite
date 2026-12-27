@@ -1,0 +1,34 @@
+# Fixed-size arrays (section 3.6): 4 by 4 matrices held by value, multiplied in a loop. Nothing is
+# allocated, and with the lengths in the types no index is tested.
+
+type Mat = struct(m: Array[Array[Float, 4], 4])
+
+fn mul(a: Mat, b: Mat) -> Mat:
+    var c = Mat([[0.0; 4]; 4])
+    for i in 0..4:
+        for j in 0..4:
+            var s = 0.0
+            for k in 0..4:
+                s += a.m[i][k] * b.m[k][j]
+            c.m[i][j] = s
+    c
+
+fn main() ! io:
+    let rounds = parse_int(unwrap(read_line()))
+    var a = Mat([[0.0; 4]; 4])
+    var r = Mat([[0.0; 4]; 4])
+    for i in 0..4:
+        r.m[i][i] = 1.0
+        for j in 0..4:
+            a.m[i][j] = 0.0
+        a.m[i][i] = 0.9999
+        a.m[i][(i + 1) % 4] = 0.0001
+    let t0 = clock_ns()
+    for _ in 0..rounds:
+        r = mul(r, a)
+    let t1 = clock_ns()
+    var sum = 0.0
+    for row in r.m:
+        for v in row:
+            sum += v
+    print(f"{t1 - t0} {sum}")

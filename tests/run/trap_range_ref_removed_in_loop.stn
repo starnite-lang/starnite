@@ -1,0 +1,11 @@
+# Check removal (section 17.2) must keep this check: a ref the loop over a pool gave is good only until something is taken out.
+fn main() ! io:
+    var p: Pool[Int] = Pool()
+    let a = p.add(1)
+    let b = p.add(2)
+    var total = 0
+    for (r, x) in p:
+        total += p[r]
+        let _ = p.remove(b)
+        total += p[b]
+    print(f"{total}")

@@ -1,0 +1,8 @@
+# Check removal (section 17.2) must keep this check: a variable a closure captures is not followed.
+fn main() ! io:
+    var xs = [5, 6, 7]
+    var j = 0
+    let f = fn(): j
+    for i in 0..3:
+        j = i * 2
+        print(f"{xs[j]}")

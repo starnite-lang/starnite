@@ -23,6 +23,7 @@ options:
   --cc <cmd>      C compiler to use (default: $CC or cc)
   --keep-c        keep the generated C file
   --explain-copies  list where a write may copy a shared value, and where a loop raises a count
+  --explain-checks  list the bounds, overflow and ref checks the compiler could not remove, with why
   --profile-copies  count those at run time and print the totals when the program ends
   --no-implicit-copies  refuse a shared argument for a unique parameter, where it would be copied
   --cases <n>     inputs each property test is run on (default 100)
@@ -418,6 +419,7 @@ let () =
     | "--json" :: rest -> json := true; parse_opts acc rest
     | "--keep-c" :: rest -> keep := true; parse_opts acc rest
     | "--explain-copies" :: rest -> explain := Some (ref []); parse_opts acc rest
+    | "--explain-checks" :: rest -> Ranges.explaining := true; parse_opts acc rest
     | "--profile-copies" :: rest -> profile := true; parse_opts acc rest
     | "--no-implicit-copies" :: rest -> Cgen.no_implicit_copies := true; parse_opts acc rest
     | "--update-snapshots" :: rest -> update := true; parse_opts acc rest
@@ -448,6 +450,14 @@ let () =
           else List.iter (fun ((l : Syntax.loc), msg) -> Printf.eprintf "%s:%d:%d: %s\n" l.file l.line l.col msg) !found;
           found := []) !explain in
     explained ();
+    (* the list of --explain-checks: the checks left in the code of an optimized build *)
+    if !Ranges.explaining then begin
+      (try ignore (Cgen.emit ~check_only:true prog ~debug:false) with Exit | Cgen.Unsupported _ -> ());
+      (match List.filter (fun ((l : Syntax.loc), _) -> l.file = file || not (String.length l.file > 0 && l.file.[0] = '<')) (Ranges.kept_list ()) with
+       | [] -> prerr_endline "no checks to explain: none is left"
+       | rows -> List.iter (fun ((l : Syntax.loc), msg) -> Printf.eprintf "%s:%d:%d: %s\n" l.file l.line l.col msg) rows);
+      Ranges.explaining := false
+    end;
     match cmd with
     | "check" -> ()
     | "run" when !interp -> run_interp prog

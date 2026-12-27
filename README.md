@@ -103,6 +103,23 @@ Not done yet:
 - the last oracle of the fuzzer of section 21.2, comparing each optional pass on and off, which waits for the optional passes
 - `split_at_mut`, `Slice[T]` and `StrView` of the `array` and `str` modules: they are views into a borrowed buffer, which the `local` mode of milestone 3 is for (section 10.5), and `swap` covers the common case of two parts of one array; and a search function over arrays, which the draft names without a signature
 
+## Milestone 5 so far
+
+- **Pools and refs (section 12).** A `Pool[T]` owns its elements; `p.add(x)` gives a `Ref[T]`, 8 bytes that name the element by slot and generation. `p[r]` is the element, as a place too (`p[r].hull -= 1`), and traps on a ref whose element was removed; `p.get(r)` gives `T?`, `p.contains(r)` a `Bool`, `p.remove(r)` takes the element out, and `for (r, x) in p` visits the elements in slot order. A pool is a value like an array: a copy is a pool of its own in which the same refs are good. A debug build also stops a ref used with a pool that did not make it.
+
+  ```
+  type Ship = struct(name: Str, hull: Int, target: Ref[Ship]?)
+
+  var fleet: Pool[Ship] = Pool()
+  let a = fleet.add(Ship("one", 10, None))
+  let b = fleet.add(Ship("two", 20, Some(a)))
+  fleet[b].hull -= 5
+  ```
+
+- **Check removal (sections 12.3 and 17.2).** A range analysis follows what each integer can be, which of two is the smaller, and which refs a pool is known to hold, and removes the bounds checks, overflow checks, tests of a divisor, range tests of a conversion and ref checks that cannot fail. `starnite check --explain-checks file.stn` lists every check that is left, with the reason. A debug build keeps each removed check as a test that stops with `compiler fault`, so a wrong removal is found by the tests and the fuzzer, not by a user.
+- **Fixed-size arrays (section 3.6).** `Array[T, N]` holds `N` elements where it is, in the frame or in the struct that has it, with no block of its own: `var m: Array[Array[Float, 4], 4] = [[0.0; 4]; 4]`. It is indexed, assigned, compared, hashed, shown and looped over like any array; it cannot grow. An index written as a number is checked when the program is compiled.
+- Measured: `bench/pool_bfs/run.sh` (a breadth-first search over a graph in a pool against C, the gate of section 21.5) and `bench/fixed/run.sh` (4 by 4 matrices by value against C).
+
 ## Milestone 3 so far
 
 - **Functions that yield (section 10.6).** A function declared `-> yield T` gives an `Iter[T]`: its body says `yield e` for each value, and it runs only as far as the next one each time a value is asked for, by a `for` loop or by `next(mut it)`, which gives `T?`.

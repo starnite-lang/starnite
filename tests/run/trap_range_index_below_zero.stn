@@ -1,0 +1,7 @@
+# Check removal (section 17.2) must keep this check: an index that counts down passes zero.
+fn main() ! io:
+    var xs = [1, 2, 3, 4]
+    var i = 3
+    while i < len(xs):
+        print(f"{xs[i]}")
+        i -= 1

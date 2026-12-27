@@ -1,0 +1,67 @@
+# Breadth-first search over a graph kept in a Pool (section 12): each node holds refs to its
+# neighbours. The search only reads the pool, so the compiler follows which refs it has already
+# tested (section 12.3): a node is tested once, when it leaves the queue, and the loop over its
+# edges tests no ref at all. The gate of milestone 5 (section 21.5).
+
+type Node = struct(edges: Array[Ref[Node]], tag: Int)
+
+fn build(n: Int, k: Int) -> Pool[Node]:
+    var g: Pool[Node] = Pool()
+    var refs: Array[Ref[Node]] = []
+    for i in 0..n:
+        refs.push(g.add(Node([], i)))
+    check len(refs) == n
+    var seed = 42
+    for i in 0..n:
+        var es: Array[Ref[Node]] = []
+        for _ in 0..k:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            es.push(refs[(seed / 8) % n])
+        g[refs[i]].edges = es
+    g
+
+# The distance of every node from `start`, by slot; -1 where the search does not reach. Gives the
+# sum of the distances.
+fn bfs(g: Pool[Node], start: Ref[Node], mut dist: Array[Int], mut queue: Array[Ref[Node]]) -> Int:
+    check len(dist) >= g.slots()
+    check g.contains(start)
+    for i in 0..len(dist):
+        dist[i] = -1
+    queue.clear()
+    queue.push(start)
+    dist[start.slot()] = 0
+    var head = 0
+    var total = 0
+    while head < len(queue):
+        let u = queue[head]
+        head += 1
+        for v in g[u].edges:
+            let s = v.slot()
+            if dist[s] < 0:
+                let d = dist[u.slot()] + 1
+                dist[s] = d
+                total += d
+                queue.push(v)
+    total
+
+# The number of nodes is read from the input; each has 8 edges, and the search is run as many
+# times as visits 5242880 nodes in all.
+fn main() ! io:
+    let n = parse_int(unwrap(read_line()))
+    check n > 0
+    let k = 8
+    let rounds = 5242880 / n
+    let g = build(n, k)
+    var first: Ref[Node]? = None
+    for (r, node) in g:
+        if node.tag == 0:
+            first = Some(r)
+    let start = unwrap(first)
+    var dist = [-1; g.slots()]
+    var queue: Array[Ref[Node]] = []
+    let t0 = clock_ns()
+    var sum = 0
+    for round in 0..rounds:
+        sum += bfs(g, start, mut dist, mut queue) + round
+    let t1 = clock_ns()
+    print(f"{t1 - t0} {sum}")

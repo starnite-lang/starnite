@@ -1,0 +1,4 @@
+c
+trap: index out of range at tests/run/trap_fixed_array_index.stn:4:5
+index 3, length 3
+exit 2

@@ -72,6 +72,7 @@ let count_free (t : ty) : bool =
     match repr t with
     | TInt _ | TFloat | TF32 | TBool | TChar | TUnit | TNever | TDur | TBytes -> true
     | TTuple ts -> List.for_all (go depth) ts
+    | TNamed ("FixedArray", et :: _) -> go depth et
     | TNamed (n, args) when depth < 64 -> (
         match Hashtbl.find_opt !decls n with
         | Some ({ dbody = DStruct fs; _ } as d) when List.length d.dparams = List.length args ->
@@ -576,6 +577,7 @@ let max_frame_bytes = 4096
 let rec bytes_of (t : ty) : int =
   match repr t with
   | TTuple ts -> List.fold_left (fun a t -> a + max 16 (bytes_of t)) 0 ts
+  | TNamed ("FixedArray", _) as t -> (match fixed_parts t with Some (et, Some n) -> n * max 8 (bytes_of et) | _ -> max_frame_bytes + 1)
   | TNamed (n, args) -> (
       match Hashtbl.find_opt !decls n with
       | Some ({ dbody = DStruct fs; _ } as d) when List.length d.dparams = List.length args ->

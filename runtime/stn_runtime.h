@@ -1177,6 +1177,198 @@ static inline void* stn_map_find_str(const StnMap* m, StnStr key) {
 #  define STN_NOINLINE
 #endif
 
+/* ---- pools and generational references (section 12) ---- */
+/* A Pool[T] owns its elements, stored inline one per slot. A Ref[T] names a slot and the
+   generation the slot had when the element was put there: 8 bytes, a value like a number. A
+   slot's generation is odd while it holds an element; it goes up by one when the slot is filled
+   and by one when it is emptied, so a ref whose element was taken out matches nothing, and a
+   slot whose generation would wrap is never filled again. A pool is shared and copied on a write
+   like an array, and a ref is as good in the copy.
+   A slot is its generation and then its element, side by side: the test of a ref and the read of
+   its element touch one line of the cache, not one in each of two arrays.
+   All of it is here, as static inline functions, so that a program with no pool carries none of
+   it. */
+typedef struct {
+    uint32_t slot, gen;
+#ifdef STN_DEBUG
+    uint64_t pool;       /* a debug build says which pool made the ref, and traps on another (12.4) */
+#endif
+} stn_ref;
+
+typedef struct StnPool {
+    stn_header h;
+    uint32_t len;        /* elements held */
+    uint32_t used;       /* slots given out so far: every ref's slot is below this */
+    uint32_t cap;        /* slots there is room for */
+    uint32_t free_len;   /* emptied slots waiting to be filled again */
+    uint32_t free_cap;
+    uint32_t stride;     /* bytes from one slot to the next */
+    uint32_t off;        /* bytes from the start of a slot to its element */
+    const StnElemOps* ops;
+    uint32_t* free;      /* the emptied slots, the last emptied the first filled */
+    char* slots;         /* for each slot, its generation (odd: the slot holds an element), then its element */
+#ifdef STN_DEBUG
+    uint64_t id;
+#endif
+} StnPool;
+
+/* where the element starts in a slot, and the size of a slot, for elements of type T */
+#define STN_POOL_OFF(T) (_Alignof(T) > 4 ? _Alignof(T) : 4)
+#define STN_POOL_STRIDE(T) ((STN_POOL_OFF(T) + sizeof(T) + STN_POOL_OFF(T) - 1) / STN_POOL_OFF(T) * STN_POOL_OFF(T))
+/* the generation and the element of a slot, with the element type known or not */
+#define STN_POOL_GEN_AT(p, s, stride) (*(uint32_t*)((p)->slots + (size_t)(s) * (stride)))
+#define STN_POOL_GEN(p, s) STN_POOL_GEN_AT(p, s, (p)->stride)
+#define STN_POOL_ITEM(p, T, s) (*(T*)((p)->slots + (size_t)(s) * STN_POOL_STRIDE(T) + STN_POOL_OFF(T)))
+#define STN_POOL_RAW(p, s) ((p)->slots + (size_t)(s) * (p)->stride + (p)->off)
+
+/* the buffers of a pool: counted with the allocations of a bench, never NULL on return */
+void* stn_raw_realloc(void* p, size_t bytes);
+void  stn_raw_free(void* p);
+#ifdef STN_DEBUG
+extern uint64_t stn_pool_ids;
+#endif
+
+static inline StnPool* stn_pool_new(const StnElemOps* ops, size_t stride, size_t off) {
+    StnPool* p = (StnPool*)stn_alloc(sizeof(StnPool));
+    p->len = 0; p->used = 0; p->cap = 0; p->free_len = 0; p->free_cap = 0;
+    p->stride = (uint32_t)stride; p->off = (uint32_t)off;
+    p->ops = ops; p->free = NULL; p->slots = NULL;
+#ifdef STN_DEBUG
+    p->id = ++stn_pool_ids;
+#endif
+    return p;
+}
+
+static inline void stn_pool_release(void* q) {
+    StnPool* p = (StnPool*)q;
+    if (p->ops->drop) {
+        if (stn_release_enter(q, stn_pool_release)) return;
+        for (uint32_t s = 0; s < p->used; s++) if (STN_POOL_GEN(p, s) & 1) p->ops->drop(STN_POOL_RAW(p, s));
+    } else if (__builtin_expect(--stn_release_left < 0, 0)) { stn_release_defer(q, stn_pool_release); return; }
+    if (p->free) stn_raw_free(p->free);
+    if (p->slots) stn_raw_free(p->slots);
+    int nests = p->ops->drop != NULL;
+    stn_free(p);
+    if (nests) stn_release_leave();
+}
+
+/* room for at least `slots` slots; a pool never has a slot 0xFFFFFFFF, which stands for no ref */
+static inline void stn_pool_room(StnPool* p, uint64_t slots) {
+    if (slots >= UINT64_C(0xFFFFFFFF) || slots > (uint64_t)STN_MAX_ALLOC / p->stride)
+        stn_trap("allocation too large", "<runtime>", 0, 0, "the requested size is too large");
+    p->slots = (char*)stn_raw_realloc(p->slots, (size_t)slots * p->stride);
+    p->cap = (uint32_t)slots;
+}
+
+/* a pool of its own with the same slots, each element counted once more: refs stay good in it */
+static inline StnPool* stn_pool_clone(const StnPool* p) {
+#ifdef STN_PROFILE_COPIES
+    stn_profile_event(STN_PROFILE_ARRAY);
+#endif
+    STN_COUNT_COPY();
+    StnPool* c = stn_pool_new(p->ops, p->stride, p->off);
+#ifdef STN_DEBUG
+    c->id = p->id;
+#endif
+    if (p->used) {
+        stn_pool_room(c, p->used);
+        memcpy(c->slots, p->slots, (size_t)p->used * p->stride);
+        if (p->ops->dup) for (uint32_t s = 0; s < p->used; s++) if (STN_POOL_GEN(p, s) & 1) p->ops->dup(STN_POOL_RAW(c, s));
+    }
+    if (p->free_len) {
+        c->free = (uint32_t*)stn_raw_realloc(NULL, (size_t)p->free_len * sizeof(uint32_t));
+        memcpy(c->free, p->free, (size_t)p->free_len * sizeof(uint32_t));
+        c->free_cap = p->free_len;
+    }
+    c->len = p->len; c->used = p->used; c->free_len = p->free_len;
+    return c;
+}
+
+static inline void stn_pool_copy_for_write(StnPool** pp) {
+    StnPool* c = stn_pool_clone(*pp);
+    stn_drop(*pp, stn_pool_release);
+    *pp = c;
+}
+/* a write needs the pool unshared (section 4.5) */
+static inline __attribute__((always_inline)) void stn_pool_make_unique(StnPool** pp) {
+    if (__builtin_expect(!stn_unique(*pp), 0)) stn_pool_copy_for_write(pp);
+}
+
+/* the ref of the element in a slot; `stride` is the pool's, given as a constant where the element
+   type is known */
+static inline __attribute__((always_inline)) stn_ref stn_pool_ref(const StnPool* p, uint32_t slot, size_t stride) {
+    stn_ref r; r.slot = slot; r.gen = STN_POOL_GEN_AT(p, slot, stride);
+#ifdef STN_DEBUG
+    r.pool = p->id;
+#endif
+    return r;
+}
+
+/* two refs are equal when they name one slot at one generation; a ref is hashed as those 64 bits */
+static inline __attribute__((always_inline)) uint8_t stn_ref_eq(stn_ref a, stn_ref b) { return a.slot == b.slot && a.gen == b.gen; }
+static inline __attribute__((always_inline)) uint64_t stn_ref_bits(stn_ref r) { return ((uint64_t)r.slot << 32) | r.gen; }
+
+/* takes the element at elem: into the slot emptied last, or a new one */
+static inline stn_ref stn_pool_add_slow(StnPool** pp, const void* elem) {
+    stn_pool_make_unique(pp);
+    StnPool* p = *pp;
+    uint32_t slot;
+    if (p->free_len) { slot = p->free[--p->free_len]; STN_POOL_GEN(p, slot)++; }
+    else {
+        if (p->used == p->cap) stn_pool_room(p, p->cap ? (uint64_t)p->cap * 2 : 4);
+        slot = p->used++; STN_POOL_GEN(p, slot) = 1;
+    }
+    memcpy(STN_POOL_RAW(p, slot), elem, p->ops->size);
+    p->len++;
+    return stn_pool_ref(p, slot, p->stride);
+}
+/* with the element type known: a new slot in a pool nothing shares is a typed store */
+#define STN_POOL_ADD(pp, T, v, r) do {                                                       \
+        StnPool* stn_pl_ = *(pp);                                                            \
+        if (__builtin_expect(stn_unique(stn_pl_) && !stn_pl_->free_len && stn_pl_->used < stn_pl_->cap, 1)) { \
+            uint32_t stn_s_ = stn_pl_->used++;                                               \
+            STN_POOL_ITEM(stn_pl_, T, stn_s_) = (v);                                         \
+            STN_POOL_GEN_AT(stn_pl_, stn_s_, STN_POOL_STRIDE(T)) = 1; stn_pl_->len++;        \
+            (r) = stn_pool_ref(stn_pl_, stn_s_, STN_POOL_STRIDE(T));                         \
+        } else { T stn_pv_ = (v); (r) = stn_pool_add_slow((pp), &stn_pv_); }                 \
+    } while (0)
+
+_Noreturn static inline void stn_ref_trap(const char* file, int line, int col) {
+    stn_trap("stale ref", file, line, col, "the Pool no longer holds the element of this Ref");
+}
+/* whether the pool holds the element of r: the slot is one it gave out, and has the generation
+   the ref was made with */
+static inline __attribute__((always_inline)) int stn_pool_has(const StnPool* p, stn_ref r, size_t stride, const char* file, int line, int col) {
+#ifdef STN_DEBUG
+    if (r.pool != p->id) stn_trap("ref of another pool", file, line, col, "this Ref was made by another Pool");
+#else
+    (void)file; (void)line; (void)col;
+#endif
+    return r.slot < p->used && STN_POOL_GEN_AT(p, r.slot, stride) == r.gen;
+}
+/* the slot of r, for pool[r]: a ref whose element is gone traps */
+static inline __attribute__((always_inline)) uint32_t stn_pool_at(const StnPool* p, stn_ref r, size_t stride, const char* file, int line, int col) {
+    if (__builtin_expect(!stn_pool_has(p, r, stride, file, line, col), 0)) stn_ref_trap(file, line, col);
+    return r.slot;
+}
+/* moves the element of r to out and empties its slot; 0 when the pool does not hold it */
+static inline int stn_pool_remove(StnPool** pp, stn_ref r, void* out, const char* file, int line, int col) {
+    if (!stn_pool_has(*pp, r, (*pp)->stride, file, line, col)) return 0;
+    stn_pool_make_unique(pp);
+    StnPool* p = *pp;
+    memcpy(out, STN_POOL_RAW(p, r.slot), p->ops->size);
+    p->len--;
+    /* a generation that would wrap retires its slot: it stays even, and is never filled again */
+    if (++STN_POOL_GEN(p, r.slot) == 0) return 1;
+    if (p->free_len == p->free_cap) {
+        uint32_t cap = p->free_cap ? (p->free_cap < UINT32_C(0x80000000) ? p->free_cap * 2 : UINT32_C(0xFFFFFFFF)) : 4;
+        p->free = (uint32_t*)stn_raw_realloc(p->free, (size_t)cap * sizeof(uint32_t));
+        p->free_cap = cap;
+    }
+    p->free[p->free_len++] = r.slot;
+    return 1;
+}
+
 /* ---- integer arithmetic that traps (section 17.1) ---- */
 #define STN_ARITH(T, N)                                                                      \
     static inline T stn_add_##N(T a, T b, const char* f, int l, int c) {                     \
@@ -1214,6 +1406,71 @@ STN_DIV_U(uint64_t, u64)
 STN_DIV_U(uint32_t, u32)
 STN_DIV_U(uint16_t, u16)
 STN_DIV_U(uint8_t, u8)
+
+/* ---- checks the range analysis removed (sections 12.3 and 17.2) ---- */
+/* Where the compiler shows that a sum fits, an index is inside its array, a divisor is not zero or
+   a ref is good, the generated code says so by calling the _sure form: plain C. A debug build, and
+   any build with STN_CHECK_RANGES, makes the test all the same and stops if it fails: that is a
+   fault of the compiler, not of the program, as for STN_ASSUME_UNIQUE. */
+_Noreturn static inline void stn_range_fault(const char* file, int line, int col) {
+    stn_trap("compiler fault", file, line, col, "a check the compiler removed would have failed");
+}
+#if defined(STN_DEBUG) || defined(STN_CHECK_RANGES)
+#define STN_SURE_NOT(cond, f, l, c) do { if (cond) stn_range_fault(f, l, c); } while (0)
+#define STN_ARITH_SURE(T, N)                                                                 \
+    static inline T stn_add_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        T r; if (__builtin_add_overflow(a, b, &r)) stn_range_fault(f, l, c); return r; }     \
+    static inline T stn_sub_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        T r; if (__builtin_sub_overflow(a, b, &r)) stn_range_fault(f, l, c); return r; }     \
+    static inline T stn_mul_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        T r; if (__builtin_mul_overflow(a, b, &r)) stn_range_fault(f, l, c); return r; }
+#define STN_DIV_SURE(T, N, WRAPS)                                                            \
+    static inline T stn_div_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        if (b == 0 || (WRAPS)) stn_range_fault(f, l, c); return a / b; }                     \
+    static inline T stn_rem_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        if (b == 0 || (WRAPS)) stn_range_fault(f, l, c); return a % b; }
+static inline int64_t stn_index_sure(int64_t i, int64_t len, const char* file, int line, int col) {
+    if ((uint64_t)i >= (uint64_t)len) stn_range_fault(file, line, col);
+    return i;
+}
+static inline uint32_t stn_pool_at_sure(const StnPool* p, stn_ref r, size_t stride, const char* file, int line, int col) {
+    if (!stn_pool_has(p, r, stride, file, line, col)) stn_range_fault(file, line, col);
+    return r.slot;
+}
+#else
+#define STN_SURE_NOT(cond, f, l, c) ((void)0)
+#define STN_ARITH_SURE(T, N)                                                                 \
+    static inline __attribute__((always_inline)) T stn_add_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a + b); } \
+    static inline __attribute__((always_inline)) T stn_sub_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a - b); } \
+    static inline __attribute__((always_inline)) T stn_mul_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a * b); }
+#define STN_DIV_SURE(T, N, WRAPS)                                                            \
+    static inline __attribute__((always_inline)) T stn_div_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a / b); } \
+    static inline __attribute__((always_inline)) T stn_rem_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a % b); }
+static inline __attribute__((always_inline)) int64_t stn_index_sure(int64_t i, int64_t len, const char* file, int line, int col) {
+    (void)len; (void)file; (void)line; (void)col;
+    return i;
+}
+static inline __attribute__((always_inline)) uint32_t stn_pool_at_sure(const StnPool* p, stn_ref r, size_t stride, const char* file, int line, int col) {
+    (void)p; (void)stride; (void)file; (void)line; (void)col;
+    return r.slot;
+}
+#endif
+STN_ARITH_SURE(int64_t, i64)
+STN_ARITH_SURE(int32_t, i32)
+STN_ARITH_SURE(int16_t, i16)
+STN_ARITH_SURE(int8_t, i8)
+STN_ARITH_SURE(uint64_t, u64)
+STN_ARITH_SURE(uint32_t, u32)
+STN_ARITH_SURE(uint16_t, u16)
+STN_ARITH_SURE(uint8_t, u8)
+STN_DIV_SURE(int64_t, i64, b == -1 && a == INT64_MIN)
+STN_DIV_SURE(int32_t, i32, b == -1 && a == INT32_MIN)
+STN_DIV_SURE(int16_t, i16, b == -1 && a == INT16_MIN)
+STN_DIV_SURE(int8_t, i8, b == -1 && a == INT8_MIN)
+STN_DIV_SURE(uint64_t, u64, 0)
+STN_DIV_SURE(uint32_t, u32, 0)
+STN_DIV_SURE(uint16_t, u16, 0)
+STN_DIV_SURE(uint8_t, u8, 0)
 
 /* conversions that trap when the value does not fit */
 _Noreturn void stn_conv_trap(const char* to, const char* file, int line, int col);

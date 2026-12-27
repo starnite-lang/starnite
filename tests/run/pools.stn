@@ -1,0 +1,197 @@
+# Pool and Ref (section 12): a Pool owns its elements, a Ref names one by slot and generation.
+
+type Ship = struct(name: Str, hull: Int, target: Ref[Ship]?)
+type Fleet = struct(ships: Pool[Ship], flag: Ref[Ship]?)
+type Shape = Dot | Circle(r: Int) | Path(points: Array[Int])
+type List = Nil | Cons(head: Int, tail: List)
+
+fn total_hull(fleet: Pool[Ship]) -> Int:
+    var sum = 0
+    for (r, s) in fleet:
+        sum += s.hull
+    sum
+
+# the example of section 12.3: the pool is only read, so nothing can be removed
+fn total_threat(fleet: Pool[Ship]) -> Int:
+    var sum = 0
+    for (r, s) in fleet:
+        match s.target:
+            Some(t) ->
+                match fleet.get(t):
+                    Some(other) -> sum += other.hull
+                    None -> ()
+            None -> ()
+    sum
+
+fn damage(mut fleet: Pool[Ship], r: Ref[Ship], by: Int):
+    if fleet.contains(r):
+        fleet[r].hull -= by
+
+fn build(n: Int) -> Pool[Int]:
+    var p: Pool[Int] = Pool()
+    for i in 0..n:
+        p.add(i * i)
+    p
+
+fn first[T](p: Pool[T]) -> Ref[T]?:
+    for (r, x) in p:
+        return Some(r)
+    None
+
+fn bump(mut x: Int):
+    x += 100
+
+fn sum_list(l: List) -> Int:
+    match l:
+        Nil -> 0
+        Cons(h, t) -> h + sum_list(t)
+
+fn main() ! io:
+    # slots are given out in order, and the slot emptied last is filled first
+    var p: Pool[Str] = Pool()
+    let a = p.add("a")
+    let b = p.add("b")
+    let c = p.add("c")
+    let d = p.add("d")
+    print(f"{len(p)} {slots(p)} {a} {b} {c} {d}")
+    print(f"{p.remove(b)} {p.remove(d)} {p.remove(b)}")
+    print(f"{len(p)} {slots(p)}")
+    let e = p.add("e")
+    let f = p.add("f")
+    let g = p.add("g")
+    print(f"{e} {f} {g} {len(p)} {slots(p)}")
+    print(f"{p}")
+    print(f"{p.contains(a)} {p.contains(b)} {p.contains(d)} {p.contains(e)}")
+    print(f"{p.get(a)} {p.get(b)} {p.get(f)}")
+    print(f"{slot(e)} {generation(e)} {slot(g)} {generation(g)}")
+    # a ref is a value: compared, hashed, kept in arrays and options
+    print(f"{a == a} {a != c} {b == f} {e == d}")
+    var seen: Map[Ref[Str], Int] = Map()
+    seen[a] = 1
+    seen[e] = 2
+    seen[a] += 10
+    print(f"{seen[a]} {seen[e]} {seen.contains(b)} {seen.contains(c)}")
+    let refs = [a, c, e, f, g, b]
+    print(f"{[p.get(r) ?: "-" for r in refs]}")
+    var kept: Set[Ref[Str]] = Set()
+    kept.add(c)
+    kept.add(c)
+    kept.add(g)
+    print(f"{len(kept)} {kept.contains(c)} {kept.contains(a)}")
+
+    # an element is a place: assigned, updated, and passed as mut where it is
+    p[a] = "A"
+    p[a] += "!"
+    print(f"{p[a]} {len(p[a])}")
+    var nums = build(5)
+    let r3 = (first(nums) ?: unreachable("empty"))
+    nums[r3] += 7
+    bump(mut nums[r3])
+    print(f"{nums} {nums[r3]}")
+
+    # a copy is a snapshot: refs are good in both, and a write goes to one
+    var q = p
+    q[a] = "changed"
+    print(f"{p[a]} {q[a]}")
+    print(f"{q.remove(c)} {p.contains(c)} {q.contains(c)} {len(p)} {len(q)}")
+    let h = q.add("h")
+    print(f"{h} {q[h]} {p.contains(h)}")
+
+    # elements that hold counted values, changed in place
+    var groups: Pool[Array[Int]] = Pool()
+    let g1 = groups.add([1, 2])
+    let g2 = groups.add([])
+    groups[g1].push(3)
+    groups[g2].push(40)
+    groups[g1][0] = 10
+    let before = groups
+    groups[g2].push(50)
+    print(f"{groups} {before} {len(groups[g1])}")
+    let deep = copy(groups)
+    groups[g1].push(4)
+    print(f"{deep[g1]} {groups[g1]}")
+
+    # a pool in a struct, with refs from one element to another
+    var fleet = Fleet(Pool(), None)
+    let s1 = fleet.ships.add(Ship("one", 10, None))
+    let s2 = fleet.ships.add(Ship("two", 20, Some(s1)))
+    let s3 = fleet.ships.add(Ship("three", 30, Some(s2)))
+    fleet.ships[s1].target = Some(s3)
+    fleet.flag = Some(s2)
+    print(f"{total_hull(fleet.ships)} {total_threat(fleet.ships)}")
+    damage(mut fleet.ships, s2, 5)
+    fleet.ships[s3].hull -= 1
+    print(f"{total_hull(fleet.ships)} {total_threat(fleet.ships)}")
+    print(f"{fleet.ships.remove(s2).is_some()}")
+    damage(mut fleet.ships, s2, 5)
+    print(f"{total_hull(fleet.ships)} {total_threat(fleet.ships)} {len(fleet.ships)}")
+    match fleet.flag:
+        Some(r) -> print(f"flag {fleet.ships.contains(r)}")
+        None -> print("no flag")
+
+    # a loop runs over what the pool held when it started
+    var counts: Pool[Int] = Pool()
+    for i in 0..4:
+        counts.add(i)
+    var visited = 0
+    for (r, x) in counts:
+        visited += 1
+        counts[r] = x * 10
+        if x == 1:
+            counts.remove(r)
+        if x == 2:
+            counts.add(99)
+    print(f"{visited} {counts}")
+    var early = 0
+    for (r, x) in counts:
+        if x == 0:
+            continue
+        early += x
+        if x == 99:
+            break
+    print(f"{early}")
+    print(f"{[slot(r) for (r, x) in counts if x > 0]} {[x for (r, x) in counts]}")
+
+    # data types as elements: inline, boxed, and a recursive one
+    var shapes: Pool[Shape] = Pool()
+    let sh1 = shapes.add(Dot)
+    let sh2 = shapes.add(Circle(3))
+    let sh3 = shapes.add(Path([1, 2, 3]))
+    shapes[sh1] = Path([9])
+    print(f"{shapes.remove(sh2).is_some()} {len(shapes)}")
+    for (r, sh) in shapes:
+        match sh:
+            Dot -> print("dot")
+            Circle(r) -> print(f"circle {r}")
+            Path(ps) -> print(f"path {ps}")
+    var lists: Pool[List] = Pool()
+    let l1 = lists.add(Cons(1, Cons(2, Nil)))
+    let l2 = lists.add(Nil)
+    lists[l2] = Cons(5, lists[l1])
+    print(f"{sum_list(lists[l1])} {sum_list(lists[l2])}")
+
+    # a closure that reads a pool, and one that changes its own
+    let read = fn(r: Ref[Int]): nums[r]
+    print(f"{read(r3)}")
+    var mine: Pool[Int] = Pool()
+    let put = fn(x: Int): mine.add(x)
+    let m1 = put(1)
+    let m2 = put(2)
+    print(f"{mine[m1] + mine[m2]} {len(mine)}")
+
+    # a pool of pools
+    var nest: Pool[Pool[Int]] = Pool()
+    let n1 = nest.add(Pool())
+    let inner = nest[n1].add(7)
+    nest[n1][inner] += 1
+    print(f"{nest[n1][inner]} {len(nest[n1])} {nest}")
+
+    # an empty pool
+    let none: Pool[Int] = Pool()
+    print(f"{len(none)} {slots(none)} {none} {total(none)}")
+
+fn total(p: Pool[Int]) -> Int:
+    var t = 0
+    for (r, x) in p:
+        t += x
+    t

@@ -1,0 +1,3 @@
+trap: integer overflow at tests/run/trap_range_sum_in_loop.stn:5:9
+the result does not fit its type
+exit 2

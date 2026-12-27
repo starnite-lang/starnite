@@ -1,0 +1,11 @@
+# Check removal (section 17.2) must keep this check: a ref tested on one turn of a loop may be gone on the next.
+fn main() ! io:
+    var p: Pool[Int] = Pool()
+    let a = p.add(1)
+    let b = p.add(2)
+    var n = 0
+    while n < 3:
+        print(f"{p[a]}")
+        if n == 1:
+            let _ = p.remove(a)
+        n += 1

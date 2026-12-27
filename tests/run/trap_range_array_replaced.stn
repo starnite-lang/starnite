@@ -1,0 +1,9 @@
+# Check removal (section 17.2) must keep this check: the array is replaced by a shorter one inside the loop that indexes it.
+fn main() ! io:
+    var xs = [1, 2, 3, 4]
+    var i = 0
+    while i < len(xs):
+        if i == 2:
+            xs = [9]
+        print(f"{xs[i]}")
+        i += 1

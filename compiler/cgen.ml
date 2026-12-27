@@ -176,13 +176,24 @@ let struct_fields st t =
       match d.dbody with DStruct fs -> List.map (fun f -> (f.fname_, subst s f.fty)) fs | _ -> [])
   | _ -> []
 
-let is_data st t = match repr t with TNamed (n, _) -> (match (decl st n).dbody with DData _ -> true | _ -> false) | _ -> false
-let is_struct st t = match repr t with TNamed (n, _) -> (match (decl st n).dbody with DStruct _ -> true | _ -> false) | _ -> false
+(* the length of a fixed-size array stands in its type as a name no declaration has: not a data
+   type and not a struct *)
+let is_data st t = match repr t with TNamed (n, _) -> (match Hashtbl.find_opt st.prog.decls n with Some { dbody = DData _; _ } -> true | _ -> false) | _ -> false
+let is_struct st t = match repr t with TNamed (n, _) -> (match Hashtbl.find_opt st.prog.decls n with Some { dbody = DStruct _; _ } -> true | _ -> false) | _ -> false
+
+(* A fixed-size array, Array[T, N] (section 3.6): N elements held by value, a C struct of one
+   array. Its element type and its length. *)
+let is_fixed (t : ty) = match repr t with TNamed ("FixedArray", [ _; _ ]) -> true | _ -> false
+let fixed_of (t : ty) : ty * int =
+  match fixed_parts t with
+  | Some (et, Some n) -> (et, n)
+  | _ -> failwith ("cgen: the length of " ^ show_ty t ^ " is not known")
 
 (* By-value containment edges used for the recursion test of section 3.3. *)
 let rec by_value_children st t =
   match repr t with
   | TTuple ts -> ts
+  | TNamed ("FixedArray", [ et; _ ]) -> [ et ]
   | TNamed _ when is_struct st t -> List.map snd (struct_fields st t)
   | TNamed _ when is_data st t -> List.concat_map (fun (_, fs) -> List.map snd fs) (variants st t)
   | _ -> []
@@ -196,6 +207,7 @@ let rec size_of st t =
   | TArray _ | TFn _ | TNamed ("Iter", _) -> 8
   | TStr | TErr _ | TAny _ -> 16
   | TTuple ts -> List.fold_left (fun a t -> a + max 8 (size_of st t)) 0 ts
+  | TNamed ("FixedArray", [ et; _ ]) -> (match fixed_parts t with Some (_, Some n) -> n * max 1 (size_of st et) | _ -> 8)
   | TNamed _ when is_struct st t -> List.fold_left (fun a (_, t) -> a + max 1 (size_of st t)) 0 (struct_fields st t)
   | TNamed _ when is_data st t -> if layout st t = LBoxed then 8 else 1 + payload_size st t
   | _ -> 8
@@ -231,8 +243,9 @@ let sig_can_fail_sg (sg : fsig) =
 let rec needs_rc st t =
   match repr t with
   | TStr | TArray _ | TFn _ | TErr _ | TAny _ -> true
-  | TNamed (("Map" | "Set" | "Iter"), _) -> true
+  | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> true
   | TTuple ts -> List.exists (needs_rc st) ts
+  | TNamed ("FixedArray", [ et; _ ]) -> needs_rc st et
   | TNamed _ when is_struct st t -> List.exists (fun (_, t) -> needs_rc st t) (struct_fields st t)
   | TNamed _ when is_data st t -> layout st t = LBoxed || List.exists (fun (_, fs) -> List.exists (fun (_, t) -> needs_rc st t) fs) (variants st t)
   | _ -> false
@@ -248,6 +261,8 @@ let rec cty st t : string =
   | TDur | TBytes -> "int64_t"
   | TArray _ -> "StnArray*"
   | TNamed (("Map" | "Set"), _) -> "StnMap*"
+  | TNamed ("Pool", _) -> "StnPool*"
+  | TNamed ("Ref", _) -> "stn_ref"
   | TFn _ -> "StnClosure*"
   | TNamed ("Iter", _) -> "StnIter*"
   | TErr _ -> "StnError"
@@ -265,6 +280,11 @@ and ensure_type st t =
     | TTuple ts ->
         let fields = List.mapi (fun i t -> Printf.sprintf "%s f%d;" (cty st t) i) ts in
         pr st.typedefs "typedef struct { %s } stn_%s;\n" (String.concat " " fields) m;
+        emit_helpers st t
+    | TNamed ("FixedArray", _) ->
+        (* the elements side by side, in a struct so that C copies and passes it as one value *)
+        let et, n = fixed_of t in
+        pr st.typedefs "typedef struct { %s d[%d]; } stn_%s;\n" (cty st et) (max 1 n) m;
         emit_helpers st t
     | TAny (tr, ta) ->
         (* two words: the counted box and the method table (section 3.4) *)
@@ -342,6 +362,10 @@ and emit_helpers st t =
           (String.concat " " (List.mapi (fun i t -> if needs_rc st t then dup_stmt st t (Printf.sprintf "x.f%d" i) else "") ts));
         pr st.helpers "static inline void drop_%s(%s x) { %s }\n" m c
           (String.concat " " (List.mapi (fun i t -> if needs_rc st t then drop_stmt st t (Printf.sprintf "x.f%d" i) else "") ts))
+    | TNamed ("FixedArray", _) ->
+        let et, n = fixed_of t in
+        pr st.helpers "static inline %s dup_%s(%s x) { for (int i = 0; i < %d; i++) { %s } return x; }\n" c m c n (dup_stmt st et "x.d[i]");
+        pr st.helpers "static inline void drop_%s(%s x) { for (int i = 0; i < %d; i++) { %s } }\n" m c n (drop_stmt st et "x.d[i]")
     | TNamed _ when is_struct st t ->
         let fs = struct_fields st t in
         pr st.helpers "static inline %s dup_%s(%s x) { %s return x; }\n" c m c
@@ -393,7 +417,7 @@ and dup_stmt st t e =
   match repr t with
   (* a Str is assigned its duplicate: the duplicate of a view is a buffer of its own *)
   | TStr -> Printf.sprintf "%s = stn_str_dup(%s);" e e
-  | TArray _ | TFn _ | TNamed (("Map" | "Set" | "Iter"), _) -> Printf.sprintf "stn_dup(%s);" e
+  | TArray _ | TFn _ | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> Printf.sprintf "stn_dup(%s);" e
   | TErr _ -> Printf.sprintf "stn_error_dup(%s);" e
   | _ -> ensure_type st t; Printf.sprintf "%s = dup_%s(%s);" e (mangle t) e
 
@@ -419,6 +443,7 @@ and drop_stmt st t e =
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
   | TArray _ -> Printf.sprintf "stn_drop(%s, stn_array_release);" e
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "stn_drop(%s, stn_map_release);" e
+  | TNamed ("Pool", _) -> Printf.sprintf "stn_drop(%s, stn_pool_release);" e
   | TFn _ -> Printf.sprintf "stn_closure_drop(%s);" e
   | TNamed ("Iter", _) -> Printf.sprintf "stn_iter_drop(%s);" e
   | TErr _ -> Printf.sprintf "stn_error_drop(%s);" e
@@ -518,7 +543,8 @@ let holds_iter st (t : ty) : bool =
     | TNamed ("Iter", _) -> true
     | TArray e -> go e
     | TTuple ts -> List.exists go ts
-    | TNamed (("Map" | "Set"), args) -> List.exists go args
+    | TNamed ("FixedArray", [ et; _ ]) -> go et
+    | TNamed (("Map" | "Set" | "Pool"), args) -> List.exists go args
     | TNamed _ as t when is_struct st t || is_data st t ->
         let k = mangle t in
         if Hashtbl.mem seen k then false
@@ -549,7 +575,7 @@ let dup_expr st t e =
     | TNamed ("Iter", _) ->
         raise (Syntax.Error ("E0331", (match !stmt_loc with Some l -> l | None -> fst !(st.cur)),
           "an iterator cannot be copied: it is used again after this, or it is a parameter that is only lent. Hand it over at its last use, declare the parameter 'take', or make a second iterator"))
-    | TArray _ | TFn _ | TNamed (("Map" | "Set"), _) -> Printf.sprintf "(stn_dup(%s), %s)" e e
+    | TArray _ | TFn _ | TNamed (("Map" | "Set" | "Pool"), _) -> Printf.sprintf "(stn_dup(%s), %s)" e e
     | TErr _ -> Printf.sprintf "stn_error_dup(%s)" e
     | _ -> Printf.sprintf "dup_%s(%s)" (mangle t) e
 
@@ -662,7 +688,8 @@ let type_exists st (p : ty -> bool) (t : ty) : bool =
     || (match t with
         | TArray et -> go et
         | TTuple ts -> List.exists go ts
-        | TNamed (("Map" | "Set"), args) -> List.exists go args
+        | TNamed ("FixedArray", [ et; _ ]) -> go et
+        | TNamed (("Map" | "Set" | "Pool"), args) -> List.exists go args
         | TNamed _ when is_struct st t || is_data st t ->
             let k = mangle t in
             if Hashtbl.mem seen k then false
@@ -676,7 +703,7 @@ let type_exists st (p : ty -> bool) (t : ty) : bool =
    uniqueness does not look inside them. *)
 let is_box st (t : ty) =
   match repr t with
-  | TArray _ | TNamed (("Map" | "Set"), _) -> true
+  | TArray _ | TNamed (("Map" | "Set" | "Pool"), _) -> true
   | TNamed _ as t when is_data st t -> layout st t = LBoxed
   | _ -> false
 
@@ -690,7 +717,7 @@ let flat st t =
   let t = repr t in
   match t with
   | TArray et -> not (boxy st et)
-  | TNamed (("Map" | "Set"), args) -> not (List.exists (boxy st) args)
+  | TNamed (("Map" | "Set" | "Pool"), args) -> not (List.exists (boxy st) args)
   | _ -> not (boxy st t)
 
 (* deepcopy_M: a copy of x that shares no block with it (the copy() of section 6.2). x is read, not
@@ -734,8 +761,19 @@ let rec deep_into st (t : ty) : string =
             | _ -> "" in
           (* the clone keeps the order, so the entries of the two are walked side by side *)
           Printf.sprintf "StnMap* m = stn_map_clone(*src); int64_t pos = 0, opos = 0; for (char* e; (e = stn_map_next(m, &pos)) != NULL; ) { const char* o = stn_map_next(*src, &opos); (void)o; %s } *dst = m;" parts
+      | TNamed ("Pool", [ et ]) ->
+          let ec = cty st et in
+          (* the clone counted each element once more; the copy takes its place, slot for slot *)
+          Printf.sprintf "StnPool* p = stn_pool_clone(*src); %s *dst = p;"
+            (if boxy st et then
+               Printf.sprintf "for (uint32_t s = 0; s < p->used; s++) if (STN_POOL_GEN(p, s) & 1) { %s* e = &STN_POOL_ITEM(p, %s, s); %s %s(e, &STN_POOL_ITEM(*src, %s, s)); }"
+                 ec ec (drop_stmt st et "*e") (deep_into st et) ec
+             else "")
       | TTuple ts ->
           String.concat " " (List.mapi (fun i ft -> put ft (Printf.sprintf "dst->f%d" i) (Printf.sprintf "src->f%d" i)) ts)
+      | TNamed ("FixedArray", _) ->
+          let et, n = fixed_of t in
+          Printf.sprintf "for (int i = 0; i < %d; i++) { %s }" n (put et "dst->d[i]" "src->d[i]")
       | TNamed _ when is_struct st t ->
           String.concat " " (List.map (fun (n, ft) -> put ft ("dst->" ^ fname n) ("src->" ^ fname n)) (struct_fields st t))
       | TNamed _ when layout st t = LInline ->
@@ -1540,13 +1578,38 @@ let natural_bound fc (e : texpr) =
        | _ -> None)
   | _ -> natural_value fc e
 
-let array_index fc v (index : texpr) value len loc =
+let is_pool (t : ty) = match repr t with TNamed ("Pool", _) -> true | _ -> false
+
+(* The slot of the ref [rv] in the pool [pv], for the access [at]: tested against the pool
+   (section 12.2), which traps when the element is gone. *)
+let pool_slot fc ?(place = false) (at : texpr) ec pv rv loc =
+  ignore fc;
+  (* a (pool, ref) pair already known to be good needs no test (section 12.3) *)
+  if Ranges.proven (if place then Ranges.PoolPlace else Ranges.PoolRef) at then Printf.sprintf "stn_pool_at_sure(%s, %s, STN_POOL_STRIDE(%s), %s)" pv rv ec (loc_args loc)
+  else (Ranges.keep (if place then Ranges.PoolPlace else Ranges.PoolRef) at; Printf.sprintf "stn_pool_at(%s, %s, STN_POOL_STRIDE(%s), %s)" pv rv ec (loc_args loc))
+
+(* The index [value] into an array of [len] elements, tested unless the range analysis showed it
+   inside for [node] (section 17.2): then a debug build still tests it, as a fault of the compiler. *)
+let checked_index (kind : Ranges.kind) (node : texpr) value len loc =
+  if Ranges.proven kind node then Printf.sprintf "stn_index_sure(%s, %s, %s)" value len (loc_args loc)
+  else (Ranges.keep kind node; Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc))
+
+(* The index [value] of [ix] into a fixed-size array of [n] elements: one written as a number was
+   checked against the length by the type checker, and needs no test (section 3.6). *)
+let fixed_index (kind : Ranges.kind) (node : texpr) (ix : texpr) value (n : int) loc =
+  match ix.e with
+  | XLit (LInt s) when (try let k = Values.parse_int_lit s in Int64.compare k 0L >= 0 && Int64.compare k (Int64.of_int n) < 0 with _ -> false) -> value
+  | _ -> checked_index kind node value (string_of_int n) loc
+
+let array_index fc ?proof v (index : texpr) value len loc =
   match index.e with
   | XVar j when Hashtbl.find_opt index_below j.vid = Some v.vid -> value
   | _ ->
   match List.assoc_opt v.vid fc.checked_ranges, natural_bound fc index with
   | Some limit, Some upper when upper <= limit -> value
-  | _ -> Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc)
+  | _ -> (match proof with
+      | Some (kind, node) -> checked_index kind node value len loc
+      | None -> Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc))
 
 (* The cells for reuse that are left after an if or a match: those that no branch spent. Each
    branch starts with what there was before, so each may use a cell; after them all, a cell that
@@ -1747,15 +1810,38 @@ and expr_at fc (e : texpr) : r =
   | XTupleGet (b, i) ->
       let bv = borrow fc (expr fc b) b.ty in
       { c = Printf.sprintf "(%s).f%d" bv i; owned = false }
+  | XIndex (a, i) when is_pool (ts fc a.ty) ->
+      (* p[r]: the element where it is, once the pool is seen to hold it (section 12.2) *)
+      let av = hold_source fc a (expr fc a) i in
+      let rv = tmp fc i.ty (expr fc i).c in
+      (* the slot is worked out once, however many times what reads the element writes it *)
+      let sv = tmp fc (TInt U32) (pool_slot fc e (ct fc t) av rv e.l) in
+      { c = Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" av (ct fc t) sv; owned = false }
+  | XIndex (a, i) when is_fixed (ts fc a.ty) ->
+      (* an element of a fixed-size array, where it is; an index written as a number was checked
+         against the length by the type checker, and needs no test (section 3.6) *)
+      let _, n = fixed_of (ts fc a.ty) in
+      let ar = expr fc a in
+      let av = borrow fc ar a.ty in
+      (* the array is read before its index runs: one the index may change is copied first *)
+      let av =
+        if ar.owned || not (may_change a i) then av
+        else begin
+          let h = tmp fc a.ty (dup_expr st (ts fc a.ty) av) in
+          if rc fc a.ty then own_in fc h a.ty;
+          h
+        end in
+      let iv = tmp fc (TInt IInt) (expr fc i).c in
+      { c = Printf.sprintf "(%s).d[%s]" av (fixed_index Ranges.Index e i iv n e.l); owned = false }
   | XIndex ({ e = XVar v; _ }, i) when Hashtbl.mem fc.cached v.vid ->
       let d, n = Hashtbl.find fc.cached v.vid in
       let iv = tmp fc (TInt IInt) (expr fc i).c in
-      { c = Printf.sprintf "%s[%s]" d (array_index fc v i iv n e.l); owned = false }
+      { c = Printf.sprintf "%s[%s]" d (array_index fc ~proof:(Ranges.Index, e) v i iv n e.l); owned = false }
   | XIndex (a, i) ->
       let av = hold_source fc a (expr fc a) i in
       let iv = (expr fc i).c in
       let iv = tmp fc (TInt IInt) iv in
-      { c = Printf.sprintf "((%s*)(%s)->data)[stn_index(%s, stn_len(%s), %s)]" (ct fc t) av iv av (loc_args e.l); owned = false }
+      { c = Printf.sprintf "((%s*)(%s)->data)[%s]" (ct fc t) av (checked_index Ranges.Index e iv (Printf.sprintf "stn_len(%s)" av) e.l); owned = false }
   | XSlice (a, lo, hi) ->
       let later = { lo with e = XTuple [ lo; hi ] } in
       let ar = expr fc a in
@@ -1775,6 +1861,10 @@ and expr_at fc (e : texpr) : r =
   | XTuple es ->
       let vs = parts fc es in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " vs)); owned = true }
+  | XArray es when is_fixed t ->
+      (* a fixed-size array from its elements, made in order (section 3.6): no block of its own *)
+      let vs = parts fc es in
+      { c = tmp fc t (Printf.sprintf "(%s){ { %s } }" (ct fc t) (if vs = [] then "0" else String.concat ", " vs)); owned = true }
   | XArray es when !stack_array ->
       stack_array := false;
       let elt = match repr t with TArray et -> et | _ -> assert false in
@@ -1906,7 +1996,10 @@ and expr_at fc (e : texpr) : r =
   | XNeg a -> (
       let av = (expr fc a).c in
       match repr t with
-      | TInt k -> { c = Printf.sprintf "stn_sub_%s(0, %s, %s)" (kname k) av (loc_args e.l); owned = false }
+      | TInt k ->
+          let sure = Ranges.proven Ranges.Overflow e in
+          if not sure then Ranges.keep Ranges.Overflow e;
+          { c = Printf.sprintf "stn_sub_%s%s(0, %s, %s)" (if sure then "sure_" else "") (kname k) av (loc_args e.l); owned = false }
       | _ -> { c = Printf.sprintf "(-(%s))" av; owned = false })
   | XNot a -> { c = Printf.sprintf "(!(%s))" (expr fc a).c; owned = false }
   | XTry a -> try_ fc t a
@@ -2752,6 +2845,7 @@ and eq_call fc t a b : string =
   | TInt _ | TFloat | TF32 | TBool | TChar | TDur | TBytes -> Printf.sprintf "((%s) == (%s))" a b
   | TUnit | TNever -> "1"
   | TNamed (("Map" | "Set"), _) -> Printf.sprintf "((uint8_t)stn_map_eq(%s, %s))" a b
+  | TNamed ("Ref", _) -> Printf.sprintf "stn_ref_eq(%s, %s)" a b
   | _ -> (
       match Typecheck.impl_method_in (Typecheck.rtab_of_prog st.prog) "Eq" [] "eq" t with
       | Some (f, ftys) -> Printf.sprintf "%s(%s, %s)" (!request_instance st f ftys) a b
@@ -2767,6 +2861,9 @@ and eq_call fc t a b : string =
                   Printf.sprintf "if (x->len != y->len) return 0; for (int64_t i = 0; i < x->len; i++) { %s ex = ((%s*)x->data)[i]; %s ey = ((%s*)y->data)[i]; if (!%s) return 0; } return 1;"
                     (cty st et) (cty st et) (cty st et) (cty st et) (eq_call fc et "ex" "ey")
               | TTuple ts -> "return " ^ String.concat " && " ("1" :: List.mapi (fun i et -> eq_call fc et (Printf.sprintf "x.f%d" i) (Printf.sprintf "y.f%d" i)) ts) ^ ";"
+              | TNamed ("FixedArray", _) ->
+                  let et, k = fixed_of t in
+                  Printf.sprintf "for (int i = 0; i < %d; i++) { if (!%s) return 0; } return 1;" k (eq_call fc et "x.d[i]" "y.d[i]")
               | TNamed _ when is_struct st t ->
                   "return " ^ String.concat " && " ("1" :: List.map (fun (fnm, et) -> eq_call fc et ("x." ^ fname fnm) ("y." ^ fname fnm)) (struct_fields st t)) ^ ";"
               | TNamed _ ->
@@ -2796,6 +2893,7 @@ and hash_call fc t a : string =
   | TInt _ | TBool | TChar | TDur | TBytes -> Printf.sprintf "stn_hash_u64((uint64_t)(%s))" a
   | TFloat | TF32 -> Printf.sprintf "stn_hash_f64((double)(%s))" a
   | TUnit | TNever -> "((uint64_t)0)"
+  | TNamed ("Ref", _) -> Printf.sprintf "stn_hash_u64(stn_ref_bits(%s))" a
   | _ -> (
       match Typecheck.impl_method_in (Typecheck.rtab_of_prog st.prog) "Hash" [] "hash" t with
       | Some (f, ftys) -> Printf.sprintf "stn_hash_u64((uint64_t)%s(%s))" (!request_instance st f ftys) a
@@ -2819,7 +2917,8 @@ and holds_itself st (t : ty) : bool =
     let children = match u with
       | TArray et -> [ et ]
       | TTuple ts -> ts
-      | TNamed (("Map" | "Set"), args) -> args
+      | TNamed ("FixedArray", [ et; _ ]) -> [ et ]
+      | TNamed (("Map" | "Set" | "Pool"), args) -> args
       | TNamed _ when is_struct st u || is_data st u -> by_value_children st u
       | _ -> [] in
     List.exists (fun c ->
@@ -2834,6 +2933,7 @@ and hash_feed fc t a : string =
   | TInt _ | TBool | TChar | TDur | TBytes -> Printf.sprintf "stn_sip_word(&s, (uint64_t)(%s));" a
   | TFloat | TF32 -> Printf.sprintf "{ double _d = (double)(%s); uint64_t _b; if (_d == 0) _d = 0; memcpy(&_b, &_d, 8); stn_sip_word(&s, _b); }" a
   | TUnit | TNever -> ""
+  | TNamed ("Ref", _) -> Printf.sprintf "stn_sip_word(&s, stn_ref_bits(%s));" a
   | TStr -> Printf.sprintf "stn_sip_word(&s, %s);" (hash_call fc t a)
   | _ when Typecheck.impl_method_in (Typecheck.rtab_of_prog st.prog) "Hash" [] "hash" t <> None ->
       Printf.sprintf "stn_sip_word(&s, %s);" (hash_call fc t a)
@@ -2843,6 +2943,10 @@ and hash_feed fc t a : string =
       Printf.sprintf "stn_sip_word(&s, (uint64_t)(%s)->len); for (int64_t %s = 0; %s < (%s)->len; %s++) { %s %s = ((%s*)(%s)->data)[%s]; %s }"
         a i i a i (cty st et) x (cty st et) a i (hash_feed fc et x)
   | TTuple ts -> String.concat " " (List.mapi (fun i et -> hash_feed fc et (Printf.sprintf "(%s).f%d" a i)) ts)
+  | TNamed ("FixedArray", _) ->
+      let et, k = fixed_of t in
+      let i = fresh st "_hi" in
+      Printf.sprintf "for (int %s = 0; %s < %d; %s++) { %s }" i i k i (hash_feed fc et (Printf.sprintf "(%s).d[%s]" a i))
   | TNamed _ when is_struct st t && holds_itself st t ->
       (* a struct that holds itself, through an array of itself or of another struct that holds
          it: a function of its own, as for a data type below, and for the same reason *)
@@ -3152,7 +3256,12 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
       { c = Printf.sprintf "((%s)((%s)(%s) %s (%s)(%s)))" ct ct ab (if op = Div then "/" else "%") ct bb; owned = false })
   | (Add | Sub | Mul | Div | Mod), (TInt k) ->
       let f = match op with Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | _ -> "rem" in
-      { c = Printf.sprintf "stn_%s_%s(%s, %s, %s)" f (kname k) ab bb la; owned = false }
+      (* a result the range analysis showed to fit, or a divisor it showed not to be zero, is
+         plain C (section 17.2); a debug build tests it all the same, as a fault of the compiler *)
+      let rk = match op with Div | Mod -> Ranges.Division | _ -> Ranges.Overflow in
+      let sure = Ranges.proven rk e in
+      if not sure then Ranges.keep rk e;
+      { c = Printf.sprintf "stn_%s_%s%s(%s, %s, %s)" f (if sure then "sure_" else "") (kname k) ab bb la; owned = false }
   | (Add | Sub), (TDur | TBytes) ->
       { c = Printf.sprintf "stn_%s_i64(%s, %s, %s)" (if op = Add then "add" else "sub") ab bb la; owned = false }
   | (AddW | SubW | MulW), TInt k ->
@@ -3188,7 +3297,10 @@ and conv fc (e : texpr) (a : texpr) target : r =
         else (* unsigned to signed *)
           Some (Printf.sprintf "(uint64_t)%s > (uint64_t)INT%d_MAX" av (ikind_bits tk))
       in
-      (match check with Some ck -> line fc "if (%s) stn_conv_trap(%s, %s);" ck (c_string tname) la | None -> ());
+      (match check with
+       | Some ck when Ranges.proven Ranges.Conversion e -> line fc "STN_SURE_NOT(%s, %s);" ck la
+       | Some ck -> Ranges.keep Ranges.Conversion e; line fc "if (%s) stn_conv_trap(%s, %s);" ck (c_string tname) la
+       | None -> ());
       { c = Printf.sprintf "((%s)%s)" c av; owned = false }
   | (TBool | TChar), TInt tk ->
       if ikind_bits tk < 32 && repr from = TChar then
@@ -3759,18 +3871,29 @@ and place_lvalue ?(write = true) fc (p : place) : string =
     | PTupleIx i :: rest ->
         let ft = match repr t with TTuple ts_ -> List.nth ts_ i | _ -> assert false in
         go (Printf.sprintf "%s.f%d" lv i) ft rest
+    | PIndex ix :: rest when is_pool t ->
+        let et = match repr t with TNamed ("Pool", [ et ]) -> et | _ -> assert false in
+        let rv = tmp fc ix.ty (expr fc ix).c in
+        if write then (if sure then line fc "STN_ASSUME_UNIQUE(%s);" lv else line fc "stn_pool_make_unique(&%s);" lv);
+        let sv = tmp fc (TInt U32) (pool_slot fc ~place:true ix (cty fc.st et) lv rv ix.l) in
+        go (Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" lv (cty fc.st et) sv) et rest
+    | PIndex ix :: rest when is_fixed t ->
+        (* an element of a fixed-size array is part of the place that holds the array *)
+        let et, n = fixed_of t in
+        let iv = tmp fc (TInt IInt) (expr fc ix).c in
+        go (Printf.sprintf "%s.d[%s]" lv (fixed_index Ranges.Place ix ix iv n ix.l)) et rest
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
         if write then (if sure then line fc "STN_ASSUME_UNIQUE(%s);" lv else line fc "stn_array_make_unique(&%s);" lv);
-        go (Printf.sprintf "((%s*)(%s)->data)[stn_index(%s, stn_len(%s), %s)]" (cty fc.st et) lv iv lv (loc_args ix.l)) et rest
+        go (Printf.sprintf "((%s*)(%s)->data)[%s]" (cty fc.st et) lv (checked_index Ranges.Place ix iv (Printf.sprintf "stn_len(%s)" lv) ix.l)) et rest
   in
   match ((if p.via = None then Hashtbl.find_opt fc.cached p.root.vid else None), p.path) with
   | Some (d, n), PIndex ix :: rest ->
       (* hoisted for this loop: already unshared, and its data and length are fixed *)
       let et = match repr (ts fc p.root.vty) with TArray et -> et | _ -> assert false in
       let iv = tmp fc (TInt IInt) (expr fc ix).c in
-      go (Printf.sprintf "%s[%s]" d (array_index fc p.root ix iv n ix.l)) et rest
+      go (Printf.sprintf "%s[%s]" d (array_index fc ~proof:(Ranges.Place, ix) p.root ix iv n ix.l)) et rest
   | _ ->
       let start = root () in
       let t0 = match p.via with Some call -> ts fc call.ty | None -> ts fc p.root.vty in
@@ -3791,6 +3914,20 @@ and place_deferred ?(write = true) fc (p : place) : unit -> string =
         let ft = match repr t with TTuple ts_ -> List.nth ts_ i | _ -> assert false in
         let k = go ft rest in
         fun lv -> k (Printf.sprintf "%s.f%d" lv i)
+    | PIndex ix :: rest when is_pool t ->
+        let et = match repr t with TNamed ("Pool", [ et ]) -> et | _ -> assert false in
+        let rv = tmp fc ix.ty (expr fc ix).c in
+        let k = go et rest in
+        fun lv ->
+          if write then (if p.via = None && Hashtbl.mem u_vars p.root.vid then line fc "STN_ASSUME_UNIQUE(%s);" lv
+                         else line fc "stn_pool_make_unique(&%s);" lv);
+          let sv = tmp fc (TInt U32) (pool_slot fc ~place:true ix (cty fc.st et) lv rv ix.l) in
+          k (Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" lv (cty fc.st et) sv)
+    | PIndex ix :: rest when is_fixed t ->
+        let et, n = fixed_of t in
+        let iv = tmp fc (TInt IInt) (expr fc ix).c in
+        let k = go et rest in
+        fun lv -> k (Printf.sprintf "%s.d[%s]" lv (fixed_index Ranges.Place ix ix iv n ix.l))
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -3798,14 +3935,14 @@ and place_deferred ?(write = true) fc (p : place) : unit -> string =
         fun lv ->
           if write then (if p.via = None && Hashtbl.mem u_vars p.root.vid then line fc "STN_ASSUME_UNIQUE(%s);" lv
                          else line fc "stn_array_make_unique(&%s);" lv);
-          k (Printf.sprintf "((%s*)(%s)->data)[stn_index(%s, stn_len(%s), %s)]" (cty fc.st et) lv iv lv (loc_args ix.l))
+          k (Printf.sprintf "((%s*)(%s)->data)[%s]" (cty fc.st et) lv (checked_index Ranges.Place ix iv (Printf.sprintf "stn_len(%s)" lv) ix.l))
   in
   match ((if p.via = None then Hashtbl.find_opt fc.cached p.root.vid else None), p.path) with
   | Some (d, n), PIndex ix :: rest ->
       let et = match repr (ts fc p.root.vty) with TArray et -> et | _ -> assert false in
       let iv = tmp fc (TInt IInt) (expr fc ix).c in
       let k = go et rest in
-      fun () -> k (Printf.sprintf "%s[%s]" d (array_index fc p.root ix iv n ix.l))
+      fun () -> k (Printf.sprintf "%s[%s]" d (array_index fc ~proof:(Ranges.Place, ix) p.root ix iv n ix.l))
   | _ ->
       let start = place_root fc p in
       let t0 = match p.via with Some call -> ts fc call.ty | None -> ts fc p.root.vty in
@@ -4075,6 +4212,59 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
            emit_loop ();
            fc.ind <- fc.ind - 1;
            line fc "}")
+  | IArray (a, mode) when is_fixed (ts fc a.ty) -> (
+      (* a fixed-size array is walked where it is: its length is known, and it has no block *)
+      let et, n = fixed_of (ts fc a.ty) in
+      match mode, p with
+      | MMut, TPVar var ->
+          push fc FScope;
+          let lv = place_lvalue_of_expr fc a in
+          hold_busy fc a;
+          let i = fresh st "_i" in
+          before ();
+          line fc "for (int64_t %s = 0; %s < %d; %s++) {" i i n i;
+          fc.ind <- fc.ind + 1;
+          push fc FLoop;
+          let name = var_name var in
+          line fc "%s* %s = &(%s).d[%s];" (cty st et) name lv i;
+          Hashtbl.replace fc.vars var.vid (VPtr name);
+          push fc FScope;
+          body ();
+          pop fc;
+          pop fc;
+          fc.ind <- fc.ind - 1;
+          line fc "}";
+          pop fc
+      | MMut, _ -> unsupported a.l "for ... in mut with a pattern"
+      | _ ->
+          (* one that cannot change while the loop runs is read in place; any other is copied
+             first, so that the body may change the variable it came from *)
+          let ar = expr fc a in
+          let src =
+            if (not ar.owned) && stable_place fc a then begin
+              let pn = fresh st "_fx" in
+              line fc "%s const* %s = &(%s);" (ct fc a.ty) pn ar.c;
+              "(*" ^ pn ^ ")"
+            end else begin
+              let h = tmp fc a.ty (own fc ar a.ty) in
+              if rc fc a.ty then own_in fc h a.ty;
+              h
+            end in
+          let i = fresh st "_i" in
+          before ();
+          Option.iter (fun k -> k (Printf.sprintf "UINT64_C(%d)" n)) count;
+          line fc "for (int64_t %s = 0; %s < %d; %s++) {" i i n i;
+          fc.ind <- fc.ind + 1;
+          push fc FLoop;
+          let x = tmp fc et (Printf.sprintf "%s.d[%s]" src i) in
+          let _, binds = pat_test fc et p x in
+          bind_pattern fc binds;
+          push fc FScope;
+          body ();
+          pop fc;
+          pop fc;
+          fc.ind <- fc.ind - 1;
+          line fc "}")
   | IArray (a, MMut) -> (
       match p with
       | TPVar var ->
@@ -4152,12 +4342,41 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       pop fc;
       fc.ind <- fc.ind - 1;
       line fc "}"
+  | IArray ({ e = XCall (CBuiltin ("entries@Pool", tys), [ src ], _); _ }, _) ->
+      (* a Pool is walked where it is, slot by slot, with no array of its elements made first. The
+         loop holds a reference of its own, so a write in the body makes the variable a pool of its
+         own and the walk goes on over the one it started with. *)
+      let et = ts fc (List.hd tys) in
+      let pt = ts fc src.a.ty in
+      let pv = tmp fc pt (own fc (expr fc src.a) pt) in
+      own_in fc pv pt;
+      let sl = fresh st "_s" in
+      before ();
+      (* a comprehension over it is told how many elements are coming *)
+      Option.iter (fun k -> k (Printf.sprintf "(uint64_t)%s->len" pv)) count;
+      line fc "for (uint32_t %s = 0; %s < %s->used; %s++) {" sl sl pv sl;
+      fc.ind <- fc.ind + 1;
+      line fc "if (!(STN_POOL_GEN_AT(%s, %s, STN_POOL_STRIDE(%s)) & 1)) continue;" pv sl (ct fc et);
+      push fc FLoop;
+      let pair = TTuple [ TNamed ("Ref", [ et ]); et ] in
+      let x = tmp fc pair (Printf.sprintf "(%s){ stn_pool_ref(%s, %s, STN_POOL_STRIDE(%s)), STN_POOL_ITEM(%s, %s, %s) }" (ct fc pair) pv sl (ct fc et) pv (ct fc et) sl) in
+      let _, binds = pat_test fc pair p x in
+      bind_pattern fc binds;
+      push fc FScope;
+      body ();
+      pop fc;
+      pop fc;
+      fc.ind <- fc.ind - 1;
+      line fc "}"
   | IArray (a, _) ->
       let et = match repr (ts fc a.ty) with TArray et -> et | _ -> assert false in
       (* the loop holds its own reference, so the body may change the variable freely. An array
          that grows on the value stack needs none: a push can only add after the elements the
          loop reads, and what it moves from stays where it is until the scope ends *)
       let grown = match a.e with XVar v -> grows_on_vs v | _ -> false in
+      (* nor does an array that cannot change while the loop runs: a binding that is never
+         assigned, or a field or element of one, which the loop pins (see note_moves) *)
+      let grown = grown || stable_place fc a in
       let av = if grown then tmp fc a.ty (expr fc a).c else tmp fc a.ty (own fc (expr fc a) a.ty) in
       if not grown then own_in fc av a.ty;
       let i = fresh st "_i" in
@@ -4173,9 +4392,22 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       line fc "for (int64_t %s = 0; %s < %s; %s++) {" i i len i;
       fc.ind <- fc.ind + 1;
       push fc FLoop;
-      let x = tmp fc et (Printf.sprintf "%s[%s]" data i) in
-      let _, binds = pat_test fc et p x in
-      bind_pattern fc binds;
+      (* An element that is a struct, a tuple or a ref is named where it is, not copied: the array
+         does not move while the loop runs, and a copy of the whole element is carried through
+         the loop by the C compiler even where the body reads one field of it. *)
+      let in_place = match repr et with
+        | TTuple _ | TNamed ("Ref", _) -> true
+        | TNamed _ as t -> is_struct st t
+        | _ -> false in
+      (match p with
+       | TPVar v when in_place && not v.vcell && not v.vcaptured && not v.vmut ->
+           let n = var_name v in
+           line fc "%s const* %s = &%s[%s];" (ct fc et) n data i;
+           Hashtbl.replace fc.vars v.vid (VPtr n)
+       | _ ->
+           let x = tmp fc et (Printf.sprintf "%s[%s]" data i) in
+           let _, binds = pat_test fc et p x in
+           bind_pattern fc binds);
       push fc FScope;
       body ();
       pop fc;
@@ -4458,6 +4690,7 @@ and called st (sub : (string * ty) list) (x : texpr) : (string * ty list) list =
               match repr t with
               | TArray e -> parts e
               | TTuple ts -> List.iter parts ts
+              | TNamed ("FixedArray", [ et; _ ]) -> parts et
               | TNamed (n, args) ->
                   List.iter parts args;
                   (match Hashtbl.find_opt st.prog.decls n with
@@ -4789,8 +5022,11 @@ and moves fc (e : texpr) (v : var) =
 and movable_type st (t : ty) : bool =
   let rec part t =
     match repr t with
-    | TStr | TArray _ | TNamed (("Map" | "Set" | "Iter"), _) -> true
+    | TStr | TArray _ | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> true
     | TTuple ts -> List.for_all part ts
+    (* a fixed-size array with something counted in it is never left empty: it is copied, and
+       both copies released *)
+    | TNamed ("FixedArray", _) as t -> not (needs_rc st t)
     | TNamed _ as t when is_struct st t -> List.for_all (fun (_, ft) -> part ft) (struct_fields st t)
     | TNamed _ as t when is_data st t ->
         (* a value of a data type kept in line is left with a tag that no variant has, which its
@@ -5307,6 +5543,11 @@ and binds_view fc (v : var) (e : texpr) =
    scope that encloses this one, and the let neither counts nor releases it. A use that consumes
    the let duplicates it then, as for any borrowed variable. *)
 and borrows_stable fc (v : var) (e : texpr) =
+  not v.vcell && not v.vcaptured && rc fc e.ty && stable_place fc e
+
+(* a binding that cannot change, or a field or element of one: what it names stays where it is,
+   alive, to the end of the binding's scope *)
+and stable_place fc (e : texpr) =
   let immutable (w : var) =
     match Hashtbl.find_opt fc.vars w.vid with
     | Some (VDirect _ | VPtr _) -> not w.vmut && w.vkind <> VParam MMut && not w.vcell
@@ -5317,7 +5558,7 @@ and borrows_stable fc (v : var) (e : texpr) =
     | XField (b, _, _) | XTupleGet (b, _) -> stable b
     | XIndex (a, i) -> stable a && writes_nothing i
     | _ -> false in
-  not v.vcell && not v.vcaptured && rc fc e.ty && stable e
+  stable e
 
 and borrows_array_string fc (v : var) (e : texpr) =
   match repr (ts fc e.ty), e.e with
@@ -5626,6 +5867,7 @@ and fuse_loop ?(held = false) ?(convs = []) fc (g : lazy_gen) (p : tpat) (body :
   let catch = ref None in
   inl_stack := g.lu :: saved_stack;
   let saved_open = !inl_open in
+  Ranges.ensure st.prog tf;
   inl_open := g.lu :: saved_open;
   inl_ctx := Some { ibrk = id; ibody = body; iouter = saved_ctx; iyield = (fun (e : texpr) ->
       (* at the yield: the value, bound as the loop binds it, and the body of the loop *)
@@ -5911,7 +6153,7 @@ and stmt_body fc (s : tstmt) =
               ({ e = XBin (Add, { e = XVar lhs; _ }, rhs); ty = TInt (IInt | I64); _ } as e))
      when lhs.vid = root.vid && not root.vcell
           && (match Hashtbl.find_opt fc.vars root.vid with Some (VDirect _) -> true | _ -> false)
-          && natural_bound fc e = None
+          && natural_bound fc e = None && not (Ranges.proven Ranges.Overflow e)
           && (let rec quiet (x : texpr) =
                 match x.e with
                 | XLit _ | XVar _ -> true
@@ -5927,6 +6169,7 @@ and stmt_body fc (s : tstmt) =
        let x = expr fc rhs in
        let rv = tmp fc (TInt IInt) (borrow fc x rhs.ty) in
        let dst = var_read fc root in
+       Ranges.keep Ranges.Overflow e;
        line fc "if (__builtin_add_overflow(%s, %s, &%s)) stn_overflow(%s);" dst rv dst (loc_args e.l)
    | SAssign ({ via = None; path = []; root; _ }, { e = XSlice ({ e = XVar src; _ }, lo, hi); l; _ })
      when src.vid = root.vid && not root.vcell && repr (ts fc root.vty) = TStr
@@ -6481,6 +6724,32 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       (match repr (elt ()) with
        | TInt (IInt | I64) -> owned (Printf.sprintf "stn_array_filled_i64(%s, %s, %s, %s)" (elem_ops st (elt ())) n xt la)
        | _ -> owned (Printf.sprintf "stn_array_filled(%s, %s, &%s, %s)" (elem_ops st (elt ())) n xt la))
+  | "repeat@Array" when is_fixed t ->
+      (* [x; N] for a fixed-size array (section 3.6): N copies side by side, in no block. The count
+         is the number in the type, which the type checker compared with the one written. *)
+      let et, n = fixed_of t in
+      no_iter_copies st et "[x; N], which makes an array of one value many times over,";
+      let xt = o 0 in
+      if rc fc et then own_in fc xt et;
+      let r = fresh st "_fx" in
+      line fc "%s %s;" (ct fc t) r;
+      let k = fresh st "_k" in
+      line fc "for (int %s = 0; %s < %d; %s++) %s.d[%s] = %s;" k k n k r k (dup_expr st et xt);
+      if n = 0 then line fc "memset(&%s, 0, sizeof %s);" r r;
+      { c = r; owned = true }
+  | "len@FixedArray" ->
+      (* the length is the number in the type; the argument still runs *)
+      let _, n = fixed_of (ts fc (arg 0).a.ty) in
+      ignore (b 0);
+      value (Printf.sprintf "INT64_C(%d)" n)
+  | "to_array@FixedArray" ->
+      let et, n = fixed_of (ts fc (arg 0).a.ty) in
+      let av = tmp fc (arg 0).a.ty (b 0) in
+      let a = tmp fc t (Printf.sprintf "stn_array_new(%s, %d)" (elem_ops st et) (max 1 n)) in
+      let k = fresh st "_k" in
+      line fc "for (int %s = 0; %s < %d; %s++) ((%s*)%s->data)[%s] = %s;" k k n k (cty st et) a k (dup_expr st et (Printf.sprintf "%s.d[%s]" av k));
+      line fc "%s->len = %d;" a n;
+      { c = a; owned = true }
   | "repeat@Array" ->
       (* [x; n]: the element is evaluated first and owned while the count runs, which may
          replace the variable it was read from; the scope drops it once the copies are made *)
@@ -6689,6 +6958,69 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let lv = fin () in
       line fc "stn_map_put(&%s, &%s, NULL);" lv k;
       unit_ ()
+  (* ---- pools (section 12) ---- *)
+  | "lit@Pool" ->
+      let et = ts fc (elt ()) in
+      owned (Printf.sprintf "stn_pool_new(%s, STN_POOL_STRIDE(%s), STN_POOL_OFF(%s))" (elem_ops st et) (cty st et) (cty st et))
+  | "len@Pool" -> value (Printf.sprintf "((int64_t)(%s)->len)" (b 0))
+  | "slots@Pool" -> value (Printf.sprintf "((int64_t)(%s)->used)" (b 0))
+  | "slot@Ref" -> value (Printf.sprintf "((int64_t)(%s).slot)" (b 0))
+  | "generation@Ref" -> value (Printf.sprintf "((int64_t)(%s).gen)" (b 0))
+  | "add@Pool" ->
+      let fin = md 0 in
+      let x = o 1 in
+      let lv = fin () in
+      let r = fresh st "_ref" in
+      line fc "stn_ref %s;" r;
+      line fc "STN_POOL_ADD(&%s, %s, %s, %s);" lv (cty st (ts fc (elt ()))) x r;
+      value r
+  | "contains@Pool" ->
+      let pv = tmp fc (arg 0).a.ty (b 0) in
+      let rv = tmp fc (arg 1).a.ty (b 1) in
+      value (tmp fc TBool (Printf.sprintf "((uint8_t)stn_pool_has(%s, %s, STN_POOL_STRIDE(%s), %s))" pv rv (cty st (ts fc (elt ()))) la))
+  | "get@Pool" ->
+      let et = ts fc (elt ()) in
+      let pv = tmp fc (arg 0).a.ty (b 0) in
+      let rv = tmp fc (arg 1).a.ty (b 1) in
+      let res = fresh st "_r" in
+      line fc "%s %s;" (ct fc t) res;
+      line fc "if (stn_pool_has(%s, %s, STN_POOL_STRIDE(%s), %s)) {" pv rv (cty st et) la;
+      let held = tmp fc et (dup_expr st et (Printf.sprintf "STN_POOL_ITEM(%s, %s, (%s).slot)" pv (cty st et) rv)) in
+      let sv = construct fc t 1 [ held ] in
+      line fc "  %s = %s;" res sv.c;
+      line fc "} else {";
+      let nv = construct fc t 0 [] in
+      line fc "  %s = %s;" res nv.c;
+      line fc "}";
+      { c = res; owned = true }
+  | "remove@Pool" ->
+      let et = ts fc (elt ()) in
+      let fin = md 0 in
+      let rv = tmp fc (arg 1).a.ty (b 1) in
+      let lv = fin () in
+      let out = fresh st "_x" and res = fresh st "_r" in
+      line fc "%s %s; %s %s;" (cty st et) out (ct fc t) res;
+      line fc "if (stn_pool_remove(&%s, %s, &%s, %s)) {" lv rv out la;
+      let sv = construct fc t 1 [ out ] in
+      line fc "  %s = %s;" res sv.c;
+      line fc "} else {";
+      let nv = construct fc t 0 [] in
+      line fc "  %s = %s;" res nv.c;
+      line fc "}";
+      { c = res; owned = true }
+  | "entries@Pool" ->
+      (* the (ref, element) pairs of the occupied slots as an array, for a comprehension; a for
+         loop walks the pool where it is (loop_over) *)
+      let et = ts fc (elt ()) in
+      let pair = TTuple [ TNamed ("Ref", [ et ]); et ] in
+      let pv = tmp fc (arg 0).a.ty (b 0) in
+      let a = tmp fc (TArray pair) (Printf.sprintf "stn_array_new(%s, (%s)->len > 0 ? (int64_t)(%s)->len : 1)" (elem_ops st pair) pv pv) in
+      let sl = fresh st "_s" in
+      line fc "for (uint32_t %s = 0; %s < (%s)->used; %s++) if (STN_POOL_GEN(%s, %s) & 1) {" sl sl pv sl pv sl;
+      line fc "  %s _v = STN_POOL_ITEM(%s, %s, %s);" (cty st et) pv (cty st et) sl;
+      line fc "  ((%s*)%s->data)[%s->len++] = (%s){ stn_pool_ref(%s, %s, STN_POOL_STRIDE(%s)), %s };" (cty st pair) a a (cty st pair) pv sl (cty st et) (dup_expr st et "_v");
+      line fc "}";
+      { c = a; owned = true }
   | "remove@Map" ->
       let vt = List.nth tys 1 in
       let fin = md 0 in
@@ -6888,6 +7220,7 @@ and compile_instance_of st cname uname tys =
 
 and compile_instance_body st cname uname tys =
   let tf = Hashtbl.find st.prog.fns uname in
+  Ranges.ensure st.prog tf;
   let sg = tf.fsig in
   let sub = List.combine (List.map fst sg.stparams) tys in
   (* a yielding function run through as a plain one: it gives nothing back but how it ended *)
@@ -7401,6 +7734,11 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   Escape.compute_builders prog;
   Escape.compute_arrays prog;
   if not !u_inferring then begin
+    (* pass 10a: which checks each function can go without (ranges.ml) *)
+    Ranges.reset ();
+    (* the program's own functions now; one of the prelude when its code is first written *)
+    Hashtbl.iter (fun _ (f : tfn) -> if f.fsig.smodule <> "core" then Ranges.ensure prog f) prog.fns;
+    List.iter (fun (n, b, _, ps, _) -> Ranges.ensure_test prog n ps b) prog.tests;
     (* which results are unique without being declared so: see u_inferred *)
     Hashtbl.reset u_inferred;
     let main_u = match prog.main with Some m -> m | None -> "" in
@@ -7501,6 +7839,10 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   let out = Buffer.create 65536 in
   pr out "/* Generated by the Starnite compiler. */\n";
   if debug then pr out "#define STN_DEBUG 1\n";
+  (* A build that keeps the checks the range analysis removed as tests (STN_CHECK_RANGES) says so
+     in the C itself, as a debug build does: whatever compiles this file is then told, with no
+     flag of its own to forward. *)
+  if Sys.getenv_opt "STN_CHECK_RANGES" <> None then pr out "#ifndef STN_CHECK_RANGES\n#define STN_CHECK_RANGES 1\n#endif\n";
   if profile then pr out "#ifndef STN_PROFILE_COPIES\n#define STN_PROFILE_COPIES 1\n#endif\n";
   pr out "#include <stdint.h>\n#include <stdio.h>\n#include <math.h>\n#include \"stn_runtime.h\"\n\n";
   Buffer.add_buffer out st.fwd;

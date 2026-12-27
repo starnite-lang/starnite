@@ -1,0 +1,7 @@
+# Check removal (section 17.2) must keep this check: the end of the range was read once; the variable it came from then moves.
+fn main() ! io:
+    var xs = [1, 2, 3]
+    var n = len(xs)
+    for i in 0..n:
+        n = n + 1
+        print(f"{xs[n - 2]}")

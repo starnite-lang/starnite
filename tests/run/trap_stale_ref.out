@@ -1,0 +1,5 @@
+1 2
+true None 3
+trap: stale ref at tests/run/trap_stale_ref.stn:10:14
+the Pool no longer holds the element of this Ref
+exit 2

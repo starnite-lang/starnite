@@ -1,0 +1,5 @@
+1
+2
+trap: index out of range at tests/run/trap_range_shrunk_by_call.stn:12:18
+index 2, length 2
+exit 2

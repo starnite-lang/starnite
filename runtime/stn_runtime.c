@@ -3045,3 +3045,14 @@ uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out) {
         r = a->resume(a, out);
     }
 }
+
+/* ---- the buffers of a pool (section 12): at the end, so that nothing before them moves ---- */
+void* stn_raw_realloc(void* p, size_t bytes) {
+    void* q = realloc(p, bytes ? bytes : 1);
+    if (!q) { fputs("trap: out of memory\n", stderr); exit(2); }
+    return q;
+}
+void stn_raw_free(void* p) { free(p); }
+#ifdef STN_DEBUG
+uint64_t stn_pool_ids = 0;
+#endif

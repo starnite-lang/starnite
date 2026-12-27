@@ -1323,3 +1323,50 @@ fn shuffle*[T](mut r: Rng, mut xs: Array[T]):
         xs[i] = xs[j]
         xs[j] = t
         i -= 1
+
+# ---- pools (section 12) ----
+# A Pool owns its elements, and a Ref names one of them by slot and generation. Both are built
+# into the backends. `Pool()` is an empty pool, `p[r]` the element of r (a ref whose element was
+# removed traps), and `for (r, x) in p` visits the elements in slot order.
+type Pool*[T]
+type Ref*[T]
+fn len*[T](p: Pool[T]) -> Int
+# puts x in the slot emptied last, or in a new one, and gives the ref that names it from now on
+fn add*[T](mut p: Pool[T], take x: T) -> Ref[T]
+# the element of r, or None when the pool no longer holds it
+fn get*[T](p: Pool[T], r: Ref[T]) -> T?
+fn contains*[T](p: Pool[T], r: Ref[T]) -> Bool
+# takes the element of r out; every ref to it is stale from then on
+fn remove*[T](mut p: Pool[T], r: Ref[T]) -> T?
+# one more than the largest slot the pool has given out: the length of an array with an entry for
+# each slot, indexed by slot(r)
+fn slots*[T](p: Pool[T]) -> Int
+# the slot a ref names, below slots(p) of the pool that made it
+fn slot*[T](r: Ref[T]) -> Int
+fn generation*[T](r: Ref[T]) -> Int
+
+impl[T] Show for Ref[T]:
+    fn show(r: Ref[T]) -> Str:
+        f"Ref({slot(r)}, {generation(r)})"
+
+# a Pool is shown as its elements, each after its slot
+impl[T: Show] Show for Pool[T]:
+    fn show(p: Pool[T]) -> Str:
+        var parts: Array[Str] = []
+        for (r, x) in p:
+            parts.push(f"{slot(r)}: {x}")
+        "Pool(" + join(parts, ", ") + ")"
+
+# ---- fixed-size arrays (section 3.6) ----
+# Array[T, N] holds N elements where it is, in the frame or in the struct that has it, with no
+# block of its own. It cannot grow: push, pop, insert and remove do not exist for it. `[x; N]`
+# and a literal of N elements build one where the type is expected; `a[i]` and `for x in a` are as
+# for any array. The backends know it as FixedArray, with the length standing as a type.
+type FixedArray*[T, N]
+fn len*[T, N](a: FixedArray[T, N]) -> Int
+# an ordinary array of the same elements, which can grow
+fn to_array*[T, N](a: FixedArray[T, N]) -> Array[T]
+
+impl[T: Show, N] Show for FixedArray[T, N]:
+    fn show(a: FixedArray[T, N]) -> Str:
+        f"{to_array(a)}"

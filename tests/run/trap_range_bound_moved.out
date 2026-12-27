@@ -1,0 +1,4 @@
+3
+trap: index out of range at tests/run/trap_range_bound_moved.stn:7:18
+index 3, length 3
+exit 2

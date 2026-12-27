@@ -1,0 +1,5 @@
+# expect: E0201 5:16
+fn main() ! io:
+    var p: Pool[Int] = Pool()
+    let _ = p.add(1)
+    print(f"{p[0]}")

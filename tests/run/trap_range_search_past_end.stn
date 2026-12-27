@@ -1,0 +1,10 @@
+# Check removal (section 17.2) must keep this check: a search whose upper end is moved past the array.
+fn main() ! io:
+    let xs = [1, 2, 3]
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi:
+        let mid = (lo + hi) / 2
+        print(f"{xs[mid]}")
+        hi = mid + 4
+        lo = mid + 1

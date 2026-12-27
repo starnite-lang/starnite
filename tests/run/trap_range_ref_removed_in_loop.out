@@ -1,0 +1,3 @@
+trap: stale ref at tests/run/trap_range_ref_removed_in_loop.stn:10:18
+the Pool no longer holds the element of this Ref
+exit 2

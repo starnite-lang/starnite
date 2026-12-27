@@ -1,0 +1,4 @@
+# expect: E0201 4:28
+fn main() ! io:
+    let a: Array[Int, 3] = [1, 2, 3]
+    let b: Array[Int, 4] = a

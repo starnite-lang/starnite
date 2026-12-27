@@ -1,0 +1,5 @@
+1
+2
+trap: index out of range at tests/run/trap_range_pop_in_loop.stn:6:18
+index 2, length 1
+exit 2

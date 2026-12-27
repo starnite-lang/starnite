@@ -1,0 +1,4 @@
+Tom Rex
+trap: ref of another pool at tests/checks/other_pool.stn:10:18
+this Ref was made by another Pool
+exit 2

@@ -1,0 +1,6 @@
+# Check removal (section 17.2) must keep this check: a sum that grows on every turn of a loop is not known to fit.
+fn main() ! io:
+    var x = 9223372036854775800
+    for i in 0..10:
+        x += 1
+    print(f"{x}")

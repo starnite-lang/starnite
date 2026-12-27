@@ -1,0 +1,5 @@
+5
+7
+trap: index out of range at tests/run/trap_range_index_through_closure.stn:8:18
+index 4, length 3
+exit 2

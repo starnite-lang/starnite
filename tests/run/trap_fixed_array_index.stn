@@ -1,0 +1,9 @@
+# An index into a fixed-size array that is not a number written out is tested like any other.
+
+fn pick(a: Array[Str, 3], i: Int) -> Str:
+    a[i]
+
+fn main() ! io:
+    let names: Array[Str, 3] = ["a", "b", "c"]
+    print(pick(names, 2))
+    print(pick(names, 3))

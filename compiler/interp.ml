@@ -24,6 +24,14 @@ type value =
   | VMap of (value * value) array   (* entries in insertion order; never mutated in place (section 3.6) *)
   | VSet of value array
   | VIter of gen_handle          (* what a `-> yield T` function gives (section 10.6) *)
+  | VPool of pool                (* never mutated in place (section 12) *)
+  | VRef of int * int * int      (* slot, generation, and the pool that made it (section 12.4) *)
+
+(* A Pool as the runtime keeps it (stn_runtime.h): a generation for each slot given out, odd
+   while the slot holds an element; the elements (VUnit in an empty slot); and the emptied slots,
+   the last emptied the first filled. Slot numbers show (slot(r), the order of a loop), so the
+   two must fill and empty slots alike. *)
+and pool = { pid : int; pgens : int array; pitems : value array; pfree : int list; plen : int }
 
 (* A function that yields runs in a thread of its own, which is let run only while a value is
    being asked of it: asking hands the turn over and waits for it to come back, with the value
@@ -230,7 +238,50 @@ let rec values_equal a b =
       Array.length xs = Array.length ys
       && Array.for_all (fun (k, v) -> Array.exists (fun (k', v') -> values_equal k k' && values_equal v v') ys) xs
   | VSet xs, VSet ys -> Array.length xs = Array.length ys && Array.for_all (fun k -> Array.exists (values_equal k) ys) xs
+  (* a Ref is its slot and generation: which pool made it is kept only to trap on another (section 12.4) *)
+  | VRef (s, g, _), VRef (s', g', _) -> s = s' && g = g'
   | _ -> a = b
+
+(* ---------- pools (section 12) ---------- *)
+let pool_ids = ref 0
+let pool_new () = incr pool_ids; { pid = !pool_ids; pgens = [||]; pitems = [||]; pfree = []; plen = 0 }
+let as_pool = function VPool p -> p | _ -> failwith "pool"
+(* whether the pool holds the element of the ref; a ref of another pool traps, as a debug build does *)
+let pool_has loc (p : pool) = function
+  | VRef (slot, gen, id) ->
+      if id <> p.pid then trap "ref of another pool" loc "this Ref was made by another Pool";
+      slot < Array.length p.pgens && p.pgens.(slot) = gen
+  | _ -> failwith "ref"
+let pool_slot loc (p : pool) r =
+  if not (pool_has loc p r) then trap "stale ref" loc "the Pool no longer holds the element of this Ref";
+  match r with VRef (slot, _, _) -> slot | _ -> failwith "ref"
+let pool_add (p : pool) (x : value) : pool * value =
+  match p.pfree with
+  | slot :: rest ->
+      let gens = Array.copy p.pgens and items = Array.copy p.pitems in
+      gens.(slot) <- gens.(slot) + 1; items.(slot) <- x;
+      ({ p with pgens = gens; pitems = items; pfree = rest; plen = p.plen + 1 }, VRef (slot, gens.(slot), p.pid))
+  | [] ->
+      let slot = Array.length p.pgens in
+      if slot >= 0xFFFFFFFE then trap "allocation too large" Syntax.noloc "the requested size is too large";
+      ({ p with pgens = Array.append p.pgens [| 1 |]; pitems = Array.append p.pitems [| x |]; plen = p.plen + 1 }, VRef (slot, 1, p.pid))
+let pool_remove (p : pool) (slot : int) : pool * value =
+  let gens = Array.copy p.pgens and items = Array.copy p.pitems in
+  let x = items.(slot) in
+  items.(slot) <- VUnit;
+  (* a generation that would wrap retires its slot *)
+  let retired = gens.(slot) = 0xFFFFFFFF in
+  gens.(slot) <- (if retired then 0 else gens.(slot) + 1);
+  ({ p with pgens = gens; pitems = items; pfree = (if retired then p.pfree else slot :: p.pfree); plen = p.plen - 1 }, x)
+let pool_set (p : pool) (slot : int) (x : value) : pool =
+  let items = Array.copy p.pitems in
+  items.(slot) <- x;
+  { p with pitems = items }
+(* the (ref, element) pairs of the occupied slots, in slot order *)
+let pool_entries (p : pool) : value array =
+  let out = ref [] in
+  Array.iteri (fun slot gen -> if gen land 1 = 1 then out := VTuple [| VRef (slot, gen, p.pid); p.pitems.(slot) |] :: !out) p.pgens;
+  Array.of_list (List.rev !out)
 
 let compare_values (t : ty) a b =
   match (repr t, a, b) with
@@ -672,6 +723,11 @@ and place_of_expr env (e : texpr) : (unit -> value) * (value -> unit) =
       let get, set = place_of_expr env b in
       ( (fun () -> match get () with VTuple fs -> fs.(i) | _ -> failwith "tuple"),
         fun x -> match get () with VTuple fs -> let fs = Array.copy fs in fs.(i) <- x; set (VTuple fs) | _ -> failwith "tuple" )
+  | XIndex (b, ix) when (match repr (tsub env b.ty) with TNamed ("Pool", _) -> true | _ -> false) ->
+      let get, set = place_of_expr env b in
+      let r = eval env ix in
+      ( (fun () -> let p = as_pool (get ()) in p.pitems.(pool_slot ix.l p r)),
+        fun x -> let p = as_pool (get ()) in set (VPool (pool_set p (pool_slot ix.l p r) x)) )
   | XIndex (b, ix) ->
       let get, set = place_of_expr env b in
       let i = as_int (eval env ix) in
@@ -697,6 +753,10 @@ and assign env (p : place) (x : value) =
         match cur with VStruct fs -> let fs = Array.copy fs in fs.(i) <- upd fs.(i) rest; VStruct fs | _ -> failwith "assign field")
     | PTupleIx i :: rest -> (
         match cur with VTuple fs -> let fs = Array.copy fs in fs.(i) <- upd fs.(i) rest; VTuple fs | _ -> failwith "assign tuple")
+    | PIndex ix :: rest when (match cur with VPool _ -> true | _ -> false) ->
+        let p = as_pool cur in
+        let slot = pool_slot ix.l p (eval env ix) in
+        VPool (pool_set p slot (upd p.pitems.(slot) rest))
     | PIndex ix :: rest ->
         let a = Array.copy (as_arr cur) in
         let i = as_int (eval env ix) in
@@ -733,6 +793,10 @@ and eval env (te : texpr) : value =
   | XCall (cl, args, convs) -> eval_call env cl args convs te.l
   | XField (b, i, _) -> (match eval env b with VStruct fs -> fs.(i) | _ -> failwith "field")
   | XTupleGet (b, i) -> (match eval env b with VTuple fs -> fs.(i) | _ -> failwith "tuple")
+  | XIndex (b, ix) when (match repr (tsub env b.ty) with TNamed ("Pool", _) -> true | _ -> false) ->
+      let p = as_pool (eval env b) in
+      let r = eval env ix in
+      p.pitems.(pool_slot te.l p r)
   | XIndex (b, ix) ->
       let a = as_arr (eval env b) in
       let i = as_int (eval env ix) in
@@ -1023,6 +1087,7 @@ and typed_equal env (t : ty) a b : bool =
       | TNamed ("Set", [ kt ]), VSet xs, VSet ys ->
           Array.length xs = Array.length ys && Array.for_all (fun k -> set_find env kt ys k <> None) xs
       | TArray et, VArr xs, VArr ys -> Array.length xs = Array.length ys && Array.for_all2 (typed_equal env et) xs ys
+      | TNamed ("FixedArray", et :: _), VArr xs, VArr ys -> Array.length xs = Array.length ys && Array.for_all2 (typed_equal env et) xs ys
       | TTuple ts, VTuple xs, VTuple ys -> List.for_all2 (fun t (x, y) -> typed_equal env t x y) ts (List.combine (Array.to_list xs) (Array.to_list ys))
       | TNamed (n, args), VStruct xs, VStruct ys -> (
           match Hashtbl.find_opt env.prog.decls n with
@@ -1226,6 +1291,23 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
       | Some i -> (VVariant (1, [| snd es.(i) |]), [ VMap (without es i); key ])
       | None -> (VVariant (0, [||]), vals))
   | "clear@Map", [ VMap _ ] -> (VUnit, [ VMap [||] ])
+  (* ---- pools (section 12) ---- *)
+  | "lit@Pool", [] -> pure (VPool (pool_new ()))
+  (* ---- fixed-size arrays (section 3.6): an array like any other here, which nothing can grow ---- *)
+  | "len@FixedArray", [ VArr a ] -> pure (VInt (Int64.of_int (Array.length a)))
+  | "to_array@FixedArray", [ VArr a ] -> pure (VArr a)
+  | "len@Pool", [ VPool p ] -> pure (VInt (Int64.of_int p.plen))
+  | "slots@Pool", [ VPool p ] -> pure (VInt (Int64.of_int (Array.length p.pgens)))
+  | "slot@Ref", [ VRef (slot, _, _) ] -> pure (VInt (Int64.of_int slot))
+  | "generation@Ref", [ VRef (_, gen, _) ] -> pure (VInt (Int64.of_int gen))
+  | "add@Pool", [ VPool p; x ] -> let p, r = pool_add p x in (r, [ VPool p; x ])
+  | "get@Pool", [ VPool p; r ] ->
+      pure (if pool_has loc p r then VVariant (1, [| p.pitems.(pool_slot loc p r) |]) else VVariant (0, [||]))
+  | "contains@Pool", [ VPool p; r ] -> pure (VBool (pool_has loc p r))
+  | "remove@Pool", [ VPool p; r ] ->
+      if pool_has loc p r then (let p, x = pool_remove p (pool_slot loc p r) in (VVariant (1, [| x |]), [ VPool p; r ]))
+      else pure (VVariant (0, [||]))
+  | "entries@Pool", [ VPool p ] -> pure (VArr (pool_entries p))
   | "add@Set", [ VSet ks; key ] -> (VUnit, [ VSet (set_add env (List.hd tys) ks key); key ])
   | "remove@Set", [ VSet ks; key ] -> (
       match set_find env (List.hd tys) ks key with

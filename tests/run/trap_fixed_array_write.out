@@ -1,0 +1,5 @@
+[[1, 0], [3, 4]]
+[[1, 0], [3, 0]]
+trap: index out of range at tests/run/trap_fixed_array_write.stn:7:14
+index 2, length 2
+exit 2
