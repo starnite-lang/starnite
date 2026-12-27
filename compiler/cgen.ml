@@ -2656,10 +2656,19 @@ and spec_instance ?(bounds = []) st uname tys (targs : targ list) (codes : (int 
 (* whether the body of [tf] calls its parameter [pv] *)
 and calls_param (tf : tfn) (pv : var) : bool =
   let found = ref false in
-  walk_texpr (fun (x : texpr) -> match x.e with
+  (* The handler of an effect (section 7.4) is handed from function to function until the
+     operation calls it: a function that hands it on has an instance for it too, so that the
+     operation is a call by name at the end, which the C compiler writes in place. A large
+     function is left to call through the value: each handle would have a copy of it. *)
+  let handler = String.length pv.vname > 4 && String.sub pv.vname 0 4 = "__h$" in
+  let nodes = ref 0 in
+  walk_texpr (fun (x : texpr) ->
+      incr nodes;
+      match x.e with
       | XCall (CClosure { e = XVar v; _ }, _, _) when v.vid = pv.vid -> found := true
-      | _ -> ()) (fun _ -> ()) tf.fbody;
-  !found
+      | XCall (CFn _, args, _) when handler && List.exists (fun (a : targ) -> match a.a.e with XVar v -> v.vid = pv.vid | _ -> false) args -> found := true
+      | _ -> ()) (fun _ -> incr nodes) tf.fbody;
+  !found && (not handler || !nodes <= 400)
 
 (* a named function used as a value: a constant closure block (section 13.1) *)
 and fn_closure fc uname tys : string =

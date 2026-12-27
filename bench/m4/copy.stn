@@ -1,0 +1,63 @@
+# The gate of milestone 4 (section 22.3): a file copied a line at a time, each file a resource
+# bound by `with`. copy.c is the same loop in C; run.sh times both on the same file.
+
+extern "C" from "c":
+    fn fopen(path: CStr, mode: CStr) -> Ptr[U8]
+    fn fclose(f: Ptr[U8]) -> I32
+    fn getline(mut line: Ptr[U8], mut cap: U64, f: Ptr[U8]) -> I64
+    fn fwrite(text: Str, count: U64, f: Ptr[U8]) -> U64
+    fn free(p: Ptr[U8])
+
+type FileError = CannotOpen(path: Str) | CannotWrite
+
+resource type File[S] = struct(file: Ptr[U8], line: Ptr[U8], cap: U64)
+
+trusted fn open_file(path: Str, mode: Str) -> Ptr[U8] ! io, FileError:
+    let file = fopen(path.to_cstr(), mode.to_cstr())
+    if is_null(file):
+        fail(CannotOpen(path))
+    file
+
+trusted fn open_read(path: Str) -> File[Read] ! io, FileError:
+    File(open_file(path, "r"), ptr_null(), U64(0))
+
+trusted fn create(path: Str) -> File[Write] ! io, FileError:
+    File(open_file(path, "w"), ptr_null(), U64(0))
+
+# the next line, with its newline, or None at the end of the file
+trusted fn read_line(mut f: File[Read]) -> Str? ! io:
+    if getline(mut f.line, mut f.cap, f.file) < I64(0):
+        None
+    else:
+        Some(to_str(f.line))
+
+trusted fn write_text(f: File[Write], text: Str) ! io, FileError:
+    if fwrite(text, U64(1), f.file) != U64(1) and len(text) > 0:
+        fail(CannotWrite)
+
+trusted fn shut[S](take f: File[S]) ! io:
+    let File(file, line, cap) = f
+    free(line)
+    let rc = fclose(file)
+
+impl[S] Abandon for File[S]:
+    fn abandon(take self: File[S]) ! io:
+        shut(self)
+
+fn copy(from: Str, to: Str) -> Int ! io, FileError:
+    var lines = 0
+    with src = open_read(from):
+        with dst = create(to):
+            var more = true
+            while more:
+                match read_line(mut src):
+                    Some(line) ->
+                        write_text(dst, line)
+                        lines += 1
+                    None -> more = false
+    lines
+
+fn main() ! io:
+    match try copy(args()[0], args()[1]):
+        Ok(n) -> print(f"{n} lines")
+        Err(e) -> print("the copy failed")
