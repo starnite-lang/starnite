@@ -802,7 +802,7 @@ let rstmt g ind : string list =
     match int g 4 with
     | 0 -> [ ln "    fz_ask(q) -> resume q +%% %s" (small g) ]
     | 1 -> [ ln "    fz_ask(q) -> %s" (small g) ]
-    | 2 -> [ ln "    fz_ask(q) ->"; ln "        if q %% 2 == 0:"; ln "            resume q"; ln "        else:"; ln "            %s" (small g) ]
+    | 2 -> [ ln "    fz_ask(q) ->"; ln "        if q %% 2 == 0:"; ln "            resume q"; ln "        else:"; ln "            (%s)" (small g) ]
     | _ -> [ ln "    fz_ask(q) -> resume %s" (small g) ] in
   match int g 8 with
   | 0 ->
@@ -1479,7 +1479,8 @@ let statement_lines lines =
   Array.iteri
     (fun i l ->
       let t = String.trim l in
-      if i >= first && i <= last && indent_of l >= 4 && t <> "" && t.[0] <> '(' && (not (ends_with ":" t)) && not (contains t "->") then
+      (* nor is the resume that ends a path of an arm: what came after it would end the arm in its place *)
+      if i >= first && i <= last && indent_of l >= 4 && t <> "" && t.[0] <> '(' && (not (ends_with ":" t)) && (not (contains t "->")) && not (is_prefix "resume" t) then
         r := (i, indent_of l) :: !r)
     lines;
   List.rev !r
