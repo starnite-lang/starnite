@@ -50,11 +50,12 @@ let run (f : func) : bool =
     | _ -> o in
   let changed = ref false in
   let table : (ty * op, operand) Hashtbl.t = Hashtbl.create 256 in
+  let ovf : (ty * op, int * int) Hashtbl.t = Hashtbl.create 64 in
   let end_mem : operand M.t array = Array.make f.nblocks M.empty in
   let operand_ty t = function V x -> get f.vty x | C _ -> t | F _ -> t | _ -> I64 in
-  let visit bid : (ty * op) list =
+  let visit bid : (ty * op) list * (ty * op) list =
     let b = f.blocks.(bid) in
-    let added = ref [] in
+    let added = ref [] and added_ovf = ref [] in
     let mem = ref (match b.preds with [ p ] when cfg.Cfg.num.(p) >= 0 && cfg.Cfg.num.(p) < cfg.Cfg.num.(bid) -> end_mem.(p) | _ -> M.empty) in
     let kill region = mem := M.filter (fun (a, o, t) _ -> not (may_alias (a, o, size_of t) region)) !mem in
     List.iter (fun p -> p.pargs <- List.map (fun (pr, o) -> (pr, res o)) p.pargs) b.phis;
@@ -81,18 +82,30 @@ let run (f : func) : bool =
         | Memcpy (d, _, sz) -> kill (d, 0, sz)
         | AtomicAdd (a, _) -> kill (a, 0, 4)
         | Call _ -> mem := M.filter (fun (a, _, _) _ -> (match a with A (s, _) -> not escaped.(s) | _ -> false)) !mem
+        | Ovf (k, signed, x, y) when i.dst >= 0 ->
+            (* the same checked arithmetic again: the same result and the same flag *)
+            let op = (match k with (OAdd | OMul) when compare x y > 0 -> Ovf (k, signed, y, x) | _ -> i.op) in
+            let key = (i.ty, op) in
+            (match Hashtbl.find_opt ovf key with
+             | Some (d, d2) when i.dst2 < 0 || d2 >= 0 ->
+                 sub.(i.dst) <- Some (V d);
+                 if i.dst2 >= 0 then sub.(i.dst2) <- Some (V d2);
+                 i.op <- Nop; changed := true
+             | Some _ -> ()
+             | None -> Hashtbl.add ovf key (i.dst, i.dst2); added_ovf := key :: !added_ovf)
         | Ovf _ | Mov _ | Nop -> ()) b.body;
     b.term <- map_term res b.term;
     end_mem.(bid) <- !mem;
-    !added in
+    (!added, !added_ovf) in
   let stack = ref [ `Enter 0 ] in
   while !stack <> [] do
     match !stack with
     | `Enter b :: rest ->
         let added = visit b in
         stack := List.fold_left (fun acc c -> `Enter c :: acc) (`Leave added :: rest) cfg.Cfg.children.(b)
-    | `Leave added :: rest ->
+    | `Leave (added, added_ovf) :: rest ->
         List.iter (fun k -> Hashtbl.remove table k) added;
+        List.iter (fun k -> Hashtbl.remove ovf k) added_ovf;
         stack := rest
     | [] -> ()
   done;
