@@ -295,12 +295,16 @@ let rec conv_ty tb (tps : string list) (self : ty option) (t : Syntax.ty) : ty =
       | Found (k, d) ->
           if List.length d.dparams <> List.length args then
             err "E0201" l "type %s takes %d type argument(s), found %d" n (List.length d.dparams) (List.length args);
-          let args = List.map (conv_ty tb tps self) args in
+          (* an argument of a resource type may be a state (section 6.4): a name that is no type,
+             or `A -> B` where a mut parameter says the call changes it *)
+          let args = if Hashtbl.mem resource_decls k then List.map (conv_state_arg tb tps self) args else List.map (conv_ty tb tps self) args in
           (match d.dbody with
            | DAlias a -> subst (List.combine d.dparams args) a
            | _ -> TNamed (k, args))
       | Private (m, x) -> err "E0101" l "type '%s' is private to module %s; mark it with * where it is defined" x m
       | Absent -> err "E0101" l "unknown type '%s'" n)
+  | TyPath ([ "->" ], _, l) ->
+      err "E0415" l "a change of state, `A -> B`, is written in the type of a mut parameter, as an argument of its resource type (section 6.4)"
   | TyPath (p, _, l) -> err "E0101" l "unknown type '%s'" (String.concat "." p)
   | TyAny (n, args, l) ->
       let k =
@@ -327,6 +331,19 @@ let rec conv_ty tb (tps : string list) (self : ty option) (t : Syntax.ty) : ty =
   | TyQual ("unique", _, l) ->
       err "E0611" l "'unique' is for the type of a parameter or of a result: uniqueness is a fact about a variable, not part of a type (section 6.2)"
   | TyQual (_, t, _) -> conv_ty tb tps self t   (* iso/frozen: milestone 6 *)
+
+and conv_state_arg tb tps self (t : Syntax.ty) : ty =
+  let is_upper n = n <> "" && n.[0] >= 'A' && n.[0] <= 'Z' in
+  let state (t : Syntax.ty) =
+    match t with
+    | TyPath ([ n ], [], _)
+      when is_upper n && n <> "Self" && not (List.mem n tps) && not (List.mem_assoc n tb.tenv)
+           && not (List.mem_assoc n prim_names) && find_decl tb n = Absent ->
+        TNamed ("'" ^ n, [])
+    | t -> conv_ty tb tps self t in
+  match t with
+  | TyPath ([ "->" ], [ a; b ], _) -> TNamed (state_arrow, [ state a; state b ])
+  | t -> state t
 
 and conv_effects tb tps self es =
   List.fold_left
@@ -488,7 +505,30 @@ and derive_in tb ~bounds trait self =
       | TTuple ts -> if List.for_all has ts then Some RDerived else None
       | _ -> None)
   | "Copy" -> None
+  (* a resource with no abandon written has the derived one (section 6.3), which the pass that
+     follows resources writes out *)
+  | "Abandon" -> if holds_resource tb.rdecls self then Some RDerived else None
   | _ -> None
+
+(* whether a value of the type is, or holds, a resource (section 6.1) *)
+and holds_resource (decls : (string, tdecl) Hashtbl.t) (t : ty) : bool =
+  let seen = Hashtbl.create 8 in
+  let rec go t =
+    match repr t with
+    | TNamed (n, _) when is_state_name n || is_marker_name n -> false
+    | TNamed (n, args) ->
+        Hashtbl.mem resource_decls n || List.exists go args
+        || (if Hashtbl.mem seen n then false
+            else begin
+              Hashtbl.replace seen n ();
+              match Hashtbl.find_opt decls n with
+              | Some { dbody = DAlias a; _ } -> go a
+              | _ -> false
+            end)
+    | TArray t -> go t
+    | TTuple ts -> List.exists go ts
+    | _ -> false in
+  go t
 
 (* The global function implementing [meth] of [trait] for [self]. *)
 let rec impl_method (tb : tables) ?(bounds = []) trait targs meth self = impl_method_in (rtab_of tb) ~bounds trait targs meth self
@@ -1089,6 +1129,35 @@ let loop_moves c before =
         err "E0302" l "this 'take' is inside a loop, so the next pass would use the moved value")
     c.moved
 let lambda_counter = ref 0
+
+(* Whether abandoning a value of the type performs io: an abandon written for it, or for a
+   resource inside it, that does (section 6.3). *)
+let abandon_io tb (t : ty) : bool =
+  let seen = Hashtbl.create 8 in
+  let rec go t =
+    match repr t with
+    | TNamed (n, _) when is_state_name n || is_marker_name n -> false
+    | TNamed (n, args) ->
+        List.exists go args
+        || (if Hashtbl.mem seen n then false
+            else begin
+              Hashtbl.replace seen n ();
+              List.exists
+                (fun (im : impl_info) ->
+                  im.itrait_ = "Abandon"
+                  && (match repr im.ifor_ with TNamed (m, _) -> m = n | _ -> false)
+                  && List.exists (fun (_, f) -> match Hashtbl.find_opt tb.fns f with Some sg -> sg.seff.io | None -> false) im.imethods_)
+                tb.impls
+              || (match Hashtbl.find_opt tb.decls n with
+                  | Some { dbody = DStruct fs; _ } -> List.exists (fun f -> go f.fty) fs
+                  | Some { dbody = DData vs; _ } -> List.exists (fun (v : variant_info) -> List.exists (fun f -> go f.fty) v.vfields) vs
+                  | Some { dbody = DAlias a; _ } -> go a
+                  | _ -> false)
+            end)
+    | TArray t -> go t
+    | TTuple ts -> List.exists go ts
+    | _ -> false in
+  go (zonk t)
 
 let rec infer c (e : Syntax.expr) : texpr = check_or_infer c e None
 
@@ -3123,7 +3192,7 @@ and check_block c (b : Syntax.block) (want : ty option) l : texpr =
     | [ s ] when want <> None -> (
         match s.s with
         | Expr e -> (List.rev acc, (match want with Some t -> check c e t | None -> infer c e))
-        | If _ | Match _ -> (List.rev acc, check_stmt_expr c s want)
+        | If _ | Match _ | With _ -> (List.rev acc, check_stmt_expr c s want)
         | _ ->
             let ts = check_stmt c s in
             let v = match ts.st with SReturn _ | SBreak | SContinue | SLend _ -> mk (XLit LUnit) TNever s.sloc | SExpr { ty = TNever; _ } -> mk (XLit LUnit) TNever s.sloc | _ -> unit_e s.sloc in
@@ -3223,6 +3292,22 @@ and check_stmt_expr c (s : Syntax.stmt) (want : ty option) : texpr =
         (List.map (fun (a : Syntax.arm) -> a.arm_loc) arms);
       let ty = match want with Some t -> t | None -> TUnit in
       mk (XMatch (ts, tarms)) ty l
+  | With (n, init, body) ->
+      (* with name = e: block (section 6.5). The name is a variable of a block that holds the
+         whole statement; the pass that follows resources (resource.ml) finds it by that variable
+         and writes the abandon on each way out. *)
+      if c.yields <> None then
+        err "E0330" l "with is not available in a function declared -> yield yet: the resource would have to be abandoned when the iterator is let go part way";
+      push_frame c ();
+      let ti = infer c init in
+      let v = new_var n ti.ty true VLocal in
+      bind c v l;
+      Hashtbl.replace with_vars v.vid ();
+      let tb = check_block c body want l in
+      pop_frame c;
+      (* what the abandon of the resource does is done here, on a way out *)
+      if abandon_io c.tb ti.ty then c.io <- true;
+      mk (XBlock ([ { st = SVar (v, ti); sl = l } ], tb)) tb.ty l
   | _ -> assert false
 
 and check_stmt c (s : Syntax.stmt) : tstmt =
@@ -3279,7 +3364,7 @@ and check_stmt c (s : Syntax.stmt) : tstmt =
       let call = { d = Call ({ d = Name "core!assert_snapshot_text"; loc = l }, [ { aname = None; amode = None; aexpr = shown; aloc = l } ]); loc = l } in
       mks (SExpr (infer c call))
   | Expr e -> mks (SExpr (infer c e))
-  | If _ | Match _ -> mks (SExpr (check_stmt_expr c s None))
+  | If _ | Match _ | With _ -> mks (SExpr (check_stmt_expr c s None))
   | For (true, _, _, _, _) -> err "E0700" l "par for arrives in milestone 6"
   | For (false, p, m, it, body) ->
       if m = MMut && not (mutable_place c it) then err "E0303" it.loc "'for x in mut xs' needs a mutable place";
@@ -3679,7 +3764,7 @@ let declare_type_names tb modname (items : item list) =
           let k = gkey tb modname td.tname in
           if Hashtbl.mem tb.decls k || List.mem_assoc td.tname prim_names then
             err "E0101" td.tloc "type '%s' is already defined" td.tname;
-          if td.tresource then err "E0400" td.tloc "resource types arrive in milestone 4";
+          if td.tresource then Hashtbl.replace resource_decls k ();
           check_distinct_generics td.tgenerics;
           Hashtbl.replace tb.decls k
             { dname = k; dparams = List.map (fun g -> g.gname) td.tgenerics; dbody = DStruct [];
@@ -3723,6 +3808,8 @@ let declare_type_bodies tb modname (items : item list) =
                        { vname_ = v.vname; vfields = conv_fields fs; vnamed = List.for_all (fun f -> f.fdname <> None) fs; vindex = i })
                      vs)
             | BAlias t -> DAlias (conv_ty tb ps None t)
+            (* a resource with nothing in it: a token that has only its states *)
+            | BNone when td.tresource -> DStruct []
             | BNone when modname = "core" -> DBuiltin
             | BNone -> err "E0100" td.tloc "type '%s' needs a definition" td.tname
           in
@@ -4407,8 +4494,14 @@ let derive_shows tb (mods : (string * Syntax.file) list) : (string * Syntax.file
       (m, { f with items = f.items @ more }))
     mods
 
+(* What is done to a program once it has been checked, before a backend sees it: the pass that
+   follows resources through each function (resource.ml), which comes after this module. *)
+let after_check : (tables -> tprog -> tprog) ref = ref (fun _ p -> p)
+
 let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) list) (user : Syntax.file) : tprog =
   let tb = new_tables () in
+  Hashtbl.reset resource_decls;
+  Hashtbl.reset with_vars;
   default_modules := [];
   const_in_progress := [];
   let entry = module_name user.path in
@@ -4485,7 +4578,7 @@ let check_program (prelude : Syntax.file) (imported : (string * Syntax.file) lis
        if sg.sparams <> [] then err "E0203" sg.sloc "main takes no parameters";
        (match repr sg.sret with TUnit -> () | _ -> err "E0201" sg.sloc "main returns Unit")
    | None -> ());
-  { decls = tb.decls; fns; fn_order = order; traits = tb.traits; impls = tb.impls; tests; main; lambdas = tb.lambdas }
+  !after_check tb { decls = tb.decls; fns; fn_order = order; traits = tb.traits; impls = tb.impls; tests; main; lambdas = tb.lambdas }
 
 (* Rejection tests (section 20.2): the body must fail to compile with the given code. *)
 let rejection_tests (user : Syntax.file) = List.filter_map (function ITest t when t.tsrejects <> None -> Some t | _ -> None) user.items

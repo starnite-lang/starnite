@@ -33,6 +33,27 @@ and eff = { errs : ty list; io : bool; poly : bool }
 
 and tvar = Unbound of int | Link of ty
 
+(* ---------- names that are not written by programs ----------
+
+   A state of a resource (section 6.4) is a type named with a quote before it, 'Open, and the
+   change of one, `A -> B` in the type of a mut parameter, is '->[A, B]. They say nothing of how a
+   value is laid out: once the resources of a function have been followed through it
+   (resource.ml) every one of them is written Unit, so a resource has one type in the backends
+   whatever state it is in.
+
+   An effect that a program declares (section 7.3) stands in an effect list as a type named with
+   an exclamation mark, !Log, so that it is collected, passed on and checked with the errors;
+   it is taken out of every list when checking is done. An I/O sub-effect (section 7.5) is one
+   too, !io.fs.
+
+   The value an operation's arm gives its handle when it does not resume is carried as an error of
+   a type made for that handle, named HandleAbort@place. *)
+let is_state_name n = n <> "" && n.[0] = '\''
+let state_arrow = "'->"
+let is_marker_name n = n <> "" && n.[0] = '!'
+let abort_prefix = "HandleAbort@"
+let is_abort_name n = String.length n > String.length abort_prefix && String.sub n 0 (String.length abort_prefix) = abort_prefix
+
 let no_eff = { errs = []; io = false; poly = false }
 let poly_eff = { errs = []; io = false; poly = true }
 
@@ -103,6 +124,9 @@ let rec show_ty t =
       | TErr (_ :: _ as es) ->
           "Iter[" ^ show_ty t ^ "] ! " ^ String.concat " | " (List.map (fun e -> match repr e with TNamed ("#io", []) -> "io" | _ -> show_ty e) es)
       | _ -> "Iter[" ^ show_ty t ^ "]")
+  | TNamed (n, [ a; b ]) when n = state_arrow -> show_ty a ^ " -> " ^ show_ty b
+  | TNamed (n, []) when is_state_name n || is_marker_name n -> String.sub n 1 (String.length n - 1)
+  | TNamed (n, ts) when is_marker_name n -> String.sub n 1 (String.length n - 1) ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"
   | TNamed (n, []) -> n
   | TNamed (n, ts) -> n ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"
   | TFn f ->
@@ -218,6 +242,10 @@ let rec unify a b =
     | TTuple xs, TTuple ys ->
         if List.length xs <> List.length ys then raise Mismatch;
         List.iter2 unify xs ys
+    (* the state of a resource changes as the function runs, which a variable's one type cannot
+       say: types that differ only in a state unify, and the states are checked where the
+       resources are followed (resource.ml) *)
+    | TNamed (n, _), TNamed (m, _) when is_state_name n && is_state_name m -> ()
     | TNamed (n, xs), TNamed (m, ys) | TAny (n, xs), TAny (m, ys) ->
         if n <> m || List.length xs <> List.length ys then raise Mismatch;
         List.iter2 unify xs ys
@@ -357,6 +385,13 @@ and ts =
 and place = { root : var; via : texpr option; path : proj list; pty : ty }
 
 and proj = PField of int * string | PTupleIx of int | PIndex of texpr
+
+(* ---------- resources (section 6.3) ---------- *)
+
+(* the types declared `resource type`, by the key of their declaration *)
+let resource_decls : (string, unit) Hashtbl.t = Hashtbl.create 8
+(* the variables that a `with` binds: each is abandoned on any way out of its block *)
+let with_vars : (int, unit) Hashtbl.t = Hashtbl.create 8
 
 (* ---------- declarations ---------- *)
 

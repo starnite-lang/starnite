@@ -39,7 +39,13 @@ let expect_kw st k = if is_kw st k then advance st else unexpected st (Printf.sp
 let accept_op st o = if is_op st o then (advance st; true) else false
 let accept_kw st k = if is_kw st k then (advance st; true) else false
 
+(* the expression just read ended with an indented block (the arms of a handle), which ends its
+   own line: the statement it is part of has no newline left to end it *)
+let after_block = ref false
+
 let expect_newline st =
+  if !after_block then after_block := false
+  else
   match peek st with
   | NEWLINE -> advance st
   | EOF | DEDENT -> ()
@@ -139,8 +145,11 @@ and parse_targs_opt st =
   end else []
 
 and parse_targ st =
-  (* typestate arguments (IDENT -> IDENT) arrive with milestone 4 *)
-  parse_type st
+  (* `A -> B` in the type of a mut parameter: the call takes the resource from state A to state B
+     (section 6.4). It is kept as a path named "->" with the two states for arguments. *)
+  let l = loc st in
+  let t = parse_type st in
+  if is_op st "->" then (advance st; TyPath ([ "->" ], [ t; parse_type st ], l)) else t
 
 and parse_effects ?(in_type = false) st =
   (* in a function type inside a parameter list, "! pure, x: Int" ends the effects
@@ -233,6 +242,9 @@ let allow_bodiless = ref false
 let light_params = ref false
 
 let fragment_parser : (loc -> string -> expr) ref = ref (fun _ _ -> assert false)
+(* the statements, which come after the expressions and which the arms of a handle are made of *)
+let block_parser : (st -> block) ref = ref (fun _ -> assert false)
+let is_indent_ref : (st -> bool) ref = ref (fun _ -> false)
 
 let rec parse_expr st = nest st (fun () -> parse_expr_ st)
 
@@ -331,6 +343,35 @@ and parse_unary st =
   match peek st with
   | OP "-" -> advance st; mk (Unop ("-", nest st (fun () -> parse_unary st))) l
   | KW ("iso" | "spawn" | "try" as k) -> advance st; mk (Unop (k, nest st (fun () -> parse_unary st))) l
+  | KW "handle" ->
+      (* handle e by h, or handle e: and an arm `op(params) -> block` for each operation (section 7.3) *)
+      advance st;
+      let e = nest st (fun () -> parse_expr st) in
+      if is_ident st "by" then (advance st; mk (Handle (e, HBy (nest st (fun () -> parse_expr st)))) l)
+      else begin
+        expect_op st ":";
+        (match peek st with NEWLINE -> advance st | _ -> unexpected st "the arms of the handle, each on a line of its own");
+        if not (!is_indent_ref st) then unexpected st "indented arms: op(params) -> block";
+        advance st;
+        let rec arms acc =
+          match peek st with
+          | DEDENT -> advance st; List.rev acc
+          | NEWLINE -> advance st; arms acc
+          | EOF -> List.rev acc
+          | _ ->
+              let al = loc st in
+              let name = member_name st in
+              expect_op st "(";
+              let ps = comma_list st ")" (parse_param ~lambda:true) in
+              expect_op st ")";
+              expect_op st "->";
+              let b = !block_parser st in
+              arms ({ hop = name; hparams = ps; hbody = b; hloc = al } :: acc) in
+        let hs = arms [] in
+        if hs = [] then raise (Error ("E0100", l, "a handle has an arm for each operation of its effect"));
+        after_block := true;
+        mk (Handle (e, HArms hs)) l
+      end
   | _ -> parse_postfix st
 
 and parse_postfix st =
@@ -647,6 +688,15 @@ and parse_stmt st : stmt =
       mks (While (c, parse_block st))
   | KW "fn" when (match peek_at st 1 with IDENT _ -> true | _ -> false) ->
       mks (LocalFn (parse_fn_def st []))
+  | KW "with" ->
+      (* with name = e: block. The resource is the block's, and is abandoned on any way out of
+         it that has not consumed it (section 6.5) *)
+      advance st;
+      let n = ident st in
+      expect_op st "=";
+      let e = parse_expr st in
+      expect_op st ":";
+      mks (With (n, e, parse_block st))
   | _ ->
       let s = parse_simple st in
       expect_newline st;
@@ -814,6 +864,8 @@ and parse_fn_def st mods =
   expect_op st ":";
   { sg with fbody = Some (parse_block st) } end
 
+let () = block_parser := parse_block; is_indent_ref := is_indent
+
 let fn_mods = [ "inplace"; "total"; "noalloc"; "strict"; "trusted" ]
 
 (* items that the one just read stands for besides itself, as `A: T, U` is two impls *)
@@ -948,11 +1000,62 @@ let parse_item st : item =
         end else ([], None) in
       expect_op st ":";
       ITest { tsname = name; tsrejects = rej; tsparams = params; tswhere = cond; tsbody = parse_block st; tsloc = l }
+  | KW "effect" ->
+      (* effect Name: then the signature of each operation (section 7.3) *)
+      advance st;
+      let n = ident st in
+      let ex = accept_op st "*" in
+      let gens = parse_generics st in
+      expect_op st ":";
+      expect_newline st;
+      if not (is_indent st) then unexpected st "indented operations: fn name(params) -> Type";
+      advance st;
+      let rec go acc =
+        match peek st with
+        | DEDENT -> advance st; List.rev acc
+        | NEWLINE -> advance st; go acc
+        | _ ->
+            let sg = parse_fn_sig st [] in
+            expect_newline st;
+            go (sg :: acc)
+      in
+      IEffect { trname = n; trexport = ex; trgenerics = gens; trmethods = go []; trloc = l }
+  | KW "extern" ->
+      (* extern "C" from "lib": then the signature of each function, `= extern "symbol"` after one
+         whose C name is not its own (section 18.1) *)
+      advance st;
+      let abi = match peek st with STR s -> advance st; s | _ -> unexpected st "the calling convention, \"C\"" in
+      if not (is_ident st "from") then unexpected st "'from' and the name of the library";
+      advance st;
+      let lib = match peek st with STR s -> advance st; s | _ -> unexpected st "the name of the library, as in \"c\"" in
+      expect_op st ":";
+      expect_newline st;
+      if not (is_indent st) then unexpected st "indented signatures of the library's functions";
+      advance st;
+      let rec go acc =
+        match peek st with
+        | DEDENT -> advance st; List.rev acc
+        | NEWLINE -> advance st; go acc
+        | _ ->
+            let rec mods acc = match peek st with IDENT m when List.mem m fn_mods && (match peek_at st 1 with KW "fn" -> true | _ -> false) -> advance st; mods (m :: acc) | _ -> List.rev acc in
+            let ms = mods [] in
+            let sg = parse_fn_sig st ms in
+            let sym =
+              if accept_op st "=" then begin
+                expect_kw st "extern";
+                match peek st with STR s -> advance st; Some s | _ -> unexpected st "the C name of the function"
+              end else None in
+            expect_newline st;
+            go ((sg, sym) :: acc)
+      in
+      IExtern { xabi = abi; xlib = lib; xfns = go []; xloc = l }
   | KW "trait" ->
       advance st;
       let n = ident st in
       let ex = accept_op st "*" in
       let gens = parse_generics st in
+      (* a trait with no methods, which only marks the types it is implemented for *)
+      if not (is_op st ":") then (expect_newline st; ITrait { trname = n; trexport = ex; trgenerics = gens; trmethods = []; trloc = l }) else begin
       expect_op st ":";
       expect_newline st;
       if not (is_indent st) then unexpected st "indented trait methods";
@@ -966,7 +1069,7 @@ let parse_item st : item =
             let sg = if accept_op st ":" then { sg with fbody = Some (parse_block st) } else (expect_newline st; sg) in
             go (sg :: acc)
       in
-      ITrait { trname = n; trexport = ex; trgenerics = gens; trmethods = go []; trloc = l }
+      ITrait { trname = n; trexport = ex; trgenerics = gens; trmethods = go []; trloc = l } end
   | KW "impl" ->
       advance st;
       let gens = parse_generics st in
@@ -1129,6 +1232,7 @@ let parse_item st : item =
 
 let parse_tokens file toks =
   depth := 0;
+  after_block := false;
   let st = { toks; pos = 0; file } in
   let rec go acc =
     match peek st with

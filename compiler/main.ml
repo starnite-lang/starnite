@@ -32,6 +32,9 @@ options:
 
 let json = ref false
 
+(* what follows the checking of a program: resources, states and `with` (resource.ml) *)
+let () = Typecheck.after_check := Resource.check
+
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 
 let source_line file line =

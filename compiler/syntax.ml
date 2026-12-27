@@ -60,8 +60,14 @@ and expr_d =
   | Range of expr * expr
   | Elvis of expr * expr                         (* a ?: b: what an option holds, or b *)
   | BlockE of block                              (* the block of a try statement *)
+  | Handle of expr * handler                     (* handle e by h, or handle e: with an arm for each operation (section 7.3) *)
 
 and fpart = FLit of string | FExpr of expr
+
+and handler = HBy of expr | HArms of harm list
+
+(* op(params) -> block: what the operation does where the handled expression performs it *)
+and harm = { hop : string; hparams : param list; hbody : block; hloc : loc }
 
 and arg = { aname : string option; amode : mode option; aexpr : expr; aloc : loc }
 
@@ -113,6 +119,7 @@ and stmt_d =
   | For of bool * pattern * mode * expr * block   (* par?, pattern, mode, iterable *)
   | While of expr * block
   | LocalFn of fn_def
+  | With of string * expr * block                 (* with name = e: block (section 6.5) *)
 
 and block = stmt list
 
@@ -193,6 +200,10 @@ type test_def = {
   tsloc : loc;
 }
 
+(* extern "C" from "lib": the functions of a foreign library, each with the C symbol it names
+   when that is not its own name (section 18.1) *)
+type extern_def = { xabi : string; xlib : string; xfns : (fn_def * string option) list; xloc : loc }
+
 type item =
   | IFn of fn_def
   | IType of type_def
@@ -201,5 +212,7 @@ type item =
   | IConst of string * bool * ty option * expr * loc
   | ITest of test_def
   | IImport of string list * string option * loc
+  | IEffect of trait_def                         (* effect Name: the signatures of its operations (section 7.3) *)
+  | IExtern of extern_def
 
 type file = { items : item list; path : string }

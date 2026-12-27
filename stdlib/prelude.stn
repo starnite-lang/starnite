@@ -1323,3 +1323,13 @@ fn shuffle*[T](mut r: Rng, mut xs: Array[T]):
         xs[i] = xs[j]
         xs[j] = t
         i -= 1
+
+# ---- resources (section 6.3) ----
+# What is done to a resource that a `with` block is left holding (section 6.3). A resource type
+# that writes none has the derived one: each field that is a resource is abandoned, the last
+# declared first, and the rest is dropped. An impl that performs no io says `! pure`.
+trait Abandon*:
+    fn abandon(take self: Self) ! io
+# A state of a resource in which it has no safe cleanup: `impl NoAbandon for Txn[Committing]`.
+# No way out of a block may find a resource in such a state.
+trait NoAbandon*
