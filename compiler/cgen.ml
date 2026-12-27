@@ -6338,7 +6338,7 @@ and extern_call fc (e : texpr) lib sym (targs : targ list) : r =
     | None ->
         if not (Hashtbl.mem extern_protos "#sym") then begin
           Hashtbl.replace extern_protos "#sym" "";
-          pr st.protos "#define STN_XSTR2(x) #x\n#define STN_XSTR(x) STN_XSTR2(x)\n#define STN_SYM(s) __asm__(STN_XSTR(__USER_LABEL_PREFIX__) s)\n"
+          pr st.protos "#define STN_XSTR2(x) #x\n#define STN_XSTR(x) STN_XSTR2(x)\n#define STN_SYM(s) __asm__(STN_XSTR(__USER_LABEL_PREFIX__) s)\n#include <stdbool.h>\n"
         end;
         let a = Printf.sprintf "stn_x%d_%s" (Hashtbl.length extern_protos) sym in
         Hashtbl.replace extern_protos key a;

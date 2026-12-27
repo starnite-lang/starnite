@@ -234,6 +234,9 @@ let rec ty_equal_eff a b =
        | _ -> List.length xs = List.length ys && List.for_all2 ty_equal_eff xs ys)
   | x, y -> ty_equal x y
 
+(* how many function types the types being unified are inside *)
+let in_fn_type = ref 0
+
 let rec unify a b =
   let a = repr a and b = repr b in
   if a == b then ()
@@ -251,14 +254,22 @@ let rec unify a b =
     (* the state of a resource changes as the function runs, which a variable's one type cannot
        say: types that differ only in a state unify, and the states are checked where the
        resources are followed (resource.ml) *)
-    | TNamed (n, _), TNamed (m, _) when is_state_name n && is_state_name m -> ()
+    | TNamed (n, xs), TNamed (m, ys) when is_state_name n && is_state_name m ->
+        (* inside the type of a function nothing runs: there the states say what the function
+           takes and gives, and they must be the same *)
+        if !in_fn_type > 0 then begin
+          if n <> m || List.length xs <> List.length ys then raise Mismatch;
+          List.iter2 unify xs ys
+        end
     | TNamed (n, xs), TNamed (m, ys) | TAny (n, xs), TAny (m, ys) ->
         if n <> m || List.length xs <> List.length ys then raise Mismatch;
         List.iter2 unify xs ys
     | TFn f, TFn g ->
         if List.length f.fps <> List.length g.fps then raise Mismatch;
-        List.iter2 (fun (m, x) (n, y) -> if m <> n then raise Mismatch; unify x y) f.fps g.fps;
-        unify f.fret g.fret
+        incr in_fn_type;
+        Fun.protect ~finally:(fun () -> decr in_fn_type) (fun () ->
+            List.iter2 (fun (m, x) (n, y) -> if m <> n then raise Mismatch; unify x y) f.fps g.fps;
+            unify f.fret g.fret)
     | TParam x, TParam y -> if x <> y then raise Mismatch
     | TErr xs, TErr ys ->
         if List.length xs <> List.length ys then raise Mismatch;

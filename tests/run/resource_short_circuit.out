@@ -1,0 +1,6 @@
+make 1
+abandon 1
+make 2
+kept
+abandon 2
+exit 0

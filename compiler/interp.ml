@@ -1200,7 +1200,11 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
   | _ when String.length name > 7 && String.sub name 0 7 = "extern@" ->
       let rest = String.sub name 7 (String.length name - 7) in
       let i = String.index rest '@' in
-      extern_emul env (String.sub rest (i + 1) (String.length rest - i - 1)) vals loc
+      let v, vals' = extern_emul env (String.sub rest (i + 1) (String.length rest - i - 1)) vals loc in
+      (* as the declaration has what C returned *)
+      ((match tys, v with
+        | [ t ], VInt n when repr (tsub env t) = TBool -> VBool (n <> 0L)
+        | _ -> v), vals')
   | "to_cstr@Str", [ VStr s ] ->
       if String.contains s '\000' then trap "C string" loc "text with a NUL character in it cannot be passed to C as a string";
       pure (VStruct [| VStr (s ^ "\000") |])

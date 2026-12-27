@@ -1635,6 +1635,8 @@ and infer_name c l n exp : texpr =
 (* a function that performs a declared effect is handed its handlers where it is called
    (section 7.4): a value of it would have nowhere to take them from *)
 and no_effect_value c l n (sg : fsig) =
+  if c.tb.final_pass && not c.trusted && (mentions_ptr sg.sret || List.exists (fun (_, _, t, _) -> mentions_ptr t) sg.sparams) then
+    err "E0903" l "'%s' takes or gives a Ptr, and a pointer is used only in trusted code: it cannot be made a function value here (section 18.3)" n;
   if c.tb.final_pass && List.exists (fun t -> match repr t with TNamed (m, _) -> is_marker_name m | _ -> false) sg.seff.errs then
     err "E0503" l "'%s' performs an effect, whose handler it is handed where it is called, so it cannot be used as a function value; wrap it, as in fn(...): %s(...)" n n
 
@@ -2403,7 +2405,7 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       match args with
       | { aexpr = { d = Lit (LStr lib); _ }; _ } :: { aexpr = { d = Lit (LStr sym); _ }; _ } :: rest ->
           let targs = List.map (fun (a : Syntax.arg) -> { amode = (match a.amode with Some m -> m | None -> MBorrow); a = infer c a.aexpr }) rest in
-          { (mk (XCall (CBuiltin ("extern@" ^ lib ^ "@" ^ sym, []), targs, [])) c.ret l) with ty = c.ret }
+          { (mk (XCall (CBuiltin ("extern@" ^ lib ^ "@" ^ sym, [ c.ret ]), targs, [])) c.ret l) with ty = c.ret }
       | _ -> err "E0100" l "internal: a foreign call outside a foreign declaration")
   | Name "$abort" -> (
       match !abort_site, args with
@@ -2507,6 +2509,8 @@ and infer_call c l (f : Syntax.expr) (args : Syntax.arg list) exp : texpr =
       let tf = infer c f in
       (match repr tf.ty with
        | TFn ft ->
+           if c.tb.final_pass && not c.trusted && mentions_ptr (zonk tf.ty) then
+             err "E0903" l "this function value takes or gives a Ptr, and a pointer is used only in trusted code (section 18.3)";
            let ps = List.mapi (fun i (m, t) -> (m, Printf.sprintf "arg%d" i, t, None)) ft.fps in
            let targs, _ = check_args c l ~tenv:[] ~receiver:None ps args in
            let convs = add_eff c l { ft.feff with poly = false } in
@@ -2590,7 +2594,15 @@ and infer_handle c l (body : Syntax.expr) (how : Syntax.handler) exp : texpr =
         Hashtbl.replace tb.decls an
           { dname = an; dparams = [ "T" ]; dbody = DStruct [ { fname_ = "value"; fty = TParam "T" } ]; dexport = false; dopen = false; dloc = l; dmodule = tb.cur };
       let abort_ty = TNamed (an, [ rty ]) in
-      let is_mine e = match repr e with TNamed (n, _) -> n = an | _ -> false in
+      (* and the type that carries a failure of an arm to the handle, past every try on the way:
+         the failure belongs to the function the handle is written in, not to the code that
+         performed the operation *)
+      let rn = an ^ "_failed" in
+      if not (Hashtbl.mem tb.decls rn) then
+        Hashtbl.replace tb.decls rn
+          { dname = rn; dparams = [ "E" ]; dbody = DStruct [ { fname_ = "error"; fty = TParam "E" } ]; dexport = false; dopen = false; dloc = l; dmodule = tb.cur };
+      let raised = ref [] in
+      let is_mine e = match repr e with TNamed (n, _) -> n = an || n = rn | _ -> false in
       let fns =
         List.map (fun (ek, op, ps, ret) ->
             let arm = List.find (fun (a : harm) -> a.hop = op) arms in
@@ -2616,7 +2628,21 @@ and infer_handle c l (body : Syntax.expr) (how : Syntax.handler) exp : texpr =
             pop_frame c;
             c.obligations <- c'.obligations;
             c.unsolved <- c'.unsolved;
-            let fty = { fps = List.map (fun (m, _, t) -> (m, t)) ps; fret = ret; feff = { errs = c'.errs; io = c'.io; poly = false } } in
+            let inner, real = List.partition is_internal_err (List.concat_map (fun e -> match repr e with TErr ts -> ts | _ -> [ e ]) (List.map zonk c'.errs)) in
+            let tbody, errs =
+              if real = [] then (tbody, inner)
+              else begin
+                let et = TErr real in
+                let rt = TNamed ("Result", [ ret; et ]) and raised_ty = TNamed (rn, [ et ]) in
+                if not (List.exists (fun r -> ty_equal r raised_ty) !raised) then raised := !raised @ [ raised_ty ];
+                let v = new_var "$value" ret false VLocal and ev = new_var "$raised" et false VLocal in
+                (mk (XMatch (mk (XTry tbody) rt arm.hloc,
+                             [ { pat = TPVariant ("Result", [ ret; et ], 0, [ TPVar v ]); guard = None; body = mk (XVar v) ret arm.hloc };
+                               { pat = TPVariant ("Result", [ ret; et ], 1, [ TPVar ev ]); guard = None;
+                                 body = { (mk (XFail (mk (XStruct (rn, [ et ], [ mk (XVar ev) et arm.hloc ])) raised_ty arm.hloc)) TNever arm.hloc) with ty = ret } } ])) ret arm.hloc,
+                 inner @ [ raised_ty ])
+              end in
+            let fty = { fps = List.map (fun (m, _, t) -> (m, t)) ps; fret = ret; feff = { errs; io = c'.io; poly = false } } in
             incr lambda_counter;
             let lam = { lparams = params; lbody = tbody; lcaps = lr.caps; lfn = fty; lname = Printf.sprintf "handle_%s_%d" op !lambda_counter } in
             List.iter (fun (v : var) -> if v.vkind = VParam MMut then err "E0320" arm.hloc "an arm cannot capture the mut parameter '%s' of the function around it" v.vname) lr.caps;
@@ -2629,7 +2655,9 @@ and infer_handle c l (body : Syntax.expr) (how : Syntax.handler) exp : texpr =
           bind c v l;
           Hashtbl.replace c.closure_caps v.vid lam.lcaps;
           { st = SLocalFn (v, lam); sl = l }) fns in
-      let aborts = List.exists (fun (_, (lam : lambda)) -> List.exists is_mine lam.lfn.feff.errs) fns in
+      let aborts = List.exists (fun (_, (lam : lambda)) -> List.exists (fun e -> match repr e with TNamed (n, _) -> n = an | _ -> false) lam.lfn.feff.errs) fns in
+      (* what an arm fails with, the function of the handle fails with, here *)
+      List.iter (fun r -> match repr r with TNamed (_, [ et ]) -> ignore (propagate c l [ et ]) | _ -> ()) !raised;
       (* what the body can fail with, apart from what an arm hands this handle, which goes no further *)
       let before = c.errs in
       c.errs <- [];
@@ -2654,15 +2682,20 @@ and infer_handle c l (body : Syntax.expr) (how : Syntax.handler) exp : texpr =
       if c.tb.final_pass && leaks (zonk tbody.ty) then
         err "E0503" l "the value of this handle is a function that performs '%s' for an arm of the handle that does not resume: it cannot be called once the handle is over" k;
       let result =
-        if not aborts then tbody
+        if not aborts && !raised = [] then tbody
         else begin
           let et = TErr [ abort_ty ] in
           let rt = TNamed ("Result", [ rty; et ]) in
           let v = new_var "$value" rty false VLocal and a = new_var "$handed" rty false VLocal and ev = new_var "$failure" et false VLocal in
           mk (XMatch (mk (XTry tbody) rt l,
-                      [ { pat = TPVariant ("Result", [ rty; et ], 0, [ TPVar v ]); guard = None; body = mk (XVar v) rty l };
-                        { pat = TPVariant ("Result", [ rty; et ], 1, [ TPErrType (abort_ty, TPStruct (an, [ rty ], [ TPVar a ])) ]); guard = None; body = mk (XVar a) rty l };
-                        { pat = TPVariant ("Result", [ rty; et ], 1, [ TPVar ev ]); guard = None;
+                      [ { pat = TPVariant ("Result", [ rty; et ], 0, [ TPVar v ]); guard = None; body = mk (XVar v) rty l } ]
+                      @ (if aborts then [ { pat = TPVariant ("Result", [ rty; et ], 1, [ TPErrType (abort_ty, TPStruct (an, [ rty ], [ TPVar a ])) ]); guard = None; body = mk (XVar a) rty l } ] else [])
+                      @ List.map (fun r ->
+                          let it = match repr r with TNamed (_, [ it ]) -> it | _ -> TErr [] in
+                          let iv = new_var "$failure" it false VLocal in
+                          { pat = TPVariant ("Result", [ rty; et ], 1, [ TPErrType (r, TPStruct (rn, [ it ], [ TPVar iv ])) ]); guard = None;
+                            body = { (mk (XFail (mk (XVar iv) it l)) TNever l) with ty = rty } }) !raised
+                      @ [ { pat = TPVariant ("Result", [ rty; et ], 1, [ TPVar ev ]); guard = None;
                           body =
                             (if others = [] && not handed_any then
                                (* nothing else can reach here *)
@@ -3208,7 +3241,11 @@ and place_of_raw ?(map_top = false) c (top : Syntax.expr) : place =
                 let s = List.combine d.dparams args in
                 let rec find i = function
                   | [] -> err "E0201" e.loc "%s has no field '%s'" (show_ty p.pty) f
-                  | fi :: rest -> if fi.fname_ = f then { p with path = p.path @ [ PField (i, f) ]; pty = subst s fi.fty } else find (i + 1) rest
+                  | fi :: rest ->
+                      if fi.fname_ = f then begin
+                        if (tn = "Ptr" || tn = "CStr") && c.tb.cur <> "core" then err "E0903" e.loc "the parts of a %s are not for a program to read or change" tn;
+                        { p with path = p.path @ [ PField (i, f) ]; pty = subst s fi.fty }
+                      end else find (i + 1) rest
                 in
                 find 0 fs
             | _ -> err "E0103" e.loc "fields of a data type cannot be assigned; build a new value")
@@ -3504,6 +3541,7 @@ and check_pat c (p : Syntax.pattern) (t : ty) (refutable : bool) : tpat =
                 | _ -> err "E0201" l "pattern %s does not match %s" name (show_ty t)
               in
               let s = List.combine dparams targs in
+              if (k = "Ptr" || k = "CStr") && c.tb.cur <> "core" then err "E0903" l "the parts of a %s are not for a program to read or change" k;
               if List.length args <> List.length fs then err "E0203" l "struct %s has %d field(s)" name (List.length fs);
               TPStruct (k, targs, List.map2 (fun p fi -> check_pat c p (subst s fi.fty) refutable) args fs)
           | _ -> err "E0101" l "unknown variant '%s'" (String.concat "." path)))

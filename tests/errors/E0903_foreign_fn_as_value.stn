@@ -1,0 +1,13 @@
+# expect: E0903 8:13
+extern "C" from "c":
+    fn malloc(n: U64) -> Ptr[U8]
+    fn free(p: Ptr[U8])
+fn app[A, B](f: fn(A) -> B, x: A) -> B:
+    f(x)
+fn main() ! io:
+    let m = malloc
+    let p = m(U64(16))
+    let f = free
+    f(p)
+    app(free, p)
+    print("done")

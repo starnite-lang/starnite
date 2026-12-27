@@ -1,0 +1,37 @@
+# expect: E0302 33:13
+resource type Door[S] = struct(id: Int)
+fn make(id: Int) -> Door[Shut] ! io:
+    print(f"make {id}")
+    Door(id)
+fn open(mut d: Door[Shut -> Wide]) ! io:
+    print(f"open {d.id}")
+fn scrap(take d: Door[Shut]) ! io:
+    let Door(id) = d
+    print(f"scrap {id}")
+fn peek[S](d: Door[S]) -> Int:
+    d.id
+impl[S] Abandon for Door[S]:
+    fn abandon(take self: Door[S]) ! io:
+        let Door(id) = self
+        print(f"abandon {id}")
+type Oops = struct(why: Str)
+fn risky(n: Int) -> Int ! Oops:
+    if n > 2:
+        fail(Oops("too big"))
+    n
+effect Ask:
+    fn ask(what: Str) -> Int
+fn both(b: Door[Shut], take a: Door[Shut]) ! io:
+    scrap(a)
+    print(f"peek after scrap: {peek(b)}")
+fn revive(mut b: Door[Shut -> Wide], take a: Door[Shut]) ! io:
+    scrap(a)
+fn shut(mut d: Door[Wide -> Shut]):
+    ()
+fn main() ! io:
+    let d = make(1)
+    both(d, d)
+    var e = make(2)
+    revive(mut e, e)
+    shut(mut e)
+    scrap(e)

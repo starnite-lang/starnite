@@ -39,7 +39,7 @@ type rstate =
   | Moved of loc           (* consumed there *)
   | Maybe of ty * loc      (* consumed on some of the paths that reach this point: the variable of a `with` only *)
 
-type rvar = { var : var; owned : bool; with_ : bool; at : loc }
+type rvar = { var : var; owned : bool; with_ : bool; at : loc; was : ty }   (* was: the type it was bound with *)
 
 type state = rstate IM.t
 
@@ -48,9 +48,12 @@ type use = Consume | Borrow
 (* the variable of a `with`, and what the failures that leave its block find it as: the states
    it is live in at the calls that can fail, and whether any of them comes after it was consumed *)
 type winfo = { wv : var; mutable wfailed : bool; mutable wfail_tys : ty list; mutable wfail_moved : loc option }
-type linfo = { entry : state; mutable brk : state option }
+(* takes: the loop takes the elements of an array of resources, which it must all reach *)
+type linfo = { entry : state; mutable brk : state option; takes : bool }
 
-type skind = KFun | KBlock | KLoop of linfo | KTry of state option ref * bool | KWith of winfo
+(* a try: the state its failures find, whether it takes what an arm hands its handle, and the
+   resources that the expression around it held without a name *)
+type skind = KFun | KBlock | KLoop of linfo | KTry of state option ref * bool * int | KWith of winfo
 type scope = { kind : skind; mutable decl : rvar list }
 
 type env = {
@@ -77,6 +80,8 @@ type ctx = {
   mutable pending : int;                           (* resources held by the expression being evaluated *)
   ret : ty;
   rewrite : bool;
+  lent_exp : (int, ty * ty) Hashtbl.t;             (* a mut parameter: the type it has where the function fails, and where it returns *)
+  yielding : bool;                                 (* inside a function that yields, whose frame can be let go at any yield *)
 }
 
 let mk e ty l = { e; ty; l }
@@ -135,12 +140,30 @@ let strip (s : state) (scs : scope list) =
   List.fold_left (fun s sc -> List.fold_left (fun s rv -> IM.remove rv.var.vid s) s sc.decl) s scs
 
 let declare ctx (v : var) ~owned ~with_ (t : ty) l =
-  let rv = { var = v; owned; with_; at = l } in
+  if ctx.yielding then
+    err "E0330" l "'%s' holds a resource, and a function that yields cannot hold one: its frame is let go when its iterator is, with whatever it still held" v.vname;
+  let rv = { var = v; owned; with_; at = l; was = t } in
   Hashtbl.replace ctx.info v.vid rv;
   (match ctx.scopes with sc :: _ -> sc.decl <- rv :: sc.decl | [] -> ());
   set ctx v (Live t)
 
 let push ctx kind = ctx.scopes <- { kind; decl = [] } :: ctx.scopes
+
+(* What a scope was lent, a mut parameter or an element of an array a loop goes over with mut, is
+   left in the state it is promised in: the one it came in, or for a parameter declared A -> B, A
+   where the function fails and B where it returns. *)
+let check_lent ctx (s : state) (sc : scope) l ~normal =
+  List.iter (fun rv ->
+      if not rv.owned then
+        match IM.find_opt rv.var.vid s with
+        | Some (Live t) ->
+            let came, want = match Hashtbl.find_opt ctx.lent_exp rv.var.vid with Some (b, a) -> (b, if normal then a else b) | None -> (rv.was, rv.was) in
+            (* a function declared A -> B that changes nothing itself is where the change is made *)
+            if not (ty_equal t want) && not (normal && ty_equal t came) then
+              err "E0415" l "'%s' is %s here, and it is %s: whoever lent it finds it as %s"
+                rv.var.vname (show_ty t)
+                (if normal then "to be left as " ^ show_ty want else "to be " ^ show_ty want ^ " wherever the function can fail") (show_ty want)
+        | _ -> ()) sc.decl
 
 (* the end of a scope that is reached by running off it: what it declared is gone *)
 let pop ctx =
@@ -148,6 +171,7 @@ let pop ctx =
   | sc :: rest ->
       (match ctx.cur with
        | Some s ->
+           check_lent ctx s sc (match sc.decl with rv :: _ -> rv.at | [] -> noloc) ~normal:true;
            List.iter (fun rv ->
                if rv.owned && not rv.with_ then
                  match IM.find_opt rv.var.vid s with
@@ -162,7 +186,23 @@ let pop ctx =
 
 (* ---------- abandon (section 6.3) ---------- *)
 
-let no_abandon env (t : ty) = Typecheck.find_impl env.rt "NoAbandon" [] t <> None
+let rec no_abandon env (t : ty) =
+  Typecheck.find_impl env.rt "NoAbandon" [] t <> None
+  || (match repr t with
+      | TNamed (n, args) when not (is_state_name n) -> (
+          (* a value that holds one that cannot be abandoned cannot be either *)
+          match Hashtbl.find_opt env.decls n with
+          | Some d when List.length d.dparams = List.length args ->
+              let sb = List.combine d.dparams args in
+              let fts = match d.dbody with
+                | DStruct fs -> List.map (fun f -> f.fty) fs
+                | DData vs -> List.concat_map (fun (v : variant_info) -> List.map (fun f -> f.fty) v.vfields) vs
+                | _ -> [] in
+              List.exists (fun ft -> let ft = subst sb ft in Typecheck.holds_resource env.decls ft && no_abandon env ft) fts
+          | _ -> false)
+      | TArray t -> no_abandon env t
+      | TTuple ts -> List.exists (no_abandon env) ts
+      | _ -> false)
 
 let fresh_name env base =
   let rec go i = let n = Printf.sprintf "%s_%d" base i in if Hashtbl.mem env.fns n || List.mem_assoc n env.new_fns then go (i + 1) else n in
@@ -321,6 +361,7 @@ let fail_point ctx l ~explicit ?(aborting = false) (what : string) =
       let rec go left = function
         | [] -> ()
         | sc :: rest ->
+            check_lent ctx s sc l ~normal:false;
             live_at ctx s sc (fun rv t ->
                 if explicit then
                   err "E0412" l "'%s' is still live, as %s, where this fail leaves; consume it first, or bind it with `with %s = ...:`" rv.var.vname (show_ty t) rv.var.vname
@@ -344,11 +385,17 @@ let fail_point ctx l ~explicit ?(aborting = false) (what : string) =
                   | Some (Moved m) -> w.wfail_moved <- Some m
                   | None -> ());
                  go (sc :: left) rest
-             | KTry (acc, takes) ->
+             | KTry (acc, takes, held) ->
                  acc := join_state ctx l !acc (Some (strip s (sc :: left)));
                  (* what an arm of a handle hands its handle goes by a try that was written *)
-                 if aborting && not takes then go (sc :: left) rest
+                 if aborting && not takes then begin
+                   if held > 0 then
+                     err "E0414" l "%s can leave through an arm of a handle that does not resume, past the try around it, while the expression around that try holds a resource that has no name yet; give it a name with let first" what;
+                   go (sc :: left) rest
+                 end
              | KFun -> ()
+             | KLoop li when li.takes ->
+                 err "E0414" l "%s can fail inside a loop that takes the elements of an array of resources: the elements it had not reached would be lost. Capture the failure with try inside the loop" what
              | KBlock | KLoop _ -> go (sc :: left) rest) in
       go [] ctx.scopes
 
@@ -358,6 +405,10 @@ let return_exit ctx l : tstmt list =
   | Some s ->
       let cl =
         List.concat_map (fun sc ->
+            check_lent ctx s sc l ~normal:true;
+            (match sc.kind with
+             | KLoop li when li.takes -> err "E0412" l "this return leaves a loop that takes the elements of an array of resources: the elements it had not reached would be let go"
+             | _ -> ());
             live_at ctx s sc (fun rv t ->
                 err "E0412" l "the function returns here while '%s' is still live, as %s; consume it first, or bind it with `with %s = ...:`" rv.var.vname (show_ty t) rv.var.vname);
             match sc.kind with KWith w -> cleanup ctx l w (IM.find_opt w.wv.vid s) | _ -> []) ctx.scopes in
@@ -386,8 +437,13 @@ let jump_exit ctx l ~brk : tstmt list =
         | [] -> List.rev acc
         | sc :: rest -> (match sc.kind with KLoop _ -> List.rev (sc :: acc) | _ -> upto (sc :: acc) rest) in
       let scs = upto [] ctx.scopes in
+      (match List.rev scs with
+       | { kind = KLoop li; _ } :: _ when brk && li.takes ->
+           err "E0412" l "this break leaves a loop that takes the elements of an array of resources: the elements it had not reached would be let go"
+       | _ -> ());
       let cl =
         List.concat_map (fun sc ->
+            check_lent ctx s sc l ~normal:true;
             live_at ctx s sc (fun rv t ->
                 err "E0412" l "this %s leaves the loop's body while '%s' is still live, as %s" (if brk then "break" else "continue") rv.var.vname (show_ty t));
             match sc.kind with KWith w -> cleanup ctx l w (IM.find_opt w.wv.vid s) | _ -> []) scs in
@@ -479,7 +535,8 @@ let real_errs (es : ty list) = List.filter (fun t -> match repr t with TNamed (n
 (* a function value that may be the arm of a handle, or call one: an arm that does not resume
    leaves the code that performed the operation, through every try that was written *)
 let ty_aborts t = match repr t with
-  | TFn g -> g.feff.poly || List.exists (fun e -> is_abort (repr e)) g.feff.errs
+  (* an effect it performs for a handler that is not in sight here: that handler's arm may not resume *)
+  | TFn g -> g.feff.poly || List.exists (fun e -> is_abort (repr e) || is_marker (repr e)) g.feff.errs
   | TNamed ("Iter", [ _; e ]) -> (match repr e with TErr es -> List.exists (fun e -> is_abort (repr e)) es | TNamed ("#AnyErr", []) -> true | _ -> false)
   | _ -> false
 let takes_aborts t = match repr t with
@@ -499,9 +556,15 @@ let linear_builtins = [ "len@Array"; "push@Array"; "pop@Array"; "insert@Array"; 
 let rec expr ctx (use : use) (e : texpr) : texpr * ty =
   let re x = { e with e = x } in
   match e.e with
-  | XLit _ | XNone | XFnRef _ -> (e, e.ty)
+  | XFnRef (u, tys) ->
+      (* a generic function made a value for resources is followed for them, as a call of it is *)
+      if List.exists (fun t -> holds ctx t) tys then instance ctx u (List.map (tsub ctx) tys) e.l;
+      (e, e.ty)
+  | XLit _ | XNone -> (e, e.ty)
   | XVar v -> (
       match Hashtbl.find_opt ctx.info v.vid, ctx.cur with
+      | None, Some _ when use = Consume && holds ctx e.ty && not (String.length v.vname > 0 && v.vname.[0] = '$') ->
+          err "E0410" e.l "'%s' holds a resource and belongs to no function: a constant cannot be a resource, since every use of it would consume it again" v.vname
       | None, _ | _, None -> (e, tsub ctx e.ty)
       | Some rv, Some s -> (
           match IM.find_opt v.vid s with
@@ -550,7 +613,10 @@ let rec expr ctx (use : use) (e : texpr) : texpr * ty =
       let lo', _ = expr ctx Consume lo in
       let hi', _ = expr ctx Consume hi in
       (re (XSlice (a', lo', hi')), tsub ctx e.ty)
-  | XCall (cl, args, convs) -> call ctx e cl args convs
+  | XCall (cl, args, convs) ->
+      if use = Consume && ctx.cur <> None && holds ctx e.ty && lends ctx cl then
+        err "E0410" e.l "this call lends a resource that stays where it is: it cannot be kept, consumed or returned here. Use it in place, as an argument that is only read";
+      call ctx e cl args convs
   | XStruct (n, tys, es) ->
       let es', t = construct ctx e.l (TNamed (n, List.map (tsub ctx) tys)) (fun t -> field_types ctx.env t) es in
       (re (XStruct (n, tys, es')), t)
@@ -605,6 +671,13 @@ let rec expr ctx (use : use) (e : texpr) : texpr * ty =
       arms_ ctx use e s' st ~consuming (fun _ -> after) arms
   | XLambda lam ->
       (re (XLambda (lambda ctx e.l lam)), e.ty)
+  | XBin (((And | Or) as o), a, b) ->
+      (* the right side runs on some paths only *)
+      let a', _ = expr ctx Consume a in
+      let skipped = ctx.cur in
+      let b', _ = expr ctx Consume b in
+      ctx.cur <- join_state ctx e.l skipped ctx.cur;
+      (re (XBin (o, a', b')), e.ty)
   | XBin (o, a, b) ->
       let a', _ = expr ctx Consume a in
       let b', _ = expr ctx Consume b in
@@ -622,6 +695,9 @@ let rec expr ctx (use : use) (e : texpr) : texpr * ty =
       let t = match repr (tsub ctx e.ty) with TNamed ("Result", [ _; et ]) -> TNamed ("Result", [ at; et ]) | t -> t in
       (re (XTry a'), t)
   | XFail a ->
+      if holds ctx a.ty then
+        err "E0410" a.l "%s" (if is_abort (repr (tsub ctx a.ty)) then "an arm cannot give its handle a resource: what the arm leaves behind is left by the path a failure takes, where a resource could be let go"
+                              else "an error cannot hold a resource: a failure can be converted or let go on its way, and the resource with it");
       let a', _ = expr ctx Consume a in
       (* a handle fails again with what its body failed with and it does not take: the calls
          of the body were the points of failure, and here the failure goes on *)
@@ -631,8 +707,9 @@ let rec expr ctx (use : use) (e : texpr) : texpr * ty =
       ctx.cur <- None;
       (re (XFail a'), tsub ctx e.ty)
   | XComp (body, comps) ->
-      let li = { entry = (match ctx.cur with Some s -> s | None -> IM.empty); brk = None } in
       let srcs = List.map (fun (cp : tcomp) -> iter_source ctx cp.csrc) comps in
+      let li = { entry = (match ctx.cur with Some s -> s | None -> IM.empty); brk = None;
+                 takes = List.exists (fun (_, et, owned) -> owned && holds_in ctx.env et) srcs } in
       push ctx (KLoop li);
       let p0 = ctx.pending in
       if holds ctx body.ty then ctx.pending <- ctx.pending + 1;
@@ -654,8 +731,14 @@ and part ctx use (e : texpr) (e' : texpr) (ft : ty) : texpr * ty =
   end else (e', tsub ctx e.ty)
 
 (* a value that holds a resource, used where it stands: it must have a name, or it would be let go *)
+and lends ctx (cl : callee) =
+  match cl with
+  | CFn (u, _) -> (match Hashtbl.find_opt ctx.env.tb.fns u with Some sg -> sg.slend <> None | None -> false)
+  | _ -> false
+
 and place ctx (b : texpr) : texpr * ty =
   if place_like b then expr ctx Borrow b
+  else if (match b.e with XCall (cl, _, _) -> lends ctx cl | _ -> false) then expr ctx Borrow b
   else begin
     let r = expr ctx Consume b in
     if ctx.cur <> None then
@@ -676,7 +759,7 @@ and joined ctx (e : texpr) (branches : (state option * ty * loc) list) : ty =
 
 and try_ ctx ?(takes = false) (a : texpr) : texpr * ty * state option * state option =
   let acc = ref None in
-  push ctx (KTry (acc, takes));
+  push ctx (KTry (acc, takes, ctx.pending));
   let p0 = ctx.pending in
   ctx.pending <- 0;
   let a', at = expr ctx Consume a in
@@ -692,7 +775,16 @@ and arms_ ctx use (e : texpr) (s' : texpr) (st : ty) ~consuming (start : tarm ->
         if consuming && ctx.cur <> None && pat_discards ctx a.pat st then
           err "E0412" a.body.l "this pattern gives no name to a resource inside the value it takes apart, which would be let go; bind it and consume it";
         bind_pat ctx a.pat st ~owned:consuming a.body.l;
+        let before_guard = ctx.cur in
         let g = Option.map (fun g -> fst (expr ctx Consume g)) a.guard in
+        (match a.guard, before_guard, ctx.cur with
+         | Some g, Some s0, Some s1 when not (IM.equal (fun x y -> match x, y with
+             | Live t, Live u -> ty_equal t u
+             | Moved _, Moved _ -> true
+             | Maybe (t, _), Maybe (u, _) -> ty_equal t u
+             | _ -> false) s0 s1) ->
+             err "E0410" g.l "a guard cannot consume a resource or change its state: when the guard is false the next arm is tried, with the resource as it was"
+         | _ -> ());
         let body, bt = expr ctx use a.body in
         pop ctx;
         ({ a with guard = g; body }, (ctx.cur, bt, a.body.l))) arms in
@@ -750,6 +842,7 @@ and loop_end ctx l (li : linfo) =
        (* the end of a turn: what the turn declared is gone, and the rest is as it began *)
        (match ctx.cur with
         | Some s ->
+            check_lent ctx s sc l ~normal:true;
             live_at ctx s sc (fun rv t -> err "E0412" rv.at "'%s' is not consumed by the end of a turn of the loop: it is still live, as %s" rv.var.vname (show_ty t));
             back_edge ctx l li (strip s [ sc ])
         | None -> ());
@@ -793,8 +886,21 @@ and call ctx (e : texpr) (cl : callee) (args : targ list) convs : texpr * ty =
         match Hashtbl.find_opt env.tb.traits tr with
         | Some info when List.mem_assoc m info.trmethods_ ->
             let sg = List.assoc m info.trmethods_ in
-            let ps, r, names, b, f = of_sig sg (combine (List.map fst sg.stparams) (ta @ own)) in
-            (ps, r, "Self" :: names, ("Self", tsub ctx self) :: b, f)
+            (* the method the call reaches, where it is known: an impl written for one state of
+               a resource takes it in that state *)
+            let impl =
+              if not (holds ctx self) then None else
+              match Typecheck.impl_method_in env.rt tr (List.map (tsub ctx) ta) m (tsub ctx self) with
+              | Some (f, tys) -> (
+                  match Hashtbl.find_opt env.tb.fns f with
+                  | Some isg when List.length isg.stparams = List.length tys && List.length isg.sparams = List.length sg.sparams -> Some (isg, tys)
+                  | _ -> None)
+              | None -> None in
+            (match impl with
+             | Some (isg, tys) -> of_sig isg (combine (List.map fst isg.stparams) tys)
+             | None ->
+                 let ps, r, names, b, f = of_sig sg (combine (List.map fst sg.stparams) (ta @ own)) in
+                 (ps, r, "Self" :: names, ("Self", tsub ctx self) :: b, f))
         | _ -> ([], e.ty, [], [], true))
     | CClosure f -> (
         match repr (tsub ctx f.ty) with
@@ -814,6 +920,18 @@ and call ctx (e : texpr) (cl : callee) (args : targ list) convs : texpr * ty =
           end else place ctx a.a in
         ({ a with a = x }, t, res)) args in
   ctx.pending <- p0;
+  (* a resource is given to one parameter of a call: the function would hold it twice, and could
+     consume it through one name while it reads or changes it through the other *)
+  let rec root (x : texpr) = match x.e with
+    | XVar v -> Some v
+    | XField (b, _, _) | XTupleGet (b, _) | XIndex (b, _) -> root b
+    | _ -> None in
+  let roots = List.filter_map (fun (a : targ) -> if holds ctx a.a.ty then Option.map (fun v -> (v, a)) (root a.a) else None) args in
+  List.iteri (fun i ((v : var), (a : targ)) ->
+      List.iteri (fun j ((w : var), (b : targ)) ->
+          if j > i && v.vid = w.vid && (a.amode <> MBorrow || b.amode <> MBorrow) then
+            err "E0302" b.a.l "'%s' is given to this call twice, and once to be %s: the function would hold one resource under two names" v.vname
+              (if a.amode = MTake || b.amode = MTake then "taken" else "changed")) roots) roots;
   (* each resource against the parameter it is given to *)
   let binds = ref [] in
   let nparams = List.length params in
@@ -844,7 +962,7 @@ and call ctx (e : texpr) (cl : callee) (args : targ list) convs : texpr * ty =
    | CBuiltin (name, tys) when given tys && not (List.mem name linear_builtins) ->
        err "E0410" e.l "the built-in %s is not available for a value that holds resources: it could copy one or let one go"
          (match String.index_opt name '@' with Some i -> String.sub name 0 i | None -> name)
-   | CTrait (tr, ta, m, self, own) when tr <> "Abandon" && (given ta || given own) -> (
+   | CTrait (tr, ta, m, self, own) when tr <> "Abandon" && (given ta || given own || holds ctx self) -> (
        match Typecheck.impl_method_in env.rt tr (List.map (tsub ctx) ta) m (tsub ctx self) with
        | Some (f, tys) when List.exists (holds_in env) tys -> instance ctx f tys e.l
        | _ -> ())
@@ -1043,7 +1161,7 @@ and stmt ctx (s : tstmt) : tstmt list =
   | SBreak -> let cl = jump_exit ctx s.sl ~brk:true in cl @ [ s ]
   | SContinue -> let cl = jump_exit ctx s.sl ~brk:false in cl @ [ s ]
   | SWhile (c, b) ->
-      let li = { entry = (match ctx.cur with Some st -> st | None -> IM.empty); brk = None } in
+      let li = { entry = (match ctx.cur with Some st -> st | None -> IM.empty); brk = None; takes = false } in
       let c', _ = expr ctx Consume c in
       let after_cond = ctx.cur in
       push ctx (KLoop li);
@@ -1054,7 +1172,7 @@ and stmt ctx (s : tstmt) : tstmt list =
       one (SWhile (c', b'))
   | SFor (p, src, b) ->
       let src', et, owned = iter_source ctx src in
-      let li = { entry = (match ctx.cur with Some st -> st | None -> IM.empty); brk = None } in
+      let li = { entry = (match ctx.cur with Some st -> st | None -> IM.empty); brk = None; takes = owned && holds_in ctx.env et } in
       let before = ctx.cur in
       push ctx (KLoop li);
       bind_pat ctx p et ~owned s.sl;
@@ -1073,12 +1191,15 @@ and stmt ctx (s : tstmt) : tstmt list =
   | SLend e -> one (SLend (fst (expr ctx Borrow e)))
 
 (* One function, a closure or a test: its parameters, then its body. *)
-and run env ~sub ~rewrite ~flags (params : (var * mode * ty) list) (ret : ty) (body : texpr) (l : loc) : texpr =
+and run env ?(yielding = false) ~sub ~rewrite ~flags (params : (var * mode * ty) list) (ret : ty) (body : texpr) (l : loc) : texpr =
   let ctx = { env; sub; cur = Some IM.empty; scopes = [ { kind = KFun; decl = [] } ]; info = Hashtbl.create 8; flags;
-              pending = 0; ret; rewrite } in
+              pending = 0; ret; rewrite; lent_exp = Hashtbl.create 4; yielding } in
   List.iter (fun ((v : var), m, t) ->
       let t = tsub ctx t in
-      if holds_in env t then declare ctx v ~owned:(m = MTake) ~with_:false (arrow_side true t) l) params;
+      if holds_in env t then begin
+        declare ctx v ~owned:(m = MTake) ~with_:false (arrow_side true t) l;
+        if m <> MTake then Hashtbl.replace ctx.lent_exp v.vid (arrow_side true t, arrow_side false t)
+      end) params;
   let body', bt = expr ctx Consume body in
   if ctx.cur <> None && holds ctx ret && (match repr body.ty with TNever -> false | _ -> true) && not (ty_equal bt (tsub ctx ret)) then
     err "E0415" body.l "this gives %s, and the function is declared to return %s" (show_ty bt) (show_ty (tsub ctx ret));
@@ -1241,15 +1362,23 @@ let check (tb : Typecheck.tables) (prog : tprog) : tprog =
         let env = { tb; decls = prog.decls; rt = Typecheck.rtab_of_prog prog; fns = prog.fns; need_flag = Hashtbl.create 8;
                     need_state = Hashtbl.create 8; state_ix = Hashtbl.create 8;
                     derived = Hashtbl.create 8; new_fns = []; instances = Hashtbl.create 8; touched = false } in
-        let follow params ret body l =
+        let follow ?(yielding = false) params ret body l =
           env.touched <- false;
-          ignore (run env ~sub:[] ~rewrite:false ~flags:(Hashtbl.create 4) params ret body l);
-          if env.touched then run env ~sub:[] ~rewrite:true ~flags:(Hashtbl.create 4) params ret body l else body in
+          ignore (run env ~yielding ~sub:[] ~rewrite:false ~flags:(Hashtbl.create 4) params ret body l);
+          if env.touched then run env ~yielding ~sub:[] ~rewrite:true ~flags:(Hashtbl.create 4) params ret body l else body in
         let fns = Hashtbl.create (Hashtbl.length prog.fns) in
-        Hashtbl.iter (fun u (tf : tfn) ->
+        (* in the order the functions are written in, so that the first violation reported is
+           the first in the program *)
+        let one u (tf : tfn) =
+          if not (Hashtbl.mem fns u) then begin
             let sg = tf.fsig in
             let params = List.mapi (fun i (v : var) -> match List.nth_opt sg.sparams i with Some (m, _, t, _) -> (v, m, t) | None -> (v, MBorrow, v.vty)) tf.fparams in
-            Hashtbl.replace fns u { tf with fbody = follow params sg.sret tf.fbody sg.sloc }) prog.fns;
+            Hashtbl.replace fns u { tf with fbody = follow ~yielding:(List.mem "yield" sg.smods) params sg.sret tf.fbody sg.sloc }
+          end in
+        List.iter (fun u -> match Hashtbl.find_opt prog.fns u with Some tf -> one u tf | None -> ()) prog.fn_order;
+        List.iter (fun (u, tf) -> one u tf)
+          (List.sort (fun (_, (a : tfn)) (_, (b : tfn)) -> compare (a.fsig.sloc.file, a.fsig.sloc.line, a.fsig.sloc.col) (b.fsig.sloc.file, b.fsig.sloc.line, b.fsig.sloc.col))
+             (Hashtbl.fold (fun u tf acc -> (u, tf) :: acc) prog.fns []));
         let tests = List.map (fun (n, b, l, inputs, cond) -> (n, follow [] TUnit b l, l, inputs, cond)) prog.tests in
         List.iter (fun (n, tf) -> Hashtbl.replace fns n tf) env.new_fns;
         { prog with fns; tests; fn_order = prog.fn_order @ List.rev_map fst env.new_fns }
