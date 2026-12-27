@@ -13,6 +13,7 @@ type t = {
   tout : int array;
   depth : int array;              (* how many loops a block is in *)
   header : int array;             (* the header of the innermost loop a block is in, or -1 *)
+  loops : (int * (int, unit) Hashtbl.t) list;     (* each loop: its header and its blocks, outer loops first *)
 }
 
 (* The successors in the order a walk should take them so that the likelier one comes out next
@@ -101,7 +102,7 @@ let compute (f : func) : t =
   (* outer loops first, so that the innermost header is the one left standing *)
   let sorted = List.sort (fun (_, a) (_, b) -> compare (Hashtbl.length b) (Hashtbl.length a)) !bodies in
   List.iter (fun (h, inl) -> Hashtbl.iter (fun b () -> depth.(b) <- depth.(b) + 1; header.(b) <- h) inl) sorted;
-  { rpo; num; idom; children; tin; tout; depth; header }
+  { rpo; num; idom; children; tin; tout; depth; header; loops = sorted }
 
 let dominates c a b = c.tin.(a) <= c.tin.(b) && c.tout.(b) <= c.tout.(a)
 

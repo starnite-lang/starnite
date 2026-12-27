@@ -32,7 +32,9 @@ let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : fu
           Ssa.run f;
           Opt.simplify f
         end;
-        if Gvn.run f then Opt.simplify f
+        if Gvn.run f then Opt.simplify f;
+        let rounds = ref 0 in
+        while !rounds < 3 && Range.run f do incr rounds; Opt.simplify f done
       end;
       let rounds = ref 0 in
       while !rounds < 4 && Opt.ifconv f do incr rounds; Opt.simplify f done;

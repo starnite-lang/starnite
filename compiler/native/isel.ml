@@ -410,7 +410,7 @@ let sel st (i : instr) =
   | Bin (Add, a, b) -> (
       let a, b = (match a, b with (C _ | A _), V _ -> (b, a) | _ -> (a, b)) in
       match a, b with
-      | (V _, C k) when ty = I64 && fits32 k -> ins st (X.Lea (X.Q, d, amem st (V i.dst) 0))     (* with the additions it is made of *)
+      | (V _, C k) when ty = I64 && fits32 k && small_disp (Int64.to_int k) -> ins st (X.Lea (X.Q, d, amem st (V i.dst) 0))     (* with the additions it is made of *)
       | (V _, V _) when ty = I64 -> ins st (X.Lea (X.Q, d, amem st (V i.dst) 0))
       | V x, C k when fits32 k -> ins st (X.Lea (sz ty, d, { no_mem with base = r x; disp = Int64.to_int k }))
       | V x, V y -> ins st (X.Lea (sz ty, d, { no_mem with base = r x; index = r y }))
@@ -773,7 +773,25 @@ let select (pool : pool) (local : string -> bool) (f : func) : mfunc =
       if b <> 0 && preds <> [] && List.for_all (fun p -> is_cold.(p)) preds then is_cold.(b) <- true) cfg.Cfg.rpo;
   let cold b = is_cold.(b) in
   let order = Array.to_list cfg.Cfg.rpo in
-  let order = Array.of_list (List.filter (fun b -> not (cold b)) order @ List.filter cold order) in
+  (* A loop whose header decides whether to go round again has the header laid out after its
+     body: going round is then one jump taken at the bottom, where a header on top costs a jump
+     not taken there and a jump back as well. Entering the loop jumps down to the header once. *)
+  let warm = ref (List.filter (fun b -> not (cold b)) order) in
+  List.iter (fun (h, body) ->
+      let inl b = Hashtbl.mem body b && not (cold b) in
+      match f.blocks.(h).term with
+      | Br (_, x, y, _) when h <> 0 && x <> y && (inl x <> inl y) ->
+          let rec split before = function
+            | b :: rest when b = h ->
+                let rec take acc = function b :: rest when inl b -> take (b :: acc) rest | rest -> (List.rev acc, rest) in
+                let inside, after = take [] rest in
+                (* only when the loop is one run of blocks that starts at its header *)
+                if inside <> [] && not (List.exists inl after) && not (List.exists inl before) then Some (List.rev_append before (inside @ (h :: after))) else None
+            | b :: rest -> split (b :: before) rest
+            | [] -> None in
+          (match split [] !warm with Some o -> warm := o | None -> ())
+      | _ -> ()) cfg.Cfg.loops;
+  let order = Array.of_list (!warm @ List.filter cold order) in
   (* the parameters, from where the caller put them *)
   let shapes = List.map (function
       | PVal (t, _) -> SVal (is_float t)
