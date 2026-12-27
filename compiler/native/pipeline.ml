@@ -8,6 +8,55 @@ let callees (f : func) : string list =
   iter_blocks f (fun b -> List.iter (fun i -> match i.op with Call { callee = Direct n } -> l := n :: !l | _ -> ()) b.body);
   !l
 
+(* A function only this program calls, whose every call passes the same constant for a
+   parameter, is compiled for that constant: a loop bound that the program fixed in one place is
+   then a number where the loop is. Done once the callers are in their final form, and twice
+   over, since a function so fixed may pass the constant on. *)
+let specialize (funcs : func list) (data_refs : string list) =
+  for _ = 1 to 2 do
+    let taken = Hashtbl.create 64 in
+    List.iter (fun s -> Hashtbl.replace taken s ()) data_refs;
+    let sites : (string, arg list list) Hashtbl.t = Hashtbl.create 64 in
+    let sym = function G (s, _) -> Hashtbl.replace taken s () | _ -> () in
+    List.iter (fun f ->
+        iter_blocks f (fun b ->
+            List.iter (fun p -> List.iter (fun (_, o) -> sym o) p.pargs) b.phis;
+            List.iter (fun i ->
+                (match i.op with
+                 | Call { callee = Direct n; args } -> Hashtbl.replace sites n (args :: (try Hashtbl.find sites n with Not_found -> []))
+                 | _ -> ());
+                List.iter sym (op_operands i.op)) b.body;
+            List.iter sym (term_operands b.term))) funcs;
+    List.iter (fun f ->
+        if f.static && not f.variadic && not (Hashtbl.mem taken f.name) then
+          match Hashtbl.find_opt sites f.name with
+          | Some (first :: rest) when List.length first = List.length f.params ->
+              let subst = Hashtbl.create 4 in
+              List.iteri (fun k p ->
+                  match p, List.nth first k with
+                  | PVal (_, v), AVal (_, ((C _ | F _) as c)) when List.for_all (fun args -> List.length args = List.length first && List.nth args k = List.nth first k) rest ->
+                      Hashtbl.replace subst v c
+                  | _ -> ()) f.params;
+              (* only parameters that are still read: a second turn must find nothing new to do *)
+              let used = ref false in
+              let g = function V x when Hashtbl.mem subst x -> used := true; Hashtbl.find subst x | o -> o in
+              if Hashtbl.length subst > 0 then begin
+                iter_blocks f (fun b ->
+                    List.iter (fun p -> p.pargs <- List.map (fun (pr, o) -> (pr, g o)) p.pargs) b.phis;
+                    List.iter (fun i -> i.op <- map_op g i.op) b.body;
+                    b.term <- map_term g b.term);
+                if !used then begin
+                  Opt.simplify f;
+                  if Gvn.run f then Opt.simplify f;
+                  let rounds = ref 0 in
+                  while !rounds < 3 && Range.run f do incr rounds; Opt.simplify f done;
+                  let rounds = ref 0 in
+                  while !rounds < 4 && Opt.ifconv f do incr rounds; Opt.simplify f done
+                end
+              end
+          | _ -> ()) funcs
+  done
+
 (* Every function optimized, callees before their callers, and the functions still needed
    afterwards, in their first order. *)
 let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : func list =
@@ -69,4 +118,6 @@ let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : fu
     end in
   List.iter (fun f -> if not f.static then need f.name) funcs;
   List.iter need data_refs;
-  List.filter (fun f -> Hashtbl.mem needed f.name) funcs
+  let kept = List.filter (fun f -> Hashtbl.mem needed f.name) funcs in
+  if inline then specialize kept data_refs;
+  kept
