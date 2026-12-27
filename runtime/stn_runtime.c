@@ -224,6 +224,9 @@ _Noreturn void stn_trap(const char* kind, const char* file, int line, int col, c
     fprintf(stderr, "trap: %s at %s:%d:%d\n%s\n", kind, file, line, col, msg);
     exit(2);
 }
+_Noreturn void stn_range_fault(const char* file, int line, int col) {
+    stn_trap("compiler fault", file, line, col, "a check the compiler removed would have failed");
+}
 _Noreturn void stn_overflow(const char* file, int line, int col) {
     stn_trap("integer overflow", file, line, col, "the result does not fit its type");
 }

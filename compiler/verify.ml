@@ -30,7 +30,7 @@ type fn_record = {
    and what the C compiler itself provides *)
 let arithmetic =
   List.concat_map (fun op -> List.map (fun w -> Printf.sprintf "stn_%s_%s" op w) [ "i64"; "i32"; "i16"; "i8"; "u64"; "u32"; "u16"; "u8" ])
-    [ "add"; "sub"; "mul"; "div"; "rem" ]
+    [ "add"; "sub"; "mul"; "div"; "rem"; "add_sure"; "sub_sure"; "mul_sure"; "div_sure"; "rem_sure" ]
 let quiet_prefixes = [ "__builtin_"; "_mm" ]
 (* a trap that builds its message first: the program ends there, so what it allocates is moot *)
 let final = [ "stn_trap_str" ]
@@ -67,6 +67,10 @@ let reason name =
   | "stn_sort_buffer" -> "it makes a buffer for a sort"
   | "stn_map_new" | "stn_map_with_capacity" | "stn_set_union" | "stn_set_intersection" | "stn_set_difference" ->
       "it builds a map or set"
+  | "stn_pool_new" -> "it builds a pool"
+  | "stn_pool_clone" -> "it copies a value, so that nothing else holds the copy"
+  | "stn_pool_make_unique" | "stn_pool_copy_for_write" | "stn_pool_remove" -> "it writes to a pool, which is copied first if anything else holds it"
+  | "STN_POOL_ADD" | "stn_pool_add_slow" | "stn_pool_room" | "stn_raw_realloc" -> "it can grow a pool"
   | "stn_str_dup" | "STN_STR_DUP" -> "it keeps a string, which is copied if it is a view of another"
   | "stn_str_new" | "stn_str_concat" | "stn_str_concat_n" | "stn_str_append" | "stn_str_join" | "stn_str_join_parts"
   | "stn_str_repeat" | "stn_str_slice" | "stn_str_slice_self" | "stn_str_trim" | "stn_str_case" | "stn_str_replace" | "stn_int_to_radix" | "stn_fixed_text" -> "it can build a string longer than fits inline"

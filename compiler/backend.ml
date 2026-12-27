@@ -126,6 +126,8 @@ let build o (prog : Types.tprog) (exe : string) =
   let flags = if o.counters then flags ^ " -DSTN_COUNTERS" else flags in
   (* for the tests: a release build that still checks what the compiler took to be unique *)
   let flags = if Sys.getenv_opt "STN_CHECK_UNIQUE" <> None then flags ^ " -DSTN_CHECK_UNIQUE" else flags in
+  (* and one that still makes the checks the range analysis removed *)
+  let flags = if Sys.getenv_opt "STN_CHECK_RANGES" <> None then flags ^ " -DSTN_CHECK_RANGES" else flags in
   let runtime = runtime_object o flags dir in
   let cmd =
     Printf.sprintf "%s -std=c11 %s -w -I%s -o %s %s %s -lm" (cc_cmd o) flags (Filename.quote dir) (Filename.quote exe)

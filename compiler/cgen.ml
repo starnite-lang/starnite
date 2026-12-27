@@ -1555,17 +1555,27 @@ let is_pool (t : ty) = match repr t with TNamed ("Pool", _) -> true | _ -> false
 
 (* The slot of the ref [rv] in the pool [pv], for the access [at]: tested against the pool
    (section 12.2), which traps when the element is gone. *)
-let pool_slot fc (at : texpr) pv rv loc =
-  ignore fc; ignore at;
-  Printf.sprintf "stn_pool_at(%s, %s, %s)" pv rv (loc_args loc)
+let pool_slot fc ?(place = false) (at : texpr) pv rv loc =
+  ignore fc;
+  (* a (pool, ref) pair already known to be good needs no test (section 12.3) *)
+  if Ranges.proven (if place then Ranges.PoolPlace else Ranges.PoolRef) at then Printf.sprintf "stn_pool_at_sure(%s, %s, %s)" pv rv (loc_args loc)
+  else (Ranges.keep (if place then Ranges.PoolPlace else Ranges.PoolRef) at; Printf.sprintf "stn_pool_at(%s, %s, %s)" pv rv (loc_args loc))
 
-let array_index fc v (index : texpr) value len loc =
+(* The index [value] into an array of [len] elements, tested unless the range analysis showed it
+   inside for [node] (section 17.2): then a debug build still tests it, as a fault of the compiler. *)
+let checked_index (kind : Ranges.kind) (node : texpr) value len loc =
+  if Ranges.proven kind node then Printf.sprintf "stn_index_sure(%s, %s, %s)" value len (loc_args loc)
+  else (Ranges.keep kind node; Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc))
+
+let array_index fc ?proof v (index : texpr) value len loc =
   match index.e with
   | XVar j when Hashtbl.find_opt index_below j.vid = Some v.vid -> value
   | _ ->
   match List.assoc_opt v.vid fc.checked_ranges, natural_bound fc index with
   | Some limit, Some upper when upper <= limit -> value
-  | _ -> Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc)
+  | _ -> (match proof with
+      | Some (kind, node) -> checked_index kind node value len loc
+      | None -> Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc))
 
 (* The cells for reuse that are left after an if or a match: those that no branch spent. Each
    branch starts with what there was before, so each may use a cell; after them all, a cell that
@@ -1774,12 +1784,12 @@ and expr_at fc (e : texpr) : r =
   | XIndex ({ e = XVar v; _ }, i) when Hashtbl.mem fc.cached v.vid ->
       let d, n = Hashtbl.find fc.cached v.vid in
       let iv = tmp fc (TInt IInt) (expr fc i).c in
-      { c = Printf.sprintf "%s[%s]" d (array_index fc v i iv n e.l); owned = false }
+      { c = Printf.sprintf "%s[%s]" d (array_index fc ~proof:(Ranges.Index, e) v i iv n e.l); owned = false }
   | XIndex (a, i) ->
       let av = hold_source fc a (expr fc a) i in
       let iv = (expr fc i).c in
       let iv = tmp fc (TInt IInt) iv in
-      { c = Printf.sprintf "((%s*)(%s)->data)[stn_index(%s, stn_len(%s), %s)]" (ct fc t) av iv av (loc_args e.l); owned = false }
+      { c = Printf.sprintf "((%s*)(%s)->data)[%s]" (ct fc t) av (checked_index Ranges.Index e iv (Printf.sprintf "stn_len(%s)" av) e.l); owned = false }
   | XSlice (a, lo, hi) ->
       let later = { lo with e = XTuple [ lo; hi ] } in
       let ar = expr fc a in
@@ -1930,7 +1940,10 @@ and expr_at fc (e : texpr) : r =
   | XNeg a -> (
       let av = (expr fc a).c in
       match repr t with
-      | TInt k -> { c = Printf.sprintf "stn_sub_%s(0, %s, %s)" (kname k) av (loc_args e.l); owned = false }
+      | TInt k ->
+          let sure = Ranges.proven Ranges.Overflow e in
+          if not sure then Ranges.keep Ranges.Overflow e;
+          { c = Printf.sprintf "stn_sub_%s%s(0, %s, %s)" (if sure then "sure_" else "") (kname k) av (loc_args e.l); owned = false }
       | _ -> { c = Printf.sprintf "(-(%s))" av; owned = false })
   | XNot a -> { c = Printf.sprintf "(!(%s))" (expr fc a).c; owned = false }
   | XTry a -> try_ fc t a
@@ -3179,7 +3192,12 @@ and binop fc (e : texpr) op (a : texpr) (b : texpr) : r =
       { c = Printf.sprintf "((%s)((%s)(%s) %s (%s)(%s)))" ct ct ab (if op = Div then "/" else "%") ct bb; owned = false })
   | (Add | Sub | Mul | Div | Mod), (TInt k) ->
       let f = match op with Add -> "add" | Sub -> "sub" | Mul -> "mul" | Div -> "div" | _ -> "rem" in
-      { c = Printf.sprintf "stn_%s_%s(%s, %s, %s)" f (kname k) ab bb la; owned = false }
+      (* a result the range analysis showed to fit, or a divisor it showed not to be zero, is
+         plain C (section 17.2); a debug build tests it all the same, as a fault of the compiler *)
+      let rk = match op with Div | Mod -> Ranges.Division | _ -> Ranges.Overflow in
+      let sure = Ranges.proven rk e in
+      if not sure then Ranges.keep rk e;
+      { c = Printf.sprintf "stn_%s_%s%s(%s, %s, %s)" f (if sure then "sure_" else "") (kname k) ab bb la; owned = false }
   | (Add | Sub), (TDur | TBytes) ->
       { c = Printf.sprintf "stn_%s_i64(%s, %s, %s)" (if op = Add then "add" else "sub") ab bb la; owned = false }
   | (AddW | SubW | MulW), TInt k ->
@@ -3215,7 +3233,10 @@ and conv fc (e : texpr) (a : texpr) target : r =
         else (* unsigned to signed *)
           Some (Printf.sprintf "(uint64_t)%s > (uint64_t)INT%d_MAX" av (ikind_bits tk))
       in
-      (match check with Some ck -> line fc "if (%s) stn_conv_trap(%s, %s);" ck (c_string tname) la | None -> ());
+      (match check with
+       | Some ck when Ranges.proven Ranges.Conversion e -> line fc "STN_SURE_NOT(%s, %s);" ck la
+       | Some ck -> Ranges.keep Ranges.Conversion e; line fc "if (%s) stn_conv_trap(%s, %s);" ck (c_string tname) la
+       | None -> ());
       { c = Printf.sprintf "((%s)%s)" c av; owned = false }
   | (TBool | TChar), TInt tk ->
       if ikind_bits tk < 32 && repr from = TChar then
@@ -3790,19 +3811,19 @@ and place_lvalue ?(write = true) fc (p : place) : string =
         let et = match repr t with TNamed ("Pool", [ et ]) -> et | _ -> assert false in
         let rv = tmp fc ix.ty (expr fc ix).c in
         if write then (if sure then line fc "STN_ASSUME_UNIQUE(%s);" lv else line fc "stn_pool_make_unique(&%s);" lv);
-        go (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ix lv rv ix.l)) et rest
+        go (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ~place:true ix lv rv ix.l)) et rest
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
         if write then (if sure then line fc "STN_ASSUME_UNIQUE(%s);" lv else line fc "stn_array_make_unique(&%s);" lv);
-        go (Printf.sprintf "((%s*)(%s)->data)[stn_index(%s, stn_len(%s), %s)]" (cty fc.st et) lv iv lv (loc_args ix.l)) et rest
+        go (Printf.sprintf "((%s*)(%s)->data)[%s]" (cty fc.st et) lv (checked_index Ranges.Place ix iv (Printf.sprintf "stn_len(%s)" lv) ix.l)) et rest
   in
   match ((if p.via = None then Hashtbl.find_opt fc.cached p.root.vid else None), p.path) with
   | Some (d, n), PIndex ix :: rest ->
       (* hoisted for this loop: already unshared, and its data and length are fixed *)
       let et = match repr (ts fc p.root.vty) with TArray et -> et | _ -> assert false in
       let iv = tmp fc (TInt IInt) (expr fc ix).c in
-      go (Printf.sprintf "%s[%s]" d (array_index fc p.root ix iv n ix.l)) et rest
+      go (Printf.sprintf "%s[%s]" d (array_index fc ~proof:(Ranges.Place, ix) p.root ix iv n ix.l)) et rest
   | _ ->
       let start = root () in
       let t0 = match p.via with Some call -> ts fc call.ty | None -> ts fc p.root.vty in
@@ -3830,7 +3851,7 @@ and place_deferred ?(write = true) fc (p : place) : unit -> string =
         fun lv ->
           if write then (if p.via = None && Hashtbl.mem u_vars p.root.vid then line fc "STN_ASSUME_UNIQUE(%s);" lv
                          else line fc "stn_pool_make_unique(&%s);" lv);
-          k (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ix lv rv ix.l))
+          k (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ~place:true ix lv rv ix.l))
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -3838,14 +3859,14 @@ and place_deferred ?(write = true) fc (p : place) : unit -> string =
         fun lv ->
           if write then (if p.via = None && Hashtbl.mem u_vars p.root.vid then line fc "STN_ASSUME_UNIQUE(%s);" lv
                          else line fc "stn_array_make_unique(&%s);" lv);
-          k (Printf.sprintf "((%s*)(%s)->data)[stn_index(%s, stn_len(%s), %s)]" (cty fc.st et) lv iv lv (loc_args ix.l))
+          k (Printf.sprintf "((%s*)(%s)->data)[%s]" (cty fc.st et) lv (checked_index Ranges.Place ix iv (Printf.sprintf "stn_len(%s)" lv) ix.l))
   in
   match ((if p.via = None then Hashtbl.find_opt fc.cached p.root.vid else None), p.path) with
   | Some (d, n), PIndex ix :: rest ->
       let et = match repr (ts fc p.root.vty) with TArray et -> et | _ -> assert false in
       let iv = tmp fc (TInt IInt) (expr fc ix).c in
       let k = go et rest in
-      fun () -> k (Printf.sprintf "%s[%s]" d (array_index fc p.root ix iv n ix.l))
+      fun () -> k (Printf.sprintf "%s[%s]" d (array_index fc ~proof:(Ranges.Place, ix) p.root ix iv n ix.l))
   | _ ->
       let start = place_root fc p in
       let t0 = match p.via with Some call -> ts fc call.ty | None -> ts fc p.root.vty in
@@ -5692,6 +5713,7 @@ and fuse_loop ?(held = false) ?(convs = []) fc (g : lazy_gen) (p : tpat) (body :
   let catch = ref None in
   inl_stack := g.lu :: saved_stack;
   let saved_open = !inl_open in
+  Ranges.ensure st.prog tf;
   inl_open := g.lu :: saved_open;
   inl_ctx := Some { ibrk = id; ibody = body; iouter = saved_ctx; iyield = (fun (e : texpr) ->
       (* at the yield: the value, bound as the loop binds it, and the body of the loop *)
@@ -5977,7 +5999,7 @@ and stmt_body fc (s : tstmt) =
               ({ e = XBin (Add, { e = XVar lhs; _ }, rhs); ty = TInt (IInt | I64); _ } as e))
      when lhs.vid = root.vid && not root.vcell
           && (match Hashtbl.find_opt fc.vars root.vid with Some (VDirect _) -> true | _ -> false)
-          && natural_bound fc e = None
+          && natural_bound fc e = None && not (Ranges.proven Ranges.Overflow e)
           && (let rec quiet (x : texpr) =
                 match x.e with
                 | XLit _ | XVar _ -> true
@@ -7015,6 +7037,7 @@ and compile_instance_of st cname uname tys =
 
 and compile_instance_body st cname uname tys =
   let tf = Hashtbl.find st.prog.fns uname in
+  Ranges.ensure st.prog tf;
   let sg = tf.fsig in
   let sub = List.combine (List.map fst sg.stparams) tys in
   (* a yielding function run through as a plain one: it gives nothing back but how it ended *)
@@ -7528,6 +7551,11 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
   Escape.compute_builders prog;
   Escape.compute_arrays prog;
   if not !u_inferring then begin
+    (* pass 10a: which checks each function can go without (ranges.ml) *)
+    Ranges.reset ();
+    (* the program's own functions now; one of the prelude when its code is first written *)
+    Hashtbl.iter (fun _ (f : tfn) -> if f.fsig.smodule <> "core" then Ranges.ensure prog f) prog.fns;
+    List.iter (fun (n, b, _, ps, _) -> Ranges.ensure_test prog n ps b) prog.tests;
     (* which results are unique without being declared so: see u_inferred *)
     Hashtbl.reset u_inferred;
     let main_u = match prog.main with Some m -> m | None -> "" in

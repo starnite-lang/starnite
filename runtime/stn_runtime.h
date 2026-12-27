@@ -1397,6 +1397,69 @@ STN_DIV_U(uint32_t, u32)
 STN_DIV_U(uint16_t, u16)
 STN_DIV_U(uint8_t, u8)
 
+/* ---- checks the range analysis removed (sections 12.3 and 17.2) ---- */
+/* Where the compiler shows that a sum fits, an index is inside its array, a divisor is not zero or
+   a ref is good, the generated code says so by calling the _sure form: plain C. A debug build, and
+   any build with STN_CHECK_RANGES, makes the test all the same and stops if it fails: that is a
+   fault of the compiler, not of the program, as for STN_ASSUME_UNIQUE. */
+_Noreturn void stn_range_fault(const char* file, int line, int col);
+#if defined(STN_DEBUG) || defined(STN_CHECK_RANGES)
+#define STN_SURE_NOT(cond, f, l, c) do { if (cond) stn_range_fault(f, l, c); } while (0)
+#define STN_ARITH_SURE(T, N)                                                                 \
+    static inline T stn_add_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        T r; if (__builtin_add_overflow(a, b, &r)) stn_range_fault(f, l, c); return r; }     \
+    static inline T stn_sub_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        T r; if (__builtin_sub_overflow(a, b, &r)) stn_range_fault(f, l, c); return r; }     \
+    static inline T stn_mul_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        T r; if (__builtin_mul_overflow(a, b, &r)) stn_range_fault(f, l, c); return r; }
+#define STN_DIV_SURE(T, N, WRAPS)                                                            \
+    static inline T stn_div_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        if (b == 0 || (WRAPS)) stn_range_fault(f, l, c); return a / b; }                     \
+    static inline T stn_rem_sure_##N(T a, T b, const char* f, int l, int c) {                \
+        if (b == 0 || (WRAPS)) stn_range_fault(f, l, c); return a % b; }
+static inline int64_t stn_index_sure(int64_t i, int64_t len, const char* file, int line, int col) {
+    if ((uint64_t)i >= (uint64_t)len) stn_range_fault(file, line, col);
+    return i;
+}
+static inline uint32_t stn_pool_at_sure(const StnPool* p, stn_ref r, const char* file, int line, int col) {
+    if (!stn_pool_has(p, r, file, line, col)) stn_range_fault(file, line, col);
+    return r.slot;
+}
+#else
+#define STN_SURE_NOT(cond, f, l, c) ((void)0)
+#define STN_ARITH_SURE(T, N)                                                                 \
+    static inline __attribute__((always_inline)) T stn_add_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a + b); } \
+    static inline __attribute__((always_inline)) T stn_sub_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a - b); } \
+    static inline __attribute__((always_inline)) T stn_mul_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a * b); }
+#define STN_DIV_SURE(T, N, WRAPS)                                                            \
+    static inline __attribute__((always_inline)) T stn_div_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a / b); } \
+    static inline __attribute__((always_inline)) T stn_rem_sure_##N(T a, T b, const char* f, int l, int c) { (void)f; (void)l; (void)c; return (T)(a % b); }
+static inline __attribute__((always_inline)) int64_t stn_index_sure(int64_t i, int64_t len, const char* file, int line, int col) {
+    (void)len; (void)file; (void)line; (void)col;
+    return i;
+}
+static inline __attribute__((always_inline)) uint32_t stn_pool_at_sure(const StnPool* p, stn_ref r, const char* file, int line, int col) {
+    (void)p; (void)file; (void)line; (void)col;
+    return r.slot;
+}
+#endif
+STN_ARITH_SURE(int64_t, i64)
+STN_ARITH_SURE(int32_t, i32)
+STN_ARITH_SURE(int16_t, i16)
+STN_ARITH_SURE(int8_t, i8)
+STN_ARITH_SURE(uint64_t, u64)
+STN_ARITH_SURE(uint32_t, u32)
+STN_ARITH_SURE(uint16_t, u16)
+STN_ARITH_SURE(uint8_t, u8)
+STN_DIV_SURE(int64_t, i64, b == -1 && a == INT64_MIN)
+STN_DIV_SURE(int32_t, i32, b == -1 && a == INT32_MIN)
+STN_DIV_SURE(int16_t, i16, b == -1 && a == INT16_MIN)
+STN_DIV_SURE(int8_t, i8, b == -1 && a == INT8_MIN)
+STN_DIV_SURE(uint64_t, u64, 0)
+STN_DIV_SURE(uint32_t, u32, 0)
+STN_DIV_SURE(uint16_t, u16, 0)
+STN_DIV_SURE(uint8_t, u8, 0)
+
 /* conversions that trap when the value does not fit */
 _Noreturn void stn_conv_trap(const char* to, const char* file, int line, int col);
 
