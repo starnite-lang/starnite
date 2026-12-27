@@ -349,7 +349,16 @@ let run (f : func) : bool =
                | Bin (SDiv, x, C k) when Opt.is_pow2 k && (let r = at x in not (is_bottom r) && nonneg r) -> i.op <- Bin (UDiv, x, C k); did := true
                | _ -> ())) b.body;
           if !extra <> [] then
-            b.body <- List.concat_map (fun i -> match List.assq_opt i !extra with Some z -> [ i; z ] | None -> [ i ]) b.body);
+            b.body <- List.concat_map (fun i -> match List.assq_opt i !extra with Some z -> [ i; z ] | None -> [ i ]) b.body;
+          (* a branch on what a branch that leads here already went one way on *)
+          (match b.term with
+           | Br ((V _ as c), t, e, _) when t <> e ->
+               let known = ref None in
+               edges st b.bid (-1) (fun c' taken -> if !known = None && c' = c then known := Some taken);
+               (match !known with
+                | Some taken -> b.term <- Jmp (if taken then t else e); did := true
+                | None -> ())
+           | _ -> ()));
       !did
     end
   end
