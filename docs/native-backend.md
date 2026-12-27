@@ -78,9 +78,9 @@ CI runs all of it in the job `native`.
 ## Numbers (2026-12-27, one machine, 4 cores, GCC 13.3, rustc 1.100)
 
 `bench/native.sh` builds every benchmark program both ways and runs each case: best wall time of
-5, peak memory, build time, size of the executable. Over 81 cases the native build takes 1.07
-times the C backend's time (geometric mean); the worst case is 1.5 times (trees, and the
-`Deque` of the standard library), the best 0.71. Peak memory is the same to within 0.5 MiB in
+5, peak memory, build time, size of the executable. Over 81 cases the native build takes 1.06
+times the C backend's time (geometric mean); the worst cases are 1.5 to 1.6 times (trees, the
+`Deque` of the standard library, and iter3 on some runs), the best 0.71. Peak memory is the same to within 0.5 MiB in
 every case but `write`, whose peak follows how fast its output is read. A build takes 0.06 to 0.16 s against 0.09 to 1.0 s (the runtime already cached), and
 the executables are within 10% of each other in size (106 to 154 KiB against 106 to 165).
 
@@ -113,10 +113,12 @@ Where the native backend is behind the C backend, and why as far as is known:
 
 - Recursion (trees 1.5 times, build 1.37): GCC inlines a function into itself a level or two and
   sets up a frame only on the path that needs one.
-- Iterators kept as iterators (`STN_NO_FUSE=1`, 1.3 against 0.56 ns): a state machine entered
-  through a `switch`, which GCC makes a jump table.
+- Iterators kept as iterators (`STN_NO_FUSE=1`, 1.2 against 0.56 ns per value): calls through
+  a pointer to a function that keeps its state in memory. Not looked into further.
 - A loop whose bound GCC learns from a string comparison (closures named and each, 1.3 times).
-- loop3 and iter3 (1.3 to 1.4 times): GCC unrolls and reduces the multiplication.
+- loop3 and iter3 (1.3 to 1.6 times, and the figure moves from build to build): GCC unrolls and
+  reduces the multiplication; how a short loop lies in memory matters too, and only loop tops
+  are aligned here, to 16 bytes, where the C backend asks GCC for 64.
 
 Not measured: anything on a second machine or a second processor family; compile time of large
 programs (the largest here is 2,300 lines of C before the runtime's header); memory the compiler itself uses.

@@ -837,9 +837,12 @@ let select (pool : pool) (local : string -> bool) (f : func) : mfunc =
       (match b.term with
        | Br (V c, _, _, _) when is_cmp c -> deferred.(c) <- true
        | Br (V c, _, _, _) when nuses.(c) = 1 -> (
-           match List.rev (List.filter (fun i -> i.op <> Nop) b.body) with
-           | { op = Ovf _; dst2 } :: _ when dst2 = c -> fused.(c) <- true
-           | _ -> ())
+           (* the check is the last thing the block does, but for stores, which leave the flags alone *)
+           let rec last = function
+             | { op = Store _ } :: rest -> last rest
+             | { op = Ovf _; dst2 } :: _ when dst2 = c -> fused.(c) <- true
+             | _ -> () in
+           last (List.rev (List.filter (fun i -> i.op <> Nop) b.body)))
        | _ -> ()));
   let st = { f; pool; local; def; nuses; deferred; fused; out = []; freq = 1.0; nlabel = f.nblocks; out_size = 0; hoisted = [] } in
   (* Cold blocks: those that end in a trap, those a branch marked unlikely leads to, and those

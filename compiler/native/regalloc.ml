@@ -321,8 +321,18 @@ let run (m : Isel.mfunc) : X.insn list =
   let npush = List.length saved in
   let frame = ref ((!off + 15) / 16 * 16) in
   (* the stack is a multiple of 16 bytes at every call; a function that makes none need not care *)
-  let has_call = Array.exists (fun mi -> match mi.ins with X.Call _ | X.CallInd _ -> true | _ -> false) code in
-  if has_call && (8 + 8 * npush + !frame) mod 16 <> 0 then frame := !frame + 8;
+  let is_call k = (match code.(k).ins with X.Call _ | X.CallInd _ -> true | _ -> false) in
+  let returns k = not (k + 1 < n && code.(k + 1).ins = X.Ud2) in
+  let has_call = ref false and has_trap = ref false in
+  for k = 0 to n - 1 do
+    if is_call k then (if returns k || (match code.(k).ins with X.CallInd _ -> true | _ -> false) then has_call := true else has_trap := true)
+  done;
+  (* A function whose only calls are of traps, which do not come back, lines the stack up at
+     each of them, off the path that runs: unless one of them takes arguments on the stack,
+     which are placed from where the stack is before that. *)
+  let late_pad =
+    if not !has_call && !has_trap && m.Isel.out_size = 0 && (8 + 8 * npush + !frame) mod 16 <> 0 then 8 else 0 in
+  if (!has_call || (!has_trap && late_pad = 0)) && (8 + 8 * npush + !frame) mod 16 <> 0 then frame := !frame + 8;
   let frame = !frame in
   (* ---- the final instructions ---- *)
   let out = ref [] in
@@ -413,6 +423,7 @@ let run (m : Isel.mfunc) : X.insn list =
         List.iter (fun i ->
             if is_float i.vreg then put (fix (fload i.phys i.vreg (X.Mem (home_of i.vreg))))
             else put (fix (X.Mov (natural i.vreg, X.Reg i.phys, X.Mem (home_of i.vreg))))) around in
+      if late_pad > 0 && is_call k then put (X.Alu (X.Sub, X.Q, X.Reg X.rsp, X.Imm (Int64.of_int late_pad)));
       let u, d = du mi.ins in
       let sp = List.sort_uniq compare (List.filter spilled (u @ d)) in
       if sp = [] then emit_final mi (map_regs phys_of mi.ins)
@@ -515,7 +526,21 @@ let run (m : Isel.mfunc) : X.insn list =
   (* A register set to zero is cleared with an exclusive or, which is shorter, where the flags
      that destroys are not read: the next instruction that touches the flags writes them, with
      no jump or label on the way. *)
-  let final = Array.of_list (List.rev !out) in
+  (* a jump to what comes next is nothing (the list is still last first here) *)
+  let tidy = List.fold_left (fun acc i ->
+      match i, acc with
+      | X.Jmp l, X.Label l' :: _ when l = l' -> acc
+      | _ -> i :: acc) [] !out in
+  (* the top of a loop, which a jump further down comes back to, starts on a 16-byte boundary:
+     how fast a short loop runs depends on where it lies *)
+  let seen = Hashtbl.create 16 and tops = Hashtbl.create 16 in
+  List.iter (fun i ->
+      match i with
+      | X.Label l -> Hashtbl.replace seen l ()
+      | X.Jmp l | X.Jcc (_, l) -> if Hashtbl.mem seen l then Hashtbl.replace tops l ()
+      | _ -> ()) tidy;
+  let tidy = List.concat_map (fun i -> match i with X.Label l when Hashtbl.mem tops l -> [ X.Align 16; i ] | _ -> [ i ]) tidy in
+  let final = Array.of_list tidy in
   let nf = Array.length final in
   let flags_dead k =
     let rec go j steps =
