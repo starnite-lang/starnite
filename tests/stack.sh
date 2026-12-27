@@ -45,17 +45,32 @@ while read -r f; do
     pass=$((pass + $(grep -c '^pass$' "$r")))
     fail=$((fail + $(grep -c '^FAILED$' "$r")))
 done < "$tmp/list"
-# Where data built here is placed (section 10.4): the corpus shows only that a program does the
-# same either way, so a change that stopped placing anything would pass it. The functions of
-# tests/run/built_here.stn that should build on the value stack, and the ones that should not.
-(cd "$root" && "$starnite" emit-c --release tests/run/built_here.stn) > "$tmp/built_here.c" 2>&1
-placed=$(awk '/^(STN_HOT )?static [^;]*\) \{$/ { fn = $0 } /stn_vs_alloc\(STN_VS_ROUND\(sizeof\(struct box_/ { print fn }' "$tmp/built_here.c" \
-    | sed -n 's/.*fn_built_here__\([a-z_]*[a-z]\).*/\1/p' | sed 's/__n[0-9_]*$//' | sort -u | tr '\n' ' ')
-for f in count_down zigzag with_builder one_let first_over in_branches; do
-    case " $placed " in *" $f "*) pass=$((pass + 1));; *) echo "FAIL stack/built_here: $f is not built on the value stack"; fail=$((fail + 1));; esac
-done
-for f in last_only after_string kept; do
-    case " $placed " in *" $f "*) echo "FAIL stack/built_here: $f is built on the value stack"; fail=$((fail + 1));; *) pass=$((pass + 1));; esac
-done
+# Where data built here is placed (sections 10.3 and 10.4): the corpus shows only that a program
+# does the same either way, so a change that stopped placing anything would pass it. For a program
+# of tests/run, the functions that should build cells on the value stack, or have a region of the
+# call, and the ones that should do neither.
+placed_in() {   # file, the C pattern that marks a placement: the functions of the file it is in
+    name=$(basename "$1" .stn)
+    (cd "$root" && "$starnite" emit-c --release "$1") 2>/dev/null \
+        | awk -v pat="$2" '/^(STN_HOT )?static [^;]*\) \{$/ { fn = $0 } index($0, pat) { print fn }' \
+        | sed -n "s/.*fn_${name}__\([a-z_]*[a-z]\).*/\1/p" | sed 's/__n[0-9_]*$//' | sort -u | tr '\n' ' '
+}
+expect() {   # what, the placed functions, should, should not
+    for f in $3; do
+        case " $2 " in *" $f "*) pass=$((pass + 1));; *) echo "FAIL stack/$1: $f is not placed"; fail=$((fail + 1));; esac
+    done
+    for f in $4; do
+        case " $2 " in *" $f "*) echo "FAIL stack/$1: $f is placed"; fail=$((fail + 1));; *) pass=$((pass + 1));; esac
+    done
+}
+vs_cell='stn_vs_alloc(STN_VS_ROUND(sizeof(struct box_'
+region='stn_region _rg'
+expect "built_here on the value stack" "$(placed_in tests/run/built_here.stn "$vs_cell")" \
+    "count_down zigzag with_builder one_let first_over in_branches" "last_only after_string kept"
+expect "built_here in the region" "$(placed_in tests/run/built_here.stn "$region")" \
+    "after_string" "last_only kept count_down"
+expect "call_region in the region" "$(placed_in tests/run/call_region.stn "$region")" \
+    "list_after_string list_after_builder array_after_string big_array early failing breaking nested grow_while_looping" \
+    "inside deep from_closure over_iter by_value by_trait"
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

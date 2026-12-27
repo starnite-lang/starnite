@@ -62,6 +62,8 @@ let reason name =
   | "stn_vs_array_new" | "stn_vs_array_grow" | "STN_VS_PUSH" -> "it builds an array on the value stack, which can take a block for it"
   | "stn_vs_str_concat_n" -> "it joins a string on the value stack, which can take a block for it"
   | "stn_vs_alloc" -> "it makes a cell of a builder's result on the value stack, which can take a block for it"
+  | "stn_rg_array_new" | "stn_rg_array_grow" | "STN_RG_PUSH" -> "it builds an array in the region of the call, which can take a block for it"
+  | "stn_rg_alloc" -> "it makes a cell in the region of the call, which can take a block for it"
   | "stn_array_new" | "stn_array_filled" | "stn_array_filled_i64" | "stn_array_slice" | "stn_array_order_i64" | "stn_array_apply_order" -> "it builds an array"
   | "stn_array_hand_over" -> "it can grow an array"
   | "stn_sort_buffer" -> "it makes a buffer for a sort"

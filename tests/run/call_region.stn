@@ -1,0 +1,219 @@
+# The region of a call (section 10.3): a list built in a loop, or an array that grows, whose loop
+# body puts something else on the value stack first (a joined string, a comprehension, a
+# builder's result) cannot take a mark of its own there, since that mark would be given back
+# first. It is made in the region of the call instead, which the call gives back whole on every
+# way out: the end of the function, a return from inside the loop, a failure, a break. A var
+# declared inside a loop, a function that calls itself, a push inside a closure and a loop over
+# an iterator keep the heap, and every way gives the same answers.
+
+type List = Nil | Cons(head: Int, tail: List)
+type Oops = Oops(at: Int)
+
+fn sum(l: List) -> Int:
+    match l:
+        Nil -> 0
+        Cons(v, t) -> v + sum(t)
+
+fn length(l: List, k: Int) -> Int:
+    match l:
+        Nil -> k
+        Cons(_, t) -> length(t, k + 1)
+
+# writes over what the value stack gave back
+fn scribble(n: Int) -> Int:
+    let ys = [4702111234474983744 + 0 * i for i in 0..n]
+    len(ys)
+
+fn pair(a: Int, b: Int) -> List:
+    Cons(a, Cons(b, Nil))
+
+fn list_after_string(n: Int) -> Int:
+    var xs = Nil
+    for i in 0..n:
+        let s = f"item {i}"
+        xs = Cons(len(s), xs)
+    let w = scribble(64)
+    sum(xs) + w
+
+fn list_after_builder(n: Int) -> Int:
+    var ys = Nil
+    for i in 0..n:
+        var xs = pair(i, i)
+        ys = Cons(sum(xs), ys)
+    sum(ys)
+
+fn array_after_string(n: Int) -> Int:
+    var arr: Array[Int] = []
+    for i in 0..n:
+        let s = f"number {i} of {n}"
+        arr.push(len(s))
+        let t = [k * 2 for k in 0..3]
+        arr.push(t[1])
+    let w = scribble(64)
+    var total = 0
+    for x in arr:
+        total += x
+    total + w + len(arr)
+
+# large enough to need blocks of every size and one larger than the largest
+fn big_array(n: Int) -> Int:
+    var arr: Array[Int] = []
+    var i = 0
+    while i < n:
+        let s = f"<{i}>"
+        arr.push(len(s) + i)
+        i += 1
+    arr[n - 1] + len(arr)
+
+fn early(n: Int, stop: Int) -> Int:
+    var xs = Nil
+    for i in 0..n:
+        let s = f"<{i}>"
+        xs = Cons(len(s), xs)
+        if length(xs, 0) == stop:
+            return sum(xs)
+    return -1
+
+fn failing(n: Int, bad: Int) -> Int ! Oops:
+    var arr: Array[Int] = []
+    for i in 0..n:
+        let s = f"<{i}>"
+        if i == bad:
+            fail(Oops(i))
+        arr.push(len(s))
+    len(arr)
+
+fn breaking(n: Int) -> Int:
+    var xs = Nil
+    var i = 0
+    while true:
+        let s = f"<{i}>"
+        if i >= n:
+            break
+        xs = Cons(len(s), xs)
+        i += 1
+    sum(xs)
+
+# a call of each in the region of another: each has its own
+fn nested(n: Int) -> Int:
+    var arr: Array[Int] = []
+    for i in 0..n:
+        let s = f"<{i}>"
+        arr.push(list_after_string(i) + len(s))
+    var t = 0
+    for x in arr:
+        t += x
+    t
+
+# keeps the heap: declared inside the loop
+fn inside(n: Int) -> Int:
+    var t = 0
+    for i in 0..n:
+        var xs = Nil
+        for j in 0..3:
+            let s = f"{j}"
+            xs = Cons(len(s) + i, xs)
+        t += sum(xs)
+    t
+
+# keeps the heap: calls itself
+fn deep(n: Int) -> Int:
+    if n == 0:
+        return 0
+    var xs = Nil
+    for i in 0..3:
+        let s = f"{i}"
+        xs = Cons(len(s), xs)
+    sum(xs) + deep(n - 1)
+
+# keeps the heap: pushed from a closure
+fn from_closure(n: Int) -> Int:
+    var arr: Array[Int] = []
+    let add = fn(x: Int): x * 2
+    for i in 0..n:
+        let s = f"{i}"
+        arr.push(add(len(s)))
+    len(arr) + arr[0]
+
+# keep the heap: they call themselves through a function value and through a trait's method, and
+# each call open at once would hold a region of its own
+fn apply(k: fn(Int) -> Int, n: Int) -> Int:
+    k(n)
+
+fn by_value(n: Int) -> Int:
+    if n == 0:
+        return 0
+    var xs = Nil
+    for i in 0..3:
+        let s = f"<{i}>"
+        xs = Cons(len(s), xs)
+    sum(xs) + apply(by_value, n - 1)
+
+trait Again:
+    fn again(w: Self, n: Int) -> Int
+
+type Walker = struct(id: Int)
+
+impl Again for Walker:
+    fn again(w: Walker, n: Int) -> Int:
+        by_trait(w, n)
+
+fn by_trait(w: Walker, n: Int) -> Int:
+    if n == 0:
+        return 0
+    var xs = Nil
+    for i in 0..3:
+        let s = f"<{i}>"
+        xs = Cons(len(s), xs)
+    sum(xs) + w.again(n - 1)
+
+# large enough to grow past the largest block, pushed onto while it is looped over
+fn grow_while_looping(n: Int) -> Int:
+    var arr: Array[Int] = []
+    var i = 0
+    while i < n:
+        let s = f"<{i}>"
+        arr.push(len(s) + i)
+        i += 1
+    var t = 0
+    for x in arr:
+        if x < 40:
+            let u = f"<{x}>"
+            arr.push(len(u))
+        t += x
+    t + len(arr)
+
+fn count(n: Int) -> yield Int:
+    var i = 0
+    while i < n:
+        yield i
+        i += 1
+
+# keeps the heap: pushed in a loop over an iterator
+fn over_iter(n: Int) -> Int:
+    var arr: Array[Int] = []
+    for x in count(n):
+        let s = f"{x}"
+        arr.push(len(s))
+    len(arr)
+
+fn main():
+    print(f"{list_after_string(100)}")
+    print(f"{list_after_builder(10)}")
+    print(f"{array_after_string(500)}")
+    print(f"{big_array(20000)}")
+    print(f"{early(50, 7)} {early(3, 7)}")
+    match try failing(10, 4):
+        Ok(v) -> print(f"ok {v}")
+        Err(Oops(at)) -> print(f"failed at {at}")
+    match try failing(10, 40):
+        Ok(v) -> print(f"ok {v}")
+        Err(Oops(at)) -> print(f"failed at {at}")
+    print(f"{breaking(30)}")
+    print(f"{nested(30)}")
+    print(f"{inside(5)} {deep(5)} {from_closure(5)} {over_iter(12)}")
+    print(f"{by_value(50)} {by_trait(Walker(id = 1), 50)} {grow_while_looping(100000)}")
+    var calls = 0
+    for k in 0..2000:
+        calls += array_after_string(20) - 160
+    print(f"{calls}")

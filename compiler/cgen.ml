@@ -414,6 +414,8 @@ and drop_stmt st t e =
   | TNamed ("__stack_closure", [ TNamed (name, _) ]) -> Printf.sprintf "%s_unbind(%s);" name e
   (* the mark of a scope that put values on the value stack: they are all given back at once *)
   | TNamed ("__vs_mark", _) -> Printf.sprintf "stn_vs_release(%s);" e
+  (* the region of the call, given back on the way out of it *)
+  | TNamed ("__region", _) -> Printf.sprintf "stn_rg_release(&%s);" e
   | TNamed (("__stack_array" | "__grown_array"), _) ->
       if st.debug then Printf.sprintf "if (%s->h.rc != 1) stn_trap(\"compiler bug\", \"\", 0, 0, \"an array kept on the stack was kept\");" e else ""
   | TStr -> Printf.sprintf "STN_STR_DROP(%s);" e
@@ -501,6 +503,7 @@ let region_taken = ref false   (* and whether it was written as a call of the co
    is built as usual. *)
 let spine_nodes : texpr list ref = ref []
 let spine_ok = ref false
+let spine_rg = ref false   (* and whether they go in the region of the call, not on the value stack *)
 let built_spine (e : texpr) = !spine_ok && List.memq e !spine_nodes
 let each_fn : Buffer.t option ref = ref None
 let each_bodies : (Buffer.t * ty) list ref = ref []
@@ -992,6 +995,23 @@ let vs_on () = stacks_on () && not !region_entry
    declaration that is written last for a vid says which it is. *)
 let vs_grown : (int, unit) Hashtbl.t = Hashtbl.create 16
 let grows_on_vs (v : var) = Hashtbl.mem vs_grown v.vid
+(* the same for the arrays that grow in the region of the call (Escape.in_region) *)
+let rg_grown : (int, unit) Hashtbl.t = Hashtbl.create 16
+let grows_in_region (v : var) = Hashtbl.mem rg_grown v.vid
+let grows_off_heap (v : var) = grows_on_vs v || grows_in_region v
+(* whether the function being written has a region of its call, `_rg` (section 10.3): declared at
+   its start when the escape analysis put something of its own there, and released by its
+   outermost frame on every way out. A closure's code and the body of a loop written as a function
+   of its own have none, and nothing of the region is made there. *)
+let region_active = ref false
+let is_data_var (v : var) = match repr v.vty with TArray _ -> false | _ -> true
+(* a var whose every value is data built here, on the value stack or in the region of the call *)
+let built_var (v : var) =
+  is_data_var v && vs_on () && (Escape.built_here v || (Escape.in_region v && !region_active))
+let uses_region (body : texpr) =
+  let found = ref false in
+  Escape.each_expr (fun (s : tstmt) -> match s.st with SVar (v, _) when Escape.in_region v -> found := true | _ -> ()) (fun _ -> ()) body;
+  !found
 
 let gen_hoist (g : gen) (whole : string) : string =
   let is_id c = c = '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') in
@@ -1698,6 +1718,11 @@ and may_change (a : texpr) (later : texpr) : bool =
 and parts fc (es : texpr list) : string list =
   let home = List.hd fc.frames in
   let vs = List.map (fun (x : texpr) ->
+      match x.e with
+      (* the old value of a var of data built here, a field of the cell that replaces it: it is
+         not counted, so it is taken as it is, with no count to raise *)
+      | XVar u when !spine_ok && built_var u -> tmp fc x.ty (expr fc x).c
+      | _ ->
       let v = tmp fc x.ty (own fc (expr fc x) x.ty) in
       if rc fc x.ty then home.owned <- (v, ts fc x.ty) :: home.owned;
       v) es in
@@ -1802,7 +1827,9 @@ and expr_at fc (e : texpr) : r =
       let inits = List.map2 (fun (n, _) v -> Printf.sprintf ".%s = %s" (fname n) v) fs vs in
       let inits = if inits = [] then [ "._empty = 0" ] else inits in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " inits)); owned = true }
-  | XVariant (_, _, i, es) -> construct ~region:((!region_entry && Escape.region_site e) || (vs_on () && built_spine e)) fc t i (parts fc es)
+  | XVariant (_, _, i, es) ->
+      let here = vs_on () && built_spine e in
+      construct ~region:((!region_entry && Escape.region_site e) || here) ~where:(if here && !spine_rg then "&_rg" else "") fc t i (parts fc es)
   | XIf (c, a, b) -> (
       let cv = cond fc c in
       match repr t with
@@ -2065,15 +2092,17 @@ and assign_into fc res (e : texpr) t =
   if not (unreachable_value fc e) then line fc "%s = %s;" res (own fc x t);
   pop fc
 
-and construct ?(region = false) fc t i (vals : string list) : r =
+and construct ?(region = false) ?(where = "") fc t i (vals : string list) : r =
   let st = fc.st in
   let vs = variants st t in
   let v, _ = List.nth vs i in
   match layout st t with
   | LBoxed when region && vals <> [] ->
-      (* a cell of a builder's result, in the caller's region: never counted, never freed *)
+      (* a cell of a builder's result, in the caller's region: never counted, never freed; or a cell
+         of data built here, on the value stack or, given [where], in the region of the call *)
       let n = fresh st "_b" in
-      line fc "%s %s = (%s)stn_vs_alloc(STN_VS_ROUND(sizeof(struct box_%s)));" (ct fc t) n (ct fc t) (mangle t);
+      if where <> "" then line fc "%s %s = (%s)stn_rg_alloc(%s, STN_VS_ROUND(sizeof(struct box_%s)));" (ct fc t) n (ct fc t) where (mangle t)
+      else line fc "%s %s = (%s)stn_vs_alloc(STN_VS_ROUND(sizeof(struct box_%s)));" (ct fc t) n (ct fc t) (mangle t);
       line fc "%s->h = (stn_header){ .rc = 1, .tag = %d, .flags = STN_NOCOUNT };" n i;
       List.iteri (fun j x -> line fc "%s->u.%s.f%d = %s;" n (c_ident v.vname_) j x) vals;
       { c = n; owned = true }
@@ -3636,9 +3665,9 @@ and match_general ?tail fc t (s : texpr) arms : r =
 
 and closure ?on_stack ?register fc (lam : lambda) : string =
   (* a closure's code runs wherever the closure is called, so it never builds in a builder's region *)
-  let saved = !region_entry in
-  region_entry := false;
-  Fun.protect ~finally:(fun () -> region_entry := saved) (fun () -> closure_code ?on_stack ?register fc lam)
+  let saved = !region_entry and saved_rg = !region_active in
+  region_entry := false; region_active := false;
+  Fun.protect ~finally:(fun () -> region_entry := saved; region_active := saved_rg) (fun () -> closure_code ?on_stack ?register fc lam)
 
 and closure_code ?(on_stack = false) ?(register = true) fc (lam : lambda) : string =
   let st = fc.st in
@@ -4157,7 +4186,12 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       (* the loop holds its own reference, so the body may change the variable freely. An array
          that grows on the value stack needs none: a push can only add after the elements the
          loop reads, and what it moves from stays where it is until the scope ends *)
-      let grown = match a.e with XVar v -> grows_on_vs v | _ -> false in
+      let grown = match a.e with XVar v -> grows_off_heap v | _ -> false in
+      (* an array that grows on the value stack or in the region of the call may move when it
+         grows past the usual size of a block, with realloc, and leave nothing behind: each element
+         is read from where the array is now, which holds the same elements the loop started with,
+         and more after them *)
+      let moving = grown in
       let av = if grown then tmp fc a.ty (expr fc a).c else tmp fc a.ty (own fc (expr fc a) a.ty) in
       if not grown then own_in fc av a.ty;
       let i = fresh st "_i" in
@@ -4173,7 +4207,9 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       line fc "for (int64_t %s = 0; %s < %s; %s++) {" i i len i;
       fc.ind <- fc.ind + 1;
       push fc FLoop;
-      let x = tmp fc et (Printf.sprintf "%s[%s]" data i) in
+      let x =
+        if moving then tmp fc et (Printf.sprintf "((%s const*)%s->data)[%s]" (ct fc et) (expr fc a).c i)
+        else tmp fc et (Printf.sprintf "%s[%s]" data i) in
       let _, binds = pat_test fc et p x in
       bind_pattern fc binds;
       push fc FScope;
@@ -4559,7 +4595,7 @@ and local_push_array fc body =
   walk_texpr (fun e -> match e.e with
     | XCall (CBuiltin (("push@Array" | "clear@Array"), _),
              { a = ({ e = XVar v; _ } as receiver); _ } :: _, _)
-      when not v.vcell && not v.vcaptured && v.vkind = VLocal && not (grows_on_vs v)
+      when not v.vcell && not v.vcaptured && v.vkind = VLocal && not (grows_off_heap v)
            && not (List.mem v.vid fc.unique_arrays)
            && (match Hashtbl.find_opt fc.vars v.vid with Some (VDirect _) -> true | _ -> false)
            && (match repr (ts fc v.vty) with TArray (TInt _ | TBool | TFloat | TF32 | TChar) -> true | _ -> false) ->
@@ -4605,7 +4641,7 @@ and single_array_call fc builtin body =
   walk_texpr (fun e ->
     match e.e with
     | XCall (CBuiltin (name, _), { a = ({ e = XVar v; _ } as receiver); _ } :: _, _)
-      when name = builtin && not v.vcell && not v.vcaptured && v.vkind = VLocal && not (grows_on_vs v)
+      when name = builtin && not v.vcell && not v.vcaptured && v.vkind = VLocal && not (grows_off_heap v)
            && (match Hashtbl.find_opt fc.vars v.vid with Some (VDirect _) -> true | _ -> false) ->
         (match !candidate with None -> candidate := Some (v, receiver) | Some _ -> allowed := false)
     | XLambda _ | XComp _ -> allowed := false
@@ -5723,8 +5759,10 @@ and stmt fc (s : tstmt) =
 and stmt_at fc (s : tstmt) =
   (* a value given to a name that holds data built here: what of it is built on the value stack *)
   let spine = match s.st with
-    | (SLet (TPVar v, e) | SVar (v, e)) when Escape.built_here v && vs_on () -> Some e
-    | SAssign (p, e) when p.path = [] && p.via = None && Escape.built_here p.root && vs_on () -> Some e
+    | (SLet (TPVar v, e) | SVar (v, e)) when Escape.built_here v && vs_on () -> Some (e, false)
+    | SAssign (p, e) when p.path = [] && p.via = None && Escape.built_here p.root && vs_on () -> Some (e, false)
+    | SVar (v, e) when Escape.in_region v && is_data_var v && vs_on () && !region_active -> Some (e, true)
+    | SAssign (p, e) when p.path = [] && p.via = None && Escape.in_region p.root && is_data_var p.root && vs_on () && !region_active -> Some (e, true)
     | _ -> None in
   match spine with
   | None ->
@@ -5734,16 +5772,16 @@ and stmt_at fc (s : tstmt) =
         spine_ok := false;
         Fun.protect ~finally:(fun () -> spine_ok := true) (fun () -> stmt_body fc s)
       end
-  | Some e ->
-      let nodes = !spine_nodes and ok = !spine_ok in
-      spine_nodes := Escape.spine_nodes e; spine_ok := true;
-      Fun.protect ~finally:(fun () -> spine_nodes := nodes; spine_ok := ok) (fun () -> stmt_body fc s)
+  | Some (e, rg) ->
+      let nodes = !spine_nodes and ok = !spine_ok and was_rg = !spine_rg in
+      spine_nodes := Escape.spine_nodes e; spine_ok := true; spine_rg := rg;
+      Fun.protect ~finally:(fun () -> spine_nodes := nodes; spine_ok := ok; spine_rg := was_rg) (fun () -> stmt_body fc s)
 
 and stmt_body fc (s : tstmt) =
   let st = fc.st in
   note fc (s.sl, "this statement");
   push fc FStmt;
-  (match s.st with SVar (v, _) -> Hashtbl.remove vs_grown v.vid | _ -> ());
+  (match s.st with SVar (v, _) -> Hashtbl.remove vs_grown v.vid; Hashtbl.remove rg_grown v.vid | _ -> ());
   (match s.st with
    | SVar (v, ({ e = XArray []; _ } as e)) when Escape.array_grows v && vs_on () ->
        (* an array that grows on the value stack: the end of its scope takes it back whole, and
@@ -5759,6 +5797,29 @@ and stmt_body fc (s : tstmt) =
        Hashtbl.replace vs_grown v.vid ();
        (* named apart from the variable, so that no use of it is taken for a move *)
        own_in fc (Printf.sprintf "(%s)" (var_name v)) (TNamed ("__grown_array", [ elt ]));
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SVar (v, ({ e = XArray []; _ } as e)) when Escape.in_region v && vs_on () && !region_active ->
+       (* an array that grows in the region of the call (section 10.3): no mark, since the region
+          is given back when the call ends; a debug build checks at the end of the scope that
+          nothing kept it *)
+       let elt = match repr (ts fc e.ty) with TArray et -> et | _ -> assert false in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       declare_var ~owned:false fc v (Printf.sprintf "stn_rg_array_new(&_rg, %s, 8)" (elem_ops st elt));
+       Hashtbl.replace rg_grown v.vid ();
+       own_in fc (Printf.sprintf "(%s)" (var_name v)) (TNamed ("__grown_array", [ elt ]));
+       fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
+   | SVar (v, e) when Escape.in_region v && is_data_var v && vs_on () && !region_active ->
+       (* data built here in the region of the call: every cell of it, and of each value the var
+          is given after, is made there, and given back when the call ends *)
+       let x = expr fc e in
+       let c = tmp fc e.ty (own fc x e.ty) in
+       let f = List.hd fc.frames in
+       fc.frames <- List.tl fc.frames;
+       emit_drops fc f;
+       declare_var ~owned:false fc v c;
+       u_declare fc v;
        fc.frames <- { fk = FStmt; owned = [] } :: fc.frames
    | SLet (TPVar v, ({ e = XArray es; _ } as e)) when Escape.array_stays v && stacks_on () ->
        (* an array that stays is built in the frame of its block (section 10.2) *)
@@ -5974,7 +6035,8 @@ and stmt_body fc (s : tstmt) =
        end;
        (* owned while the place is found, whose index may fail; the place then takes it over *)
        let home = List.hd fc.frames in
-       let counted = rc fc p.pty in
+       (* a var of data built here holds a cell that is not counted, or a variant with no fields *)
+       let counted = rc fc p.pty && not (p.path = [] && p.via = None && built_var p.root) in
        if counted then home.owned <- (nv, ts fc p.pty) :: home.owned;
        let lv = place_lvalue fc p in
        if counted then home.owned <- List.filter (fun (n, _) -> n <> nv) home.owned;
@@ -6404,6 +6466,8 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       (match (arg 0).a.e with
        | XVar v when grows_on_vs v ->
            line fc "STN_VS_PUSH(&%s, %s, %s);" lv (cty st (elt ())) x
+       | XVar v when grows_in_region v ->
+           line fc "STN_RG_PUSH(&_rg, &%s, %s, %s);" lv (cty st (elt ())) x
        | XVar v when List.mem v.vid fc.unique_arrays ->
            line fc "STN_PUSH_UNIQUE(&%s, %s, %s);" lv (cty st (elt ())) x
        | _ -> line fc "STN_PUSH(&%s, %s, %s);" lv (cty st (elt ())) x);
@@ -6972,6 +7036,13 @@ and compile_instance_body st cname uname tys =
   end;
   st.in_main := is_main;
   push fc FFun;
+  (* the region of the call (section 10.3), when something of the function's own goes there *)
+  region_active := false;
+  if vs_on () && not (lend || yields || each) && uses_region tf.fbody then begin
+    line fc "stn_region _rg = { 0 };";
+    own_in fc "_rg" (TNamed ("__region", []));
+    region_active := true
+  end;
   Hashtbl.reset code_locals;
   List.iter
     (fun (v, m, t) ->

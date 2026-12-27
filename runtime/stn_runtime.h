@@ -546,12 +546,16 @@ void      stn_array_push_slow8(StnArray** a, uint64_t word);
    next, so a scope that crosses the end of a block does not allocate each time. Single-threaded,
    like the free lists, until milestone 6. */
 typedef struct stn_vblock { struct stn_vblock* prev; size_t size; _Alignas(16) char data[]; } stn_vblock;
-typedef struct stn_vstack { char* top; char* end; stn_vblock* blk; } stn_vstack;
-typedef struct stn_vmark { char* top; stn_vblock* blk; } stn_vmark;
+/* An array that grows past the usual size of a block gets a block of its own, on a list apart (big),
+   and grows in it with realloc, as an array on the heap does, rather than by a copy that would keep
+   the old one to the end of its scope. A mark counts the blocks of that list (nbig), which realloc
+   may move but not add to, and its release frees those made after it. */
+typedef struct stn_vstack { char* top; char* end; stn_vblock* blk; stn_vblock* big; int64_t nbig; } stn_vstack;
+typedef struct stn_vmark { char* top; stn_vblock* blk; int64_t nbig; } stn_vmark;
 extern stn_vstack stn_vs;
 void* stn_vs_alloc_slow(size_t n);
 void  stn_vs_unwind(stn_vmark m);
-static inline __attribute__((always_inline)) stn_vmark stn_vs_mark(void) { return (stn_vmark){ stn_vs.top, stn_vs.blk }; }
+static inline __attribute__((always_inline)) stn_vmark stn_vs_mark(void) { return (stn_vmark){ stn_vs.top, stn_vs.blk, stn_vs.nbig }; }
 #ifdef STN_DEBUG
 /* a debug build poisons what a mark gives back, so a value still read after its scope reads the
    poison, as one read after it is freed from the heap does */
@@ -561,7 +565,7 @@ static inline __attribute__((always_inline)) void stn_vs_release(stn_vmark m) {
 #ifdef STN_DEBUG
     stn_vs_poison(m);
 #endif
-    if (__builtin_expect(m.blk == stn_vs.blk, 1)) stn_vs.top = m.top; else stn_vs_unwind(m);
+    if (__builtin_expect(m.blk == stn_vs.blk && m.nbig == stn_vs.nbig, 1)) stn_vs.top = m.top; else stn_vs_unwind(m);
 }
 /* n is a multiple of 16 */
 static inline __attribute__((always_inline)) void* stn_vs_alloc(size_t n) {
@@ -584,6 +588,41 @@ void stn_vs_array_grow(StnArray** pa);
 /* The parts joined, as a view of bytes on the value stack (or inline, when short): a view is not
    counted, and duplicating it copies its bytes, so a copy that is kept owns its own. */
 StnStr stn_vs_str_concat_n(int n, StnStr* parts);   /* borrows parts */
+
+/* ---- the region of a call (section 10.3) ----
+   A value that stays in its function but cannot take a mark of its own on the value stack, because
+   another scope's mark may be taken above it while it is still being built (a list built in a loop
+   whose body joins a string first), is put in the region of the call instead: a chain of blocks of
+   its own, with a bump pointer, given back whole on every way out of the function. A function has
+   one, made on its first allocation (a function that never uses it pays nothing but a zeroed
+   struct) and released by the code the compiler writes at each exit. The first block is small and
+   each next one twice the size, up to 64 KiB, so a call that puts little there takes little; the
+   blocks go back to a cache of each size, for the next call to take without malloc, up to 1 MiB
+   in all. Anything larger than the largest block (an array that has grown past it) gets a block of
+   its own, on a list apart (big), which an array alone in it grows in with realloc, as an array on
+   the heap does, rather than by a copy that would keep the old one to the end of the call. */
+typedef struct stn_region { char* top; char* end; stn_vblock* blk; stn_vblock* big; } stn_region;
+void* stn_rg_alloc_slow(stn_region* r, size_t n);
+void  stn_rg_free_blocks(stn_region* r);
+/* n is a multiple of 16 */
+static inline __attribute__((always_inline)) void* stn_rg_alloc(stn_region* r, size_t n) {
+    if (__builtin_expect((size_t)(r->end - r->top) >= n, 1)) { void* p = r->top; r->top += n; return p; }
+    return stn_rg_alloc_slow(r, n);
+}
+static inline __attribute__((always_inline)) void stn_rg_release(stn_region* r) {
+    if (r->blk || r->big) stn_rg_free_blocks(r);
+}
+/* An array in the region, with room for cap elements, and its growth (as on the value stack: in
+   place when it is the last thing in its block and the block has room) */
+StnArray* stn_rg_array_new(stn_region* r, const StnElemOps* ops, int64_t cap);
+void stn_rg_array_grow(stn_region* r, StnArray** pa);
+#define STN_RG_PUSH(r, pa, T, v) do {                                                 \
+        StnArray* stn_ra_ = *(pa);                                                    \
+        if (__builtin_expect(stn_ra_->len < stn_ra_->cap, 1))                         \
+            ((T*)stn_ra_->data)[stn_ra_->len++] = (v);                                \
+        else { T stn_rv_ = (v); stn_rg_array_grow((r), pa); stn_ra_ = *(pa);          \
+               ((T*)stn_ra_->data)[stn_ra_->len++] = stn_rv_; }                       \
+    } while (0)
 
 /* The room a comprehension starts with when its source says how many elements are coming: all of
    them, up to a bound past which it grows by doubling. */

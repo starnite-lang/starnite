@@ -806,7 +806,7 @@ let grow_arrays : (int, unit) Hashtbl.t = Hashtbl.create 16
 let array_grows (v : var) = Hashtbl.mem grow_arrays v.vid
 
 (* whether every push onto [v] in [body] finds the mark of [v] the innermost one open *)
-let pushes_safe (v : var) (body : texpr) : bool =
+let pushes_safe ?(marks = true) (v : var) (body : texpr) : bool =
   (* [held] is true inside an expression whose other parts may already hold the array: a push
      there would change, in place, a value that an argument or an operand read before it, which
      a copy on the heap would not (section 4.4). A push must stand as a statement of its own, or
@@ -816,7 +816,7 @@ let pushes_safe (v : var) (body : texpr) : bool =
     let w = ex opened true in
     match e.e with
     | XCall (CBuiltin ("push@Array", _), ({ a = { e = XVar x; _ }; _ } :: _ as targs), _) when x.vid = v.vid ->
-        if opened || held then ok := false;
+        if (marks && opened) || held then ok := false;
         List.iter (fun (ta : targ) -> w ta.a) targs
     | XVar _ | XLit _ | XFnRef _ | XNone -> ()
     | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
@@ -862,7 +862,7 @@ let pushes_safe (v : var) (body : texpr) : bool =
 (* whether every new value given to [v], data built on the value stack, is made where the mark of
    [v] is the innermost one open, and, inside a loop that [v] was declared outside of, holds the
    old value; the same walk as [pushes_safe]'s, with [looped] for the second *)
-let assigns_safe (v : var) (body : texpr) : bool =
+let assigns_safe ?(marks = true) (v : var) (body : texpr) : bool =
   let ok = ref true in
   let rec ex opened looped (e : texpr) =
     let w = ex opened looped in
@@ -894,7 +894,7 @@ let assigns_safe (v : var) (body : texpr) : bool =
     let w = ex opened looped in
     match s.st with
     | SAssign (p, e) when p.root.vid = v.vid ->
-        if opened || (looped && not (keeps v e)) then ok := false;
+        if (marks && opened) || (looped && not (keeps v e)) then ok := false;
         w e
     | SExpr e | SLet (_, e) | SVar (_, e) | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
     | SAssign (p, e) ->
@@ -919,7 +919,122 @@ let assigned (v : var) (body : texpr) : texpr list option =
     (fun _ -> ()) body;
   !found
 
-let compute_arrays_in (body : texpr) : unit =
+(* ---------- the region of a call (section 10.3) ---------- *)
+
+(* An array that grows, or a var of data built here, that would take a mark of its own on the value
+   stack but cannot, because another scope's mark may be taken above it before it is done (a push
+   or a new value after a nested block joined a string), is made in the region of the call
+   instead: blocks of the function's own, not the value stack, that it gives back whole on every
+   way out of it. Nothing else can be above it there, so the order of marks is no matter; what
+   still is: a push must stand as a statement of its own (`held`, as on the value stack), and a
+   new value given in a loop the var was declared outside of must hold the old one (`keeps`),
+   or the region would grow on every turn. The region lives as long as the call, not the var's
+   scope, so a var declared inside a loop is left on the heap, where each turn's would be freed;
+   and so is one in a function that may call itself, directly or through others, by name, a
+   trait's method or a function value ([recursive]), where each of the calls open at once would
+   hold a region of its own. The code that pushes or assigns must be the
+   function's own, not a closure's or the body of a loop over an iterator, which may be written
+   as a function of its own; and a value given to a var there calls no builder, whose `__in` copy
+   makes what it builds on the value stack. By the vid. *)
+let region_vars : (int, unit) Hashtbl.t = Hashtbl.create 16
+let in_region (v : var) = Hashtbl.mem region_vars v.vid
+
+(* the functions that may call themselves, directly or through others: by a named call, a method
+   of a trait (any impl of it that has the method; one that has not runs a default, which is not
+   followed, so the call is taken to reach any function), or a call of a function value (which may
+   be any function named as a value, or any closure or local function, which are inside the
+   function that writes them). Conservative: a cycle that is not there leaves a region out. *)
+let recursive : (string, unit) Hashtbl.t = Hashtbl.create 16
+
+let compute_recursive (prog : tprog) : unit =
+  Hashtbl.reset recursive;
+  (* the functions a call of a function value may reach *)
+  let as_values = ref [] in
+  Hashtbl.iter (fun name (f : tfn) ->
+      let taken = ref false in
+      each_expr (fun s -> match s.st with SLocalFn _ -> taken := true | _ -> ())
+        (fun e -> match e.e with
+           | XFnRef (g, _) -> as_values := g :: !as_values
+           | XLambda _ -> taken := true
+           | _ -> ()) f.fbody;
+      if !taken then as_values := name :: !as_values) prog.fns;
+  let everything = Hashtbl.fold (fun name _ acc -> name :: acc) prog.fns [] in
+  let callees = Hashtbl.create 64 in
+  Hashtbl.iter (fun name (f : tfn) ->
+      let cs = ref [] in
+      each_expr (fun _ -> ()) (fun e -> match e.e with
+          | XCall (CFn (g, _), _, _) -> cs := g :: !cs
+          | XCall (CClosure _, _, _) -> cs := !as_values @ !cs
+          | XCall (CTrait (tr, _, m, _, _), _, _) ->
+              (match Hashtbl.find_opt impls_of tr with
+               | Some impls ->
+                   List.iter (fun methods -> match List.assoc_opt m methods with
+                       | Some g -> cs := g :: !cs
+                       | None -> cs := everything @ !cs) impls
+               | None -> ())
+          | _ -> ()) f.fbody;
+      Hashtbl.replace callees name (List.sort_uniq compare !cs)) prog.fns;
+  Hashtbl.iter (fun name _ ->
+      let seen = Hashtbl.create 16 in
+      let rec reach g =
+        if g = name then raise Exit;
+        if not (Hashtbl.mem seen g) then begin
+          Hashtbl.replace seen g ();
+          List.iter reach (match Hashtbl.find_opt callees g with Some l -> l | None -> [])
+        end in
+      try List.iter reach (match Hashtbl.find_opt callees name with Some l -> l | None -> [])
+      with Exit -> Hashtbl.replace recursive name ()) callees
+
+(* whether [v] is declared where a region of the call can hold it: outside every loop, closure
+   and local function of the body, with every push onto it and every assignment to it in the
+   function's own code, outside a closure, a local function and a loop over an iterator *)
+let region_home (v : var) (body : texpr) : bool =
+  let ok = ref true and declared = ref false in
+  let site inner = if inner then ok := false in
+  let iter_block (ss : tstmt list) =
+    match ss with
+    | { st = SVar (iv, _); _ } :: _ -> String.length iv.vname > 7 && String.sub iv.vname 0 7 = "__iter_"
+    | _ -> false in
+  let rec ex looped inner (e : texpr) =
+    let w = ex looped inner in
+    match e.e with
+    | XCall (CBuiltin ("push@Array", _), ({ a = { e = XVar x; _ }; _ } :: _ as targs), _) when x.vid = v.vid ->
+        site inner; List.iter (fun (ta : targ) -> w ta.a) targs
+    | XVar _ | XLit _ | XFnRef _ | XNone -> ()
+    | XFStr es | XTuple es | XArray es | XStruct (_, _, es) | XVariant (_, _, _, es) -> List.iter w es
+    | XCall (callee, targs, _) ->
+        (match callee with CClosure c -> w c | CFn _ | CBuiltin _ | CTrait _ -> ());
+        List.iter (fun (ta : targ) -> w ta.a) targs
+    | XField (b, _, _) | XTupleGet (b, _) | XNeg b | XNot b | XTry b | XConv b | XFail b | XPack b -> w b
+    | XIndex (a, b) | XBin (_, a, b) -> w a; w b
+    | XSlice (a, b, c) | XIf (a, b, c) -> w a; w b; w c
+    | XBlock (ss, r) ->
+        let inner = inner || iter_block ss in
+        List.iter (stmt looped inner) ss; ex looped inner r
+    | XMatch (sc, arms) -> w sc; List.iter (fun (a : tarm) -> Option.iter w a.guard; w a.body) arms
+    | XLambda lam -> ex true true lam.lbody
+    | XComp (b, comps) ->
+        ex true inner b;
+        List.iter (fun (c : tcomp) -> (match c.csrc with IRange (a, b) -> w a; w b | IArray (a, _) -> w a); Option.iter (ex true inner) c.ccond) comps
+  and stmt looped inner (s : tstmt) =
+    let w = ex looped inner in
+    match s.st with
+    | SVar (x, e) when x.vid = v.vid -> declared := true; if looped || inner then ok := false; w e
+    | SAssign (p, e) when p.root.vid = v.vid -> site inner; w e
+    | SExpr e | SLet (_, e) | SVar (_, e) | SReturn e | SAssert (e, _) | SAssertFails (_, e) | SCheck e | SYield e | SLend e -> w e
+    | SAssign (p, e) ->
+        Option.iter w p.via;
+        List.iter (function PIndex i -> w i | PField _ | PTupleIx _ -> ()) p.path;
+        w e
+    | SBreak | SContinue -> ()
+    | SWhile (c, b) -> ex true inner c; ex true inner b
+    | SFor (_, it, b) -> (match it with IRange (a, c) -> w a; w c | IArray (a, _) -> w a); ex true inner b
+    | SLocalFn (_, lam) -> ex true true lam.lbody
+  in
+  ex false false body;
+  !ok && !declared
+
+let compute_arrays_in ?(region = false) (body : texpr) : unit =
   let found = ref [] in
   (* data built here: the names, and what each is given *)
   let here = ref [] in
@@ -954,12 +1069,18 @@ let compute_arrays_in (body : texpr) : unit =
   List.iter (fun (v : var) ->
       if Hashtbl.mem growing v.vid then begin
         if Hashtbl.mem live v.vid && pushes_safe v body then Hashtbl.replace grow_arrays v.vid ()
+        else if region && Hashtbl.mem live v.vid && pushes_safe ~marks:false v body && region_home v body then
+          Hashtbl.replace region_vars v.vid ()
       end
       else if Hashtbl.mem live v.vid then
         Hashtbl.replace (if repr v.vty = TStr then stack_strings else if is_data v.vty then region_lets else stack_arrays) v.vid ()) !found;
-  List.iter (fun ((v : var), _) ->
+  List.iter (fun ((v : var), xs) ->
       if Hashtbl.mem live v.vid && ((not (Hashtbl.mem rebuilding v.vid)) || assigns_safe v body) then
-        Hashtbl.replace built_here_vars v.vid ()) !here
+        Hashtbl.replace built_here_vars v.vid ()
+      else if region && Hashtbl.mem live v.vid && Hashtbl.mem rebuilding v.vid && assigns_safe ~marks:false v body
+              && region_home v body
+              && List.for_all (fun x -> List.for_all (fun (n : texpr) -> match n.e with XCall _ -> false | _ -> true) (spine_nodes x)) xs then
+        Hashtbl.replace region_vars v.vid ()) !here
 
 let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset stack_arrays;
@@ -970,6 +1091,9 @@ let compute_arrays (prog : tprog) : unit =
   Hashtbl.reset growing;
   Hashtbl.reset rebuilding;
   Hashtbl.reset built_here_vars;
-  Hashtbl.iter (fun _ (f : tfn) -> if not (List.mem "yield" f.fsig.smods) then compute_arrays_in f.fbody) prog.fns;
-  List.iter (fun (_, body, _, _, where) -> List.iter compute_arrays_in (body :: Option.to_list where)) prog.tests
+  Hashtbl.reset region_vars;
+  compute_recursive prog;
+  Hashtbl.iter (fun name (f : tfn) ->
+      if not (List.mem "yield" f.fsig.smods) then compute_arrays_in ~region:(not (Hashtbl.mem recursive name)) f.fbody) prog.fns;
+  List.iter (fun (_, body, _, _, where) -> List.iter (fun b -> compute_arrays_in b) (body :: Option.to_list where)) prog.tests
 

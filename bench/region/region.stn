@@ -1,0 +1,38 @@
+# The region of a call (section 10.3): for each starting number, the path of its Collatz sequence
+# is kept as an array of the lengths of each step's label and as a list of the steps, each made
+# after the label is joined as a string, then read and let go. The string takes a mark on the
+# value stack before each push, so the array and the list cannot take marks of their own there;
+# they go in the region of the call, which is given back when the call returns.
+
+type Path = End | Step(n: Int, rest: Path)
+
+fn top(p: Path, best: Int) -> Int:
+    match p:
+        End -> best
+        Step(n, rest) -> top(rest, if n > best: n else: best)
+
+fn path_score(start: Int) -> Int:
+    var widths: Array[Int] = []
+    var path = End
+    var n = start
+    while n != 1:
+        let label = f"step {n} of {start}"
+        widths.push(len(label))
+        path = Step(n, path)
+        if n % 2 == 0:
+            n = n / 2
+        else:
+            n = 3 * n + 1
+    var w = 0
+    for x in widths:
+        w += x
+    top(path, 0) % 1000 + w % 1000 + len(widths)
+
+fn main():
+    let count = parse_int(unwrap(read_line()))
+    let start = clock_ns()
+    var total = 0
+    for i in 1..count + 1:
+        total += path_score(i)
+    let elapsed = clock_ns() - start
+    print(f"{elapsed} {total}")
