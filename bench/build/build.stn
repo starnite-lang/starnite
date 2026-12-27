@@ -1,0 +1,35 @@
+# Data built in a loop and then only read (section 10.4): for each starting number, the path of its
+# Collatz sequence is built as a list, one cell in front of the last, and then read for its
+# largest value and its length. The list is made and let go once per number.
+
+type Path = End | Step(n: Int, rest: Path)
+
+fn top(p: Path, best: Int) -> Int:
+    match p:
+        End -> best
+        Step(n, rest) -> top(rest, if n > best: n else: best)
+
+fn length(p: Path, k: Int) -> Int:
+    match p:
+        End -> k
+        Step(_, rest) -> length(rest, k + 1)
+
+fn path_score(start: Int) -> Int:
+    var path = End
+    var n = start
+    while n != 1:
+        path = Step(n, path)
+        if n % 2 == 0:
+            n = n / 2
+        else:
+            n = 3 * n + 1
+    top(path, 0) % 1000 + length(path, 0)
+
+fn main():
+    let count = parse_int(unwrap(read_line()))
+    let start = clock_ns()
+    var total = 0
+    for i in 1..count + 1:
+        total += path_score(i)
+    let elapsed = clock_ns() - start
+    print(f"{elapsed} {total}")

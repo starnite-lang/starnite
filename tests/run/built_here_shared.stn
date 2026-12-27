@@ -1,0 +1,77 @@
+# Data built on the value stack is chosen by the expressions of the value a name is given, not by
+# where they are written (section 10.4). A constant of the module, and the default of a variant's
+# field, is written once and used wherever it is named: a use of it that a name built here holds
+# goes on the value stack, and every other use stays where it would be, the heap here, with
+# nothing to take it back early. Found in review.
+
+type List = Nil | Cons(head: Int, tail: List)
+type Inner = Empty | Box(v: Int, rest: Inner)
+type Outer = O(n: Int, i: Inner = Box(7, Empty))
+type Made = M(n: Int, i: Inner = mkbox(5))
+
+let START = Cons(7, Nil)
+
+fn mkbox(v: Int) -> Inner:
+    Box(v, Empty)
+
+fn sum(l: List) -> Int:
+    match l:
+        Nil -> 0
+        Cons(v, t) -> v + sum(t)
+
+fn val(o: Outer) -> Int:
+    match o:
+        O(n, Box(v, _)) -> n + v
+        O(n, Empty) -> n
+
+fn valm(o: Made) -> Int:
+    match o:
+        M(n, Box(v, _)) -> n + v
+        M(n, Empty) -> n
+
+# writes over what the value stack gave back
+fn scribble(n: Int) -> Int:
+    let ys = [4702111234474983744 + 0 * i for i in 0..n]
+    len(ys)
+
+fn constant_here() -> Int:
+    let a = START
+    sum(a)
+
+fn constant_kept(mut keep: Array[List]):
+    let ys = [i for i in 0..4]
+    keep.push(START)
+
+fn default_both(mut keep: Array[Outer]) -> Int:
+    let a = O(1)
+    keep.push(O(2))
+    val(a)
+
+fn default_made(k: Int) -> Outer:
+    O(k)
+
+fn builder_default(mut keep: Array[Made]) -> Int:
+    let a = M(1)
+    keep.push(M(2))
+    valm(a)
+
+# the constant inside the value, but in a part that is not built there
+fn constant_in_part() -> Int:
+    var xs = Cons(sum(START), START)
+    for i in 0..3:
+        xs = Cons(i, xs)
+    sum(xs)
+
+fn main():
+    var lists: Array[List] = []
+    constant_kept(mut lists)
+    var outers: Array[Outer] = []
+    let r = default_both(mut outers)
+    outers.push(default_made(3))
+    var mades: Array[Made] = []
+    let q = builder_default(mut mades)
+    let w = scribble(64)
+    print(f"{constant_here()} {sum(lists[0])}")
+    print(f"{r} {val(outers[0])} {val(outers[1])}")
+    print(f"{q} {valm(mades[0])} {w}")
+    print(f"{constant_in_part()}")
