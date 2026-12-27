@@ -1,4 +1,18 @@
 ; SPDX-License-Identifier: GPL-3.0-or-later
+; ndev compiles C files with the native backend, for looking at what it makes of them;
+; test_asm holds the encoder against GNU as and the ELF writer against readelf and ld;
+; test_cfront checks the reader of C on small cases.
 (executable
  (name ndev)
+ (modules ndev)
  (libraries stn_native unix))
+
+(executable
+ (name test_asm)
+ (modules test_asm)
+ (libraries stn_native))
+
+(executable
+ (name test_cfront)
+ (modules test_cfront cprint)
+ (libraries stn_native))

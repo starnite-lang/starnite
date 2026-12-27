@@ -46,12 +46,12 @@ let specialize (funcs : func list) (data_refs : string list) =
                     List.iter (fun i -> i.op <- map_op g i.op) b.body;
                     b.term <- map_term g b.term);
                 if !used then begin
-                  Opt.simplify f;
-                  if Gvn.run f then Opt.simplify f;
+                  (Opt.simplify f; Verify.run "simplify" f);
+                  if Gvn.run f then (Opt.simplify f; Verify.run "simplify" f);
                   let rounds = ref 0 in
-                  while !rounds < 3 && Range.run f do incr rounds; Opt.simplify f done;
+                  while !rounds < 3 && (let r = Range.run f in Verify.run "ranges" f; r) do incr rounds; (Opt.simplify f; Verify.run "simplify" f) done;
                   let rounds = ref 0 in
-                  while !rounds < 4 && Opt.ifconv f do incr rounds; Opt.simplify f done
+                  while !rounds < 4 && (let r = Opt.ifconv f in Verify.run "if conversion" f; r) do incr rounds; (Opt.simplify f; Verify.run "simplify" f) done
                 end
               end
           | _ -> ()) funcs
@@ -67,8 +67,8 @@ let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : fu
   let rec visit (f : func) =
     if not (Hashtbl.mem state f.name) then begin
       Hashtbl.replace state f.name 1;
-      Ssa.run f;
-      Opt.simplify f;
+      Ssa.run f; Verify.run "ssa" f;
+      (Opt.simplify f; Verify.run "simplify" f);
       if inline then begin
         let pick name =
           match Hashtbl.find_opt by_name name with
@@ -83,19 +83,21 @@ let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : fu
           incr turns;
           List.iter (fun n -> match Hashtbl.find_opt by_name n with Some g -> visit g | None -> ()) (callees f);
           let inlined = Inline.run f pick in
+          Verify.run "inline" f;
           if inlined then begin
-            Ssa.run f;
-            Opt.simplify f
+            Ssa.run f; Verify.run "ssa" f;
+            (Opt.simplify f; Verify.run "simplify" f)
           end;
           let numbered = Gvn.run f in
-          if numbered then Opt.simplify f;
+          Verify.run "value numbering" f;
+          if numbered then (Opt.simplify f; Verify.run "simplify" f);
           again := inlined || numbered
         done;
         let rounds = ref 0 in
-        while !rounds < 3 && Range.run f do incr rounds; Opt.simplify f done
+        while !rounds < 3 && (let r = Range.run f in Verify.run "ranges" f; r) do incr rounds; (Opt.simplify f; Verify.run "simplify" f) done
       end;
       let rounds = ref 0 in
-      while !rounds < 4 && Opt.ifconv f do incr rounds; Opt.simplify f done;
+      while !rounds < 4 && (let r = Opt.ifconv f in Verify.run "if conversion" f; r) do incr rounds; (Opt.simplify f; Verify.run "simplify" f) done;
       Hashtbl.replace sizes f.name (Opt.size f);
       Hashtbl.replace state f.name 2
     end in

@@ -43,7 +43,7 @@ let compile ?(optimize = true) ~(header : string) ~(defines : (string * string) 
                  | Ir.F64 -> Some (Ir.F (if zero then 0.0 else Int64.float_of_bits (Bytes.get_int64_le b off)))
                  | Ir.V128 -> None)
           end);
-  let funcs = Pipeline.optimize ~inline:optimize p.Lower.p_funcs data_refs in
+  let funcs = try Pipeline.optimize ~inline:optimize p.Lower.p_funcs data_refs with Verify.Broken m -> raise (Error ("native backend, verifier: " ^ m)) in
   if !dump_ir then List.iter (Ir.print_func stderr) funcs;
   let defined = Hashtbl.create 256 in
   List.iter (fun (f : Ir.func) -> Hashtbl.replace defined f.Ir.name ()) funcs;
