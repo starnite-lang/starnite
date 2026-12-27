@@ -10,6 +10,9 @@
 # The runtime is compiled once into a cache before anything is timed, so a build time here is
 # the compiler, the code generation and the link, not the runtime.
 set -euo pipefail
+# the two builds are told apart by --native alone: a backend chosen in the caller's environment
+# would make them the same build
+unset STN_BACKEND
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 out=$(mktemp -d)

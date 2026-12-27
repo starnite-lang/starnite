@@ -139,6 +139,8 @@ let build o (prog : Types.tprog) (exe : string) =
         (if o.profile then [ ("STN_PROFILE_COPIES", "1") ] else [])
         @ (if o.counters then [ ("STN_COUNTERS", "1") ] else [])
         @ (if Sys.getenv_opt "STN_CHECK_UNIQUE" <> None then [ ("STN_CHECK_UNIQUE", "1") ] else [])
+        (* the checks of ranges left in on request (milestone 5): the flag its build gives the C compiler *)
+        @ (if Sys.getenv_opt "STN_CHECK_RANGES" <> None then [ ("STN_CHECK_RANGES", "1") ] else [])
         in
       let obj =
         try Stn_native.Native.compile ~optimize:o.release ~header:Runtime_src.header ~defines ~file:"main.c" c
