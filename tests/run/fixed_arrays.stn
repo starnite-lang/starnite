@@ -1,0 +1,105 @@
+# Fixed-size arrays (section 3.6): Array[T, N] holds N elements where it is, with no block of its
+# own. In structs, variants, pools, maps and ordinary arrays; lent, taken and returned; over a
+# generic length; compared, hashed and shown. Each copy is a value of its own.
+
+type Vec3 = struct(x: Float, y: Float, z: Float)
+type Body = struct(name: Str, pos: Array[Float, 3], tags: Array[Str, 2])
+type Shape = Dot | Poly(Array[Int, 4]) | Named(Str, Array[Str, 2])
+
+fn dot(a: Array[Float, 3], b: Array[Float, 3]) -> Float:
+    var s = 0.0
+    for i in 0..3:
+        s += a[i] * b[i]
+    s
+
+fn bump(mut a: Array[Int, 4]):
+    for i in 0..len(a):
+        a[i] += 1
+
+fn rename(mut b: Body, to: Str):
+    b.tags[1] = to
+    b.name = to + "!"
+
+fn identity(n: Int) -> Array[Array[Int, 3], 3]:
+    var m: Array[Array[Int, 3], 3] = [[0; 3]; 3]
+    for i in 0..3:
+        m[i][i] = n
+    m
+
+fn first[T, N](a: Array[T, N]) -> T:
+    a[0]
+
+fn count[T, N](a: Array[T, N]) -> Int:
+    var n = 0
+    for x in a:
+        n += 1
+    n
+
+fn describe(s: Shape) -> Str:
+    match s:
+        Dot -> "dot"
+        Poly(ps) -> f"poly {ps} {ps[3]}"
+        Named(n, tags) -> f"{n} {tags[0]}{tags[1]}"
+
+fn swap_ends(take a: Array[Str, 3]) -> Array[Str, 3]:
+    var b = a
+    let t = b[0]
+    b[0] = b[2]
+    b[2] = t
+    b
+
+fn main() ! io:
+    let u: Array[Float, 3] = [1.0, 2.0, 3.0]
+    print(f"{dot(u, u)} {dot(u, [0.0; 3])}")
+    var a: Array[Int, 4] = [1, 2, 3, 4]
+    bump(mut a)
+    bump(mut a)
+    print(f"{a} {first(a)} {count(a)} {first(["only"; 1])}")
+    var b = Body("ship", [0.0; 3], ["a tag that is longer than fifteen bytes", "t"])
+    let before = b
+    rename(mut b, "another name of more than fifteen bytes")
+    b.pos[2] = 9.5
+    print(f"{b.name} {b.pos} {b.tags}")
+    print(f"{before.name} {before.pos} {before.tags} {before.tags == b.tags} {before.pos == [0.0, 0.0, 0.0]}")
+    print(f"{identity(7)} {identity(1) == identity(1)} {identity(1) == identity(2)}")
+    let shapes = [Dot, Poly([4, 3, 2, 1]), Named("n", ["left", "right"])]
+    for s in shapes:
+        print(describe(s))
+    var words: Array[Str, 3] = ["one", "a second word, longer than fifteen", "three"]
+    let swapped = swap_ends(words)
+    words[1] = "changed"
+    print(f"{swapped} {words}")
+    var seen: Map[Array[Int, 2], Str] = Map()
+    seen[[1, 2]] = "a"
+    seen[[2, 1]] = "b"
+    seen[[1, 2]] = "c"
+    print(f"{len(seen)} {seen[[1, 2]]} {seen.get([3, 3]).is_some()}")
+    var pool: Pool[Array[Str, 2]] = Pool()
+    let r = pool.add(["p", "q"])
+    pool[r][1] = "a pool element, longer than fifteen bytes"
+    print(f"{pool[r]} {pool[r][1]}")
+    var rows: Array[Array[Str, 2]] = [["a", "b"], ["c", "d"]]
+    rows[1][0] = "replaced, and longer than fifteen bytes"
+    let kept = rows[1]
+    rows[1][1] = "z"
+    print(f"{rows} {kept}")
+    var total = 0
+    for row in identity(3):
+        for v in row:
+            total += v
+    for x in mut a:
+        x = x * total
+    print(f"{total} {a}")
+    let f = fn(i: Int): a[i] + len(a)
+    print(f"{f(1)} {[x * 2 for x in a]} {[w for w in words if len(w) > 3]}")
+    let empty: Array[Int, 0] = []
+    print(f"{empty} {len(empty)} {count(empty)}")
+    var big: Array[U8, 4096] = [0; 4096]
+    var i = 0
+    while i < len(big):
+        big[i] = U8(i % 251)
+        i += 1
+    var sum = 0
+    for v in big:
+        sum += Int(v)
+    print(f"{sum} {big[4095]}")

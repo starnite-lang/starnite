@@ -1087,6 +1087,7 @@ and typed_equal env (t : ty) a b : bool =
       | TNamed ("Set", [ kt ]), VSet xs, VSet ys ->
           Array.length xs = Array.length ys && Array.for_all (fun k -> set_find env kt ys k <> None) xs
       | TArray et, VArr xs, VArr ys -> Array.length xs = Array.length ys && Array.for_all2 (typed_equal env et) xs ys
+      | TNamed ("FixedArray", et :: _), VArr xs, VArr ys -> Array.length xs = Array.length ys && Array.for_all2 (typed_equal env et) xs ys
       | TTuple ts, VTuple xs, VTuple ys -> List.for_all2 (fun t (x, y) -> typed_equal env t x y) ts (List.combine (Array.to_list xs) (Array.to_list ys))
       | TNamed (n, args), VStruct xs, VStruct ys -> (
           match Hashtbl.find_opt env.prog.decls n with
@@ -1292,6 +1293,9 @@ and builtin env name (tys : ty list) (vals : value list) loc : value * value lis
   | "clear@Map", [ VMap _ ] -> (VUnit, [ VMap [||] ])
   (* ---- pools (section 12) ---- *)
   | "lit@Pool", [] -> pure (VPool (pool_new ()))
+  (* ---- fixed-size arrays (section 3.6): an array like any other here, which nothing can grow ---- *)
+  | "len@FixedArray", [ VArr a ] -> pure (VInt (Int64.of_int (Array.length a)))
+  | "to_array@FixedArray", [ VArr a ] -> pure (VArr a)
   | "len@Pool", [ VPool p ] -> pure (VInt (Int64.of_int p.plen))
   | "slots@Pool", [ VPool p ] -> pure (VInt (Int64.of_int (Array.length p.pgens)))
   | "slot@Ref", [ VRef (slot, _, _) ] -> pure (VInt (Int64.of_int slot))

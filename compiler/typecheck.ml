@@ -287,7 +287,20 @@ let rec conv_ty tb (tps : string list) (self : ty option) (t : Syntax.ty) : ty =
   | TyPath ([ n ], args, l) when List.mem_assoc n prim_names ->
       if args <> [] then err "E0102" l "type %s takes no type arguments" n else List.assoc n prim_names
   | TyPath ([ "Array" ], args, l) -> (
-      match args with [ a ] -> TArray (conv_ty tb tps self a) | _ -> err "E0201" l "Array takes one type argument")
+      match args with
+      | [ a ] -> TArray (conv_ty tb tps self a)
+      | [ a; n ] ->
+          (* Array[T, N]: an array of N elements, stored where it is (section 3.6) *)
+          let len =
+            match n with
+            | TyPath ([ s ], [], _) when s <> "" && s.[0] >= '0' && s.[0] <= '9' -> (
+                match (try Some (Values.parse_int_lit s) with _ -> None) with
+                | Some k when Int64.compare k 0L >= 0 && Int64.compare k 65536L <= 0 -> TNamed (Int64.to_string k, [])
+                | _ -> err "E0201" l "a fixed-size array holds at most 65536 elements")
+            | TyPath ([ p ], [], _) when List.mem p tps -> TParam p
+            | _ -> err "E0201" l "the length of a fixed-size array is a whole number, as in Array[Int, 4]" in
+          TNamed ("FixedArray", [ conv_ty tb tps self a; len ])
+      | _ -> err "E0201" l "Array takes an element type, and a length when its size is fixed")
   | TyPath ((([ _ ] | [ _; _ ]) as p), args, l) -> (
       (* a type of this module or the prelude, or `alias.Name`, an exported type of an import *)
       let n = String.concat "." p in
@@ -468,6 +481,8 @@ and derive_in tb ~bounds trait self =
                 (* a Ref is its slot and generation, whatever it refers to; a Pool is neither compared nor hashed *)
                 | "Ref" -> true
                 | "Pool" -> false
+                (* a fixed-size array is compared and hashed element by element *)
+                | "FixedArray" -> (match args with t :: _ -> f t | [] -> false)
                 | _ -> trait = "Eq" && n <> "Iter" && List.for_all f args))
         | None -> false)
     | _ -> false
@@ -1232,6 +1247,31 @@ and check_or_infer c (e : Syntax.expr) (expected : ty option) : texpr =
       let ets = match exp with Some (TTuple ts) when List.length ts = List.length es -> List.map Option.some ts | _ -> List.map (fun _ -> None) es in
       let tes = List.map2 (fun e t -> match t with Some t -> check c e t | None -> infer c e) es ets in
       mk (XTuple tes) (TTuple (List.map (fun t -> t.ty) tes)) l
+  | ArrayLit es when (match exp with Some t -> fixed_parts t <> None | None -> false) ->
+      (* where a fixed-size array is expected, a literal of that many elements is one *)
+      let et, n = Option.get (fixed_parts (Option.get exp)) in
+      (match n with
+       | Some k when k = List.length es -> ()
+       | Some k -> err "E0201" l "this literal has %d element(s), and %s holds %d" (List.length es) (show_ty (Option.get exp)) k
+       (* a length still to be found is the number of elements written; one that is a type
+          parameter of this function cannot be met by a literal *)
+       | None -> unify_at l (Option.get exp) (fixed_array et (List.length es)));
+      let tes = List.map (fun e -> check c e et) es in
+      mk (XArray tes) (fixed_array et (List.length es)) l
+  | ArrayRepeat (x, n) when (match exp with Some t -> fixed_parts t <> None | None -> false) ->
+      (* [x; N] where Array[T, N] is expected builds one: the count is the N of the type *)
+      let et, k = Option.get (fixed_parts (Option.get exp)) in
+      let tx = check c x et in
+      let count = match n.d with Lit (LInt s) -> (try Some (Int64.to_int (Values.parse_int_lit s)) with _ -> None) | _ -> None in
+      (match k, count with
+       | Some k, Some m when k = m -> ()
+       | Some k, Some m -> err "E0201" n.loc "%d copies for %s, which holds %d" m (show_ty (Option.get exp)) k
+       | Some k, None -> err "E0201" n.loc "the count of a fixed-size array is the whole number in its type: [x; %d]" k
+       | None, Some m -> unify_at l (Option.get exp) (fixed_array et m)
+       | None, None -> err "E0201" n.loc "the count of a fixed-size array is a whole number, as in [x; 4]");
+      let k = match k, count with Some k, _ -> k | None, Some m -> m | None, None -> 0 in
+      let tn = check c n (TInt IInt) in
+      mk (XCall (CBuiltin ("repeat@Array", [ et ]), [ { amode = MBorrow; a = tx }; { amode = MBorrow; a = tn } ], [])) (fixed_array et k) l
   | ArrayLit es ->
       let elt = match exp with Some (TArray t) -> t | _ -> fresh () in
       if es = [] then c.unsolved <- (elt, l, "the element type of this empty literal is never settled; add an annotation") :: c.unsolved;
@@ -1420,6 +1460,8 @@ and check_iter c (it : Syntax.expr) mode : titer * ty =
            restore c snap;
            err "E0204" it.loc "an Iter is asked for its values one at a time, by a for loop or by next"
        | TArray t -> (IArray ((if mode = MMut then as_mut_place te else te), mode), t)
+       (* a fixed-size array is visited like any array, in place *)
+       | TNamed ("FixedArray", [ t; _ ]) -> (IArray ((if mode = MMut then as_mut_place te else te), mode), t)
        (* a Map is visited as its (key, value) pairs and a Set as its keys, both in insertion order
           (section 3.6): the loop runs over what the collection held when it started *)
        | TNamed ("Map", [ k; v ]) ->
@@ -2614,6 +2656,17 @@ and trait_call c l tn trargs m (sg : fsig) self (receiver : texpr option) args e
 and need_key c l (k : ty) =
   c.obligations <- (k, "Hash", [], l) :: (k, "Eq", [], l) :: c.obligations
 
+(* an index written as a whole number is checked against the length of a fixed-size array now *)
+and fixed_index c (t : ty) (i : Syntax.expr) =
+  ignore c;
+  match fixed_parts t, i.d with
+  | Some (_, Some n), Lit (LInt s) -> (
+      match (try Some (Values.parse_int_lit s) with _ -> None) with
+      | Some k when Int64.compare k (Int64.of_int n) >= 0 -> err "E0201" i.loc "index %Ld is outside %s" k (show_ty t)
+      | _ -> ())
+  | Some (_, Some _), Unop ("-", { d = Lit (LInt s); _ }) when s <> "0" -> err "E0201" i.loc "index -%s is outside %s" s (show_ty t)
+  | _ -> ()
+
 and infer_bracket c l (b : Syntax.expr) (args : Syntax.barg list) exp : texpr =
   (* explicit type arguments: parse[Int](text) are handled by the call; here: indexing *)
   match args with
@@ -2632,6 +2685,10 @@ and infer_bracket c l (b : Syntax.expr) (args : Syntax.barg list) exp : texpr =
           match repr tb.ty with
           | TArray t ->
               let ti = check c i (TInt IInt) in
+              mk (XIndex (tb, ti)) t l
+          | TNamed ("FixedArray", [ t; _ ]) ->
+              let ti = check c i (TInt IInt) in
+              fixed_index c tb.ty i;
               mk (XIndex (tb, ti)) t l
           | TStr -> err "E0201" l "index a Str through chars(s)[i], or slice it with s[a..b]"
           | TNamed ("Map", [ k; v ]) ->
@@ -2737,6 +2794,8 @@ and infer_binop c l op a b exp : texpr =
             | TInt _ | TFloat | TF32 | TBool | TChar | TStr | TDur | TBytes when op <> "*" || not (ta.ty = TDur) -> check c b ta.ty
             | TNamed ("Option", _) when (match b.d with Name "None" -> true | _ -> false) -> check c b ta.ty
             | TNamed ("Set", _) when List.mem op [ "|"; "&"; "-" ] -> check c b ta.ty
+            (* a literal compared with a fixed-size array is one of the same size *)
+            | TNamed ("FixedArray", _) when (op = "==" || op = "!=") && (match b.d with ArrayLit _ | ArrayRepeat _ -> true | _ -> false) -> check c b ta.ty
             | _ -> infer c b
           in
           (ta, tb)
@@ -2849,6 +2908,9 @@ and place_of_raw ?(map_top = false) c (top : Syntax.expr) : place =
         let p = go b in
         match repr p.pty with
         | TArray t -> { p with path = p.path @ [ PIndex (check c i (TInt IInt)) ]; pty = t }
+        | TNamed ("FixedArray", [ t; _ ]) ->
+            fixed_index c p.pty i;
+            { p with path = p.path @ [ PIndex (check c i (TInt IInt)) ]; pty = t }
         | TNamed ("Pool", [ t ]) -> { p with path = p.path @ [ PIndex (check c i (TNamed ("Ref", [ t ]))) ]; pty = t }
         | TNamed ("Map", [ k; v ]) ->
             if map_top && e == top then raise (Map_place (p, i, e));
@@ -2889,7 +2951,7 @@ and fix_place_types c (te : texpr) : texpr =
   | XVar _ | XCall _ -> te
   | XField (b, i, f) -> let b = fix_place_types c b in { (field_of c te.l b f) with l = te.l }
   | XTupleGet (b, i) -> let b = fix_place_types c b in (match repr b.ty with TTuple ts -> { te with e = XTupleGet (b, i); ty = List.nth ts i } | _ -> te)
-  | XIndex (b, i) -> let b = fix_place_types c b in (match repr b.ty with TArray t | TNamed ("Pool", [ t ]) -> { te with e = XIndex (b, i); ty = t } | _ -> te)
+  | XIndex (b, i) -> let b = fix_place_types c b in (match repr b.ty with TArray t | TNamed ("Pool", [ t ]) | TNamed ("FixedArray", [ t; _ ]) -> { te with e = XIndex (b, i); ty = t } | _ -> te)
   | _ -> te
 
 and check_assign c l (lhs : Syntax.expr) op (rhs : Syntax.expr) : tstmt =

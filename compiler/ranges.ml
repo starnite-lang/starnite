@@ -431,6 +431,9 @@ let commit (entries : entry list) =
 let int_kind (t : ty) : ikind option = match repr t with TInt k when tracked_kind k -> Some k | _ -> None
 let is_array (t : ty) = match repr t with TArray _ -> true | _ -> false
 let is_pool (t : ty) = match repr t with TNamed ("Pool", _) -> true | _ -> false
+(* a fixed-size array (section 3.6): its length is the number in its type, where that is known *)
+let is_fixed (t : ty) = fixed_parts t <> None
+let fixed_len (t : ty) : (int64 * int64) = match fixed_parts t with Some (_, Some n) -> (Int64.of_int n, Int64.of_int n) | _ -> (0L, 65536L)
 let is_ref (t : ty) = match repr t with TNamed ("Ref", _) -> true | _ -> false
 
 (* a variable whose value only this function's own statements change *)
@@ -750,11 +753,13 @@ and read (r : run) (st : state) (e : texpr) : state * aval =
           match int_kind e.ty with
           | Some _ -> (st, av_of_sym env (sym_of_place r p k_val e.ty))
           | None ->
-              if is_array e.ty then (st, av_of_sym env (sym_of_place r p k_len e.ty)) else (st, top))
+              if is_array e.ty then (st, av_of_sym env (sym_of_place r p k_len e.ty))
+              else if is_fixed e.ty then (st, let l, h = fixed_len e.ty in range l h)
+              else (st, top))
       | None -> (
           match int_kind e.ty with
           | Some k -> (st, of_kind k)
-          | None -> (st, if is_array e.ty then range 0L max_len else top)))
+          | None -> (st, if is_array e.ty then range 0L max_len else if is_fixed e.ty then (let l, h = fixed_len e.ty in range l h) else top)))
 
 (* a[i]: the array, then the index, then the check *)
 and index (r : run) (st : state) (e : texpr) (a : texpr) (i : texpr) : state =
@@ -765,6 +770,7 @@ and index (r : run) (st : state) (e : texpr) (a : texpr) (i : texpr) : state =
   | Env env ->
       if is_pool a.ty then pool_check r env PoolRef e a i
       else if is_array a.ty then bounds r env Index e la vi
+      else if is_fixed a.ty then bounds r env Index e (let l, h = fixed_len a.ty in range l h) vi
       else st
 
 (* The bounds check of an index [vi] into an array whose length is [la]: recorded for [node], and
@@ -1112,6 +1118,7 @@ and call (r : run) (st : state) (e : texpr) (cl : callee) (args : targ list) : s
         | "repeat@Array" -> (env, let v = av 1 in { v with lo = imax v.lo 0L; hi = imin v.hi max_len })
         | "len@Str" | "len@Map" | "len@Set" -> (env, range 0L max_len)
         | "len@Pool" -> (env, range 0L max_slots)
+        | "len@FixedArray" -> (env, let l, h = fixed_len (arg 0).a.ty in range l h)
         | "slots@Pool" -> (env, (match place 0 with
             | Some p -> av_of_sym env (sym_of_place r p k_slots (arg 0).a.ty)
             | None -> range 0L max_slots))
@@ -1176,6 +1183,7 @@ and mut_place (r : run) (st : state) (e : texpr) : state =
               | None -> range 0L max_len in
             bounds r env Place i la vi
           end
+          else if is_fixed a.ty then bounds r env Place i (let l, h = fixed_len a.ty in range l h) vi
           else st)
   | _ -> fst (expr r st e)
 
@@ -1237,7 +1245,7 @@ and assign (r : run) (st : state) (p : place) (e : texpr) : state =
           (st, (Option.map (fun (root, path) -> (root, path @ [ F (string_of_int i) ])) here, ft))
       | PIndex ix -> (
           let st, vi = expr r st ix in
-          let et = match repr t with TArray et -> et | TNamed ("Pool", [ et ]) -> et | _ -> TUnit in
+          let et = match repr t with TArray et -> et | TNamed ("Pool", [ et ]) -> et | TNamed ("FixedArray", et :: _) -> et | _ -> TUnit in
           let next = match here, ix.e with
             | Some (root, path), XVar i when immutable i -> Some (root, path @ [ I i.vid ])
             | _ -> None in
@@ -1259,6 +1267,7 @@ and assign (r : run) (st : state) (p : place) (e : texpr) : state =
                   | None -> range 0L max_len in
                 (bounds r env Place ix la vi, (next, et))
               end
+              else if is_fixed t then (bounds r env Place ix (let l, h = fixed_len t in range l h) vi, (next, et))
               else (st, (next, et))))
       (st, ((match p.via with Some _ -> None | None -> if trackable p.root then Some (p.root.vid, []) else None),
             (match p.via with Some call -> call.ty | None -> p.root.vty))) p.path in

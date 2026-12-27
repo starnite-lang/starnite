@@ -1,0 +1,7 @@
+# expect: E0201 7:20
+fn total(xs: Array[Int]) -> Int:
+    len(xs)
+
+fn main() ! io:
+    let a: Array[Int, 3] = [1, 2, 3]
+    print(f"{total(a)}")

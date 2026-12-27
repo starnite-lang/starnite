@@ -1,0 +1,9 @@
+# A write through an index outside a fixed-size array stops before anything is changed.
+
+fn main() ! io:
+    var grid: Array[Array[Int, 2], 2] = [[1, 2], [3, 4]]
+    var i = 0
+    while i < 3:
+        grid[i][1] = 0
+        print(f"{grid}")
+        i += 1

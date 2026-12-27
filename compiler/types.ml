@@ -97,6 +97,8 @@ let rec show_ty t =
   | TArray t -> "Array[" ^ show_ty t ^ "]"
   | TTuple ts -> "(" ^ String.concat ", " (List.map show_ty ts) ^ ")"
   | TNamed ("Option", [ t ]) -> show_ty t ^ "?"
+  (* a fixed-size array is written as it is in a program: Array[T, 4] *)
+  | TNamed ("FixedArray", [ t; n ]) -> "Array[" ^ show_ty t ^ ", " ^ show_ty n ^ "]"
   (* an Iter says what asking it for a value can fail with: nothing, or whatever the iterator it was handed can *)
   | TNamed ("Iter", [ t; e ]) -> (
       match repr e with
@@ -244,6 +246,15 @@ let rec has_tvar t =
 let is_numeric t = match repr t with TInt _ | TFloat | TF32 -> true | _ -> false
 let is_int t = match repr t with TInt _ -> true | _ -> false
 let opt t = TNamed ("Option", [ t ])
+
+(* A fixed-size array, Array[T, N] (section 3.6), is the built-in type FixedArray[T, n], where n is
+   a type no program can name: the length, written out. The element type and the length of one;
+   the length is not known where it is a type parameter of the function being checked. *)
+let fixed_array (t : ty) (n : int) : ty = TNamed ("FixedArray", [ t; TNamed (string_of_int n, []) ])
+let fixed_parts (t : ty) : (ty * int option) option =
+  match repr t with
+  | TNamed ("FixedArray", [ et; n ]) -> Some (et, (match repr n with TNamed (s, []) -> int_of_string_opt s | _ -> None))
+  | _ -> None
 
 (* ---------- typed tree ---------- *)
 

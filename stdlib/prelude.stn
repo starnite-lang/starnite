@@ -1356,3 +1356,17 @@ impl[T: Show] Show for Pool[T]:
         for (r, x) in p:
             parts.push(f"{slot(r)}: {x}")
         "Pool(" + join(parts, ", ") + ")"
+
+# ---- fixed-size arrays (section 3.6) ----
+# Array[T, N] holds N elements where it is, in the frame or in the struct that has it, with no
+# block of its own. It cannot grow: push, pop, insert and remove do not exist for it. `[x; N]`
+# and a literal of N elements build one where the type is expected; `a[i]` and `for x in a` are as
+# for any array. The backends know it as FixedArray, with the length standing as a type.
+type FixedArray*[T, N]
+fn len*[T, N](a: FixedArray[T, N]) -> Int
+# an ordinary array of the same elements, which can grow
+fn to_array*[T, N](a: FixedArray[T, N]) -> Array[T]
+
+impl[T: Show, N] Show for FixedArray[T, N]:
+    fn show(a: FixedArray[T, N]) -> Str:
+        f"{to_array(a)}"

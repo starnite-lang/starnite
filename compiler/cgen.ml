@@ -176,13 +176,24 @@ let struct_fields st t =
       match d.dbody with DStruct fs -> List.map (fun f -> (f.fname_, subst s f.fty)) fs | _ -> [])
   | _ -> []
 
-let is_data st t = match repr t with TNamed (n, _) -> (match (decl st n).dbody with DData _ -> true | _ -> false) | _ -> false
-let is_struct st t = match repr t with TNamed (n, _) -> (match (decl st n).dbody with DStruct _ -> true | _ -> false) | _ -> false
+(* the length of a fixed-size array stands in its type as a name no declaration has: not a data
+   type and not a struct *)
+let is_data st t = match repr t with TNamed (n, _) -> (match Hashtbl.find_opt st.prog.decls n with Some { dbody = DData _; _ } -> true | _ -> false) | _ -> false
+let is_struct st t = match repr t with TNamed (n, _) -> (match Hashtbl.find_opt st.prog.decls n with Some { dbody = DStruct _; _ } -> true | _ -> false) | _ -> false
+
+(* A fixed-size array, Array[T, N] (section 3.6): N elements held by value, a C struct of one
+   array. Its element type and its length. *)
+let is_fixed (t : ty) = match repr t with TNamed ("FixedArray", [ _; _ ]) -> true | _ -> false
+let fixed_of (t : ty) : ty * int =
+  match fixed_parts t with
+  | Some (et, Some n) -> (et, n)
+  | _ -> failwith ("cgen: the length of " ^ show_ty t ^ " is not known")
 
 (* By-value containment edges used for the recursion test of section 3.3. *)
 let rec by_value_children st t =
   match repr t with
   | TTuple ts -> ts
+  | TNamed ("FixedArray", [ et; _ ]) -> [ et ]
   | TNamed _ when is_struct st t -> List.map snd (struct_fields st t)
   | TNamed _ when is_data st t -> List.concat_map (fun (_, fs) -> List.map snd fs) (variants st t)
   | _ -> []
@@ -196,6 +207,7 @@ let rec size_of st t =
   | TArray _ | TFn _ | TNamed ("Iter", _) -> 8
   | TStr | TErr _ | TAny _ -> 16
   | TTuple ts -> List.fold_left (fun a t -> a + max 8 (size_of st t)) 0 ts
+  | TNamed ("FixedArray", [ et; _ ]) -> (match fixed_parts t with Some (_, Some n) -> n * max 1 (size_of st et) | _ -> 8)
   | TNamed _ when is_struct st t -> List.fold_left (fun a (_, t) -> a + max 1 (size_of st t)) 0 (struct_fields st t)
   | TNamed _ when is_data st t -> if layout st t = LBoxed then 8 else 1 + payload_size st t
   | _ -> 8
@@ -233,6 +245,7 @@ let rec needs_rc st t =
   | TStr | TArray _ | TFn _ | TErr _ | TAny _ -> true
   | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> true
   | TTuple ts -> List.exists (needs_rc st) ts
+  | TNamed ("FixedArray", [ et; _ ]) -> needs_rc st et
   | TNamed _ when is_struct st t -> List.exists (fun (_, t) -> needs_rc st t) (struct_fields st t)
   | TNamed _ when is_data st t -> layout st t = LBoxed || List.exists (fun (_, fs) -> List.exists (fun (_, t) -> needs_rc st t) fs) (variants st t)
   | _ -> false
@@ -267,6 +280,11 @@ and ensure_type st t =
     | TTuple ts ->
         let fields = List.mapi (fun i t -> Printf.sprintf "%s f%d;" (cty st t) i) ts in
         pr st.typedefs "typedef struct { %s } stn_%s;\n" (String.concat " " fields) m;
+        emit_helpers st t
+    | TNamed ("FixedArray", _) ->
+        (* the elements side by side, in a struct so that C copies and passes it as one value *)
+        let et, n = fixed_of t in
+        pr st.typedefs "typedef struct { %s d[%d]; } stn_%s;\n" (cty st et) (max 1 n) m;
         emit_helpers st t
     | TAny (tr, ta) ->
         (* two words: the counted box and the method table (section 3.4) *)
@@ -344,6 +362,10 @@ and emit_helpers st t =
           (String.concat " " (List.mapi (fun i t -> if needs_rc st t then dup_stmt st t (Printf.sprintf "x.f%d" i) else "") ts));
         pr st.helpers "static inline void drop_%s(%s x) { %s }\n" m c
           (String.concat " " (List.mapi (fun i t -> if needs_rc st t then drop_stmt st t (Printf.sprintf "x.f%d" i) else "") ts))
+    | TNamed ("FixedArray", _) ->
+        let et, n = fixed_of t in
+        pr st.helpers "static inline %s dup_%s(%s x) { for (int i = 0; i < %d; i++) { %s } return x; }\n" c m c n (dup_stmt st et "x.d[i]");
+        pr st.helpers "static inline void drop_%s(%s x) { for (int i = 0; i < %d; i++) { %s } }\n" m c n (drop_stmt st et "x.d[i]")
     | TNamed _ when is_struct st t ->
         let fs = struct_fields st t in
         pr st.helpers "static inline %s dup_%s(%s x) { %s return x; }\n" c m c
@@ -521,6 +543,7 @@ let holds_iter st (t : ty) : bool =
     | TNamed ("Iter", _) -> true
     | TArray e -> go e
     | TTuple ts -> List.exists go ts
+    | TNamed ("FixedArray", [ et; _ ]) -> go et
     | TNamed (("Map" | "Set" | "Pool"), args) -> List.exists go args
     | TNamed _ as t when is_struct st t || is_data st t ->
         let k = mangle t in
@@ -665,6 +688,7 @@ let type_exists st (p : ty -> bool) (t : ty) : bool =
     || (match t with
         | TArray et -> go et
         | TTuple ts -> List.exists go ts
+        | TNamed ("FixedArray", [ et; _ ]) -> go et
         | TNamed (("Map" | "Set" | "Pool"), args) -> List.exists go args
         | TNamed _ when is_struct st t || is_data st t ->
             let k = mangle t in
@@ -747,6 +771,9 @@ let rec deep_into st (t : ty) : string =
              else "")
       | TTuple ts ->
           String.concat " " (List.mapi (fun i ft -> put ft (Printf.sprintf "dst->f%d" i) (Printf.sprintf "src->f%d" i)) ts)
+      | TNamed ("FixedArray", _) ->
+          let et, n = fixed_of t in
+          Printf.sprintf "for (int i = 0; i < %d; i++) { %s }" n (put et "dst->d[i]" "src->d[i]")
       | TNamed _ when is_struct st t ->
           String.concat " " (List.map (fun (n, ft) -> put ft ("dst->" ^ fname n) ("src->" ^ fname n)) (struct_fields st t))
       | TNamed _ when layout st t = LInline ->
@@ -1567,6 +1594,13 @@ let checked_index (kind : Ranges.kind) (node : texpr) value len loc =
   if Ranges.proven kind node then Printf.sprintf "stn_index_sure(%s, %s, %s)" value len (loc_args loc)
   else (Ranges.keep kind node; Printf.sprintf "stn_index(%s, %s, %s)" value len (loc_args loc))
 
+(* The index [value] of [ix] into a fixed-size array of [n] elements: one written as a number was
+   checked against the length by the type checker, and needs no test (section 3.6). *)
+let fixed_index (kind : Ranges.kind) (node : texpr) (ix : texpr) value (n : int) loc =
+  match ix.e with
+  | XLit (LInt s) when (try let k = Values.parse_int_lit s in Int64.compare k 0L >= 0 && Int64.compare k (Int64.of_int n) < 0 with _ -> false) -> value
+  | _ -> checked_index kind node value (string_of_int n) loc
+
 let array_index fc ?proof v (index : texpr) value len loc =
   match index.e with
   | XVar j when Hashtbl.find_opt index_below j.vid = Some v.vid -> value
@@ -1783,6 +1817,22 @@ and expr_at fc (e : texpr) : r =
       (* the slot is worked out once, however many times what reads the element writes it *)
       let sv = tmp fc (TInt U32) (pool_slot fc e (ct fc t) av rv e.l) in
       { c = Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" av (ct fc t) sv; owned = false }
+  | XIndex (a, i) when is_fixed (ts fc a.ty) ->
+      (* an element of a fixed-size array, where it is; an index written as a number was checked
+         against the length by the type checker, and needs no test (section 3.6) *)
+      let _, n = fixed_of (ts fc a.ty) in
+      let ar = expr fc a in
+      let av = borrow fc ar a.ty in
+      (* the array is read before its index runs: one the index may change is copied first *)
+      let av =
+        if ar.owned || not (may_change a i) then av
+        else begin
+          let h = tmp fc a.ty (dup_expr st (ts fc a.ty) av) in
+          if rc fc a.ty then own_in fc h a.ty;
+          h
+        end in
+      let iv = tmp fc (TInt IInt) (expr fc i).c in
+      { c = Printf.sprintf "(%s).d[%s]" av (fixed_index Ranges.Index e i iv n e.l); owned = false }
   | XIndex ({ e = XVar v; _ }, i) when Hashtbl.mem fc.cached v.vid ->
       let d, n = Hashtbl.find fc.cached v.vid in
       let iv = tmp fc (TInt IInt) (expr fc i).c in
@@ -1811,6 +1861,10 @@ and expr_at fc (e : texpr) : r =
   | XTuple es ->
       let vs = parts fc es in
       { c = tmp fc t (Printf.sprintf "(%s){ %s }" (ct fc t) (String.concat ", " vs)); owned = true }
+  | XArray es when is_fixed t ->
+      (* a fixed-size array from its elements, made in order (section 3.6): no block of its own *)
+      let vs = parts fc es in
+      { c = tmp fc t (Printf.sprintf "(%s){ { %s } }" (ct fc t) (if vs = [] then "0" else String.concat ", " vs)); owned = true }
   | XArray es when !stack_array ->
       stack_array := false;
       let elt = match repr t with TArray et -> et | _ -> assert false in
@@ -2807,6 +2861,9 @@ and eq_call fc t a b : string =
                   Printf.sprintf "if (x->len != y->len) return 0; for (int64_t i = 0; i < x->len; i++) { %s ex = ((%s*)x->data)[i]; %s ey = ((%s*)y->data)[i]; if (!%s) return 0; } return 1;"
                     (cty st et) (cty st et) (cty st et) (cty st et) (eq_call fc et "ex" "ey")
               | TTuple ts -> "return " ^ String.concat " && " ("1" :: List.mapi (fun i et -> eq_call fc et (Printf.sprintf "x.f%d" i) (Printf.sprintf "y.f%d" i)) ts) ^ ";"
+              | TNamed ("FixedArray", _) ->
+                  let et, k = fixed_of t in
+                  Printf.sprintf "for (int i = 0; i < %d; i++) { if (!%s) return 0; } return 1;" k (eq_call fc et "x.d[i]" "y.d[i]")
               | TNamed _ when is_struct st t ->
                   "return " ^ String.concat " && " ("1" :: List.map (fun (fnm, et) -> eq_call fc et ("x." ^ fname fnm) ("y." ^ fname fnm)) (struct_fields st t)) ^ ";"
               | TNamed _ ->
@@ -2860,6 +2917,7 @@ and holds_itself st (t : ty) : bool =
     let children = match u with
       | TArray et -> [ et ]
       | TTuple ts -> ts
+      | TNamed ("FixedArray", [ et; _ ]) -> [ et ]
       | TNamed (("Map" | "Set" | "Pool"), args) -> args
       | TNamed _ when is_struct st u || is_data st u -> by_value_children st u
       | _ -> [] in
@@ -2885,6 +2943,10 @@ and hash_feed fc t a : string =
       Printf.sprintf "stn_sip_word(&s, (uint64_t)(%s)->len); for (int64_t %s = 0; %s < (%s)->len; %s++) { %s %s = ((%s*)(%s)->data)[%s]; %s }"
         a i i a i (cty st et) x (cty st et) a i (hash_feed fc et x)
   | TTuple ts -> String.concat " " (List.mapi (fun i et -> hash_feed fc et (Printf.sprintf "(%s).f%d" a i)) ts)
+  | TNamed ("FixedArray", _) ->
+      let et, k = fixed_of t in
+      let i = fresh st "_hi" in
+      Printf.sprintf "for (int %s = 0; %s < %d; %s++) { %s }" i i k i (hash_feed fc et (Printf.sprintf "(%s).d[%s]" a i))
   | TNamed _ when is_struct st t && holds_itself st t ->
       (* a struct that holds itself, through an array of itself or of another struct that holds
          it: a function of its own, as for a data type below, and for the same reason *)
@@ -3815,6 +3877,11 @@ and place_lvalue ?(write = true) fc (p : place) : string =
         if write then (if sure then line fc "STN_ASSUME_UNIQUE(%s);" lv else line fc "stn_pool_make_unique(&%s);" lv);
         let sv = tmp fc (TInt U32) (pool_slot fc ~place:true ix (cty fc.st et) lv rv ix.l) in
         go (Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" lv (cty fc.st et) sv) et rest
+    | PIndex ix :: rest when is_fixed t ->
+        (* an element of a fixed-size array is part of the place that holds the array *)
+        let et, n = fixed_of t in
+        let iv = tmp fc (TInt IInt) (expr fc ix).c in
+        go (Printf.sprintf "%s.d[%s]" lv (fixed_index Ranges.Place ix ix iv n ix.l)) et rest
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -3856,6 +3923,11 @@ and place_deferred ?(write = true) fc (p : place) : unit -> string =
                          else line fc "stn_pool_make_unique(&%s);" lv);
           let sv = tmp fc (TInt U32) (pool_slot fc ~place:true ix (cty fc.st et) lv rv ix.l) in
           k (Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" lv (cty fc.st et) sv)
+    | PIndex ix :: rest when is_fixed t ->
+        let et, n = fixed_of t in
+        let iv = tmp fc (TInt IInt) (expr fc ix).c in
+        let k = go et rest in
+        fun lv -> k (Printf.sprintf "%s.d[%s]" lv (fixed_index Ranges.Place ix ix iv n ix.l))
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -4140,6 +4212,59 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
            emit_loop ();
            fc.ind <- fc.ind - 1;
            line fc "}")
+  | IArray (a, mode) when is_fixed (ts fc a.ty) -> (
+      (* a fixed-size array is walked where it is: its length is known, and it has no block *)
+      let et, n = fixed_of (ts fc a.ty) in
+      match mode, p with
+      | MMut, TPVar var ->
+          push fc FScope;
+          let lv = place_lvalue_of_expr fc a in
+          hold_busy fc a;
+          let i = fresh st "_i" in
+          before ();
+          line fc "for (int64_t %s = 0; %s < %d; %s++) {" i i n i;
+          fc.ind <- fc.ind + 1;
+          push fc FLoop;
+          let name = var_name var in
+          line fc "%s* %s = &(%s).d[%s];" (cty st et) name lv i;
+          Hashtbl.replace fc.vars var.vid (VPtr name);
+          push fc FScope;
+          body ();
+          pop fc;
+          pop fc;
+          fc.ind <- fc.ind - 1;
+          line fc "}";
+          pop fc
+      | MMut, _ -> unsupported a.l "for ... in mut with a pattern"
+      | _ ->
+          (* one that cannot change while the loop runs is read in place; any other is copied
+             first, so that the body may change the variable it came from *)
+          let ar = expr fc a in
+          let src =
+            if (not ar.owned) && stable_place fc a then begin
+              let pn = fresh st "_fx" in
+              line fc "%s const* %s = &(%s);" (ct fc a.ty) pn ar.c;
+              "(*" ^ pn ^ ")"
+            end else begin
+              let h = tmp fc a.ty (own fc ar a.ty) in
+              if rc fc a.ty then own_in fc h a.ty;
+              h
+            end in
+          let i = fresh st "_i" in
+          before ();
+          Option.iter (fun k -> k (Printf.sprintf "UINT64_C(%d)" n)) count;
+          line fc "for (int64_t %s = 0; %s < %d; %s++) {" i i n i;
+          fc.ind <- fc.ind + 1;
+          push fc FLoop;
+          let x = tmp fc et (Printf.sprintf "%s.d[%s]" src i) in
+          let _, binds = pat_test fc et p x in
+          bind_pattern fc binds;
+          push fc FScope;
+          body ();
+          pop fc;
+          pop fc;
+          fc.ind <- fc.ind - 1;
+          line fc "}")
   | IArray (a, MMut) -> (
       match p with
       | TPVar var ->
@@ -4565,6 +4690,7 @@ and called st (sub : (string * ty) list) (x : texpr) : (string * ty list) list =
               match repr t with
               | TArray e -> parts e
               | TTuple ts -> List.iter parts ts
+              | TNamed ("FixedArray", [ et; _ ]) -> parts et
               | TNamed (n, args) ->
                   List.iter parts args;
                   (match Hashtbl.find_opt st.prog.decls n with
@@ -4898,6 +5024,9 @@ and movable_type st (t : ty) : bool =
     match repr t with
     | TStr | TArray _ | TNamed (("Map" | "Set" | "Iter" | "Pool"), _) -> true
     | TTuple ts -> List.for_all part ts
+    (* a fixed-size array with something counted in it is never left empty: it is copied, and
+       both copies released *)
+    | TNamed ("FixedArray", _) as t -> not (needs_rc st t)
     | TNamed _ as t when is_struct st t -> List.for_all (fun (_, ft) -> part ft) (struct_fields st t)
     | TNamed _ as t when is_data st t ->
         (* a value of a data type kept in line is left with a tag that no variant has, which its
@@ -6595,6 +6724,32 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       (match repr (elt ()) with
        | TInt (IInt | I64) -> owned (Printf.sprintf "stn_array_filled_i64(%s, %s, %s, %s)" (elem_ops st (elt ())) n xt la)
        | _ -> owned (Printf.sprintf "stn_array_filled(%s, %s, &%s, %s)" (elem_ops st (elt ())) n xt la))
+  | "repeat@Array" when is_fixed t ->
+      (* [x; N] for a fixed-size array (section 3.6): N copies side by side, in no block. The count
+         is the number in the type, which the type checker compared with the one written. *)
+      let et, n = fixed_of t in
+      no_iter_copies st et "[x; N], which makes an array of one value many times over,";
+      let xt = o 0 in
+      if rc fc et then own_in fc xt et;
+      let r = fresh st "_fx" in
+      line fc "%s %s;" (ct fc t) r;
+      let k = fresh st "_k" in
+      line fc "for (int %s = 0; %s < %d; %s++) %s.d[%s] = %s;" k k n k r k (dup_expr st et xt);
+      if n = 0 then line fc "memset(&%s, 0, sizeof %s);" r r;
+      { c = r; owned = true }
+  | "len@FixedArray" ->
+      (* the length is the number in the type; the argument still runs *)
+      let _, n = fixed_of (ts fc (arg 0).a.ty) in
+      ignore (b 0);
+      value (Printf.sprintf "INT64_C(%d)" n)
+  | "to_array@FixedArray" ->
+      let et, n = fixed_of (ts fc (arg 0).a.ty) in
+      let av = tmp fc (arg 0).a.ty (b 0) in
+      let a = tmp fc t (Printf.sprintf "stn_array_new(%s, %d)" (elem_ops st et) (max 1 n)) in
+      let k = fresh st "_k" in
+      line fc "for (int %s = 0; %s < %d; %s++) ((%s*)%s->data)[%s] = %s;" k k n k (cty st et) a k (dup_expr st et (Printf.sprintf "%s.d[%s]" av k));
+      line fc "%s->len = %d;" a n;
+      { c = a; owned = true }
   | "repeat@Array" ->
       (* [x; n]: the element is evaluated first and owned while the count runs, which may
          replace the variable it was read from; the scope drops it once the copies are made *)

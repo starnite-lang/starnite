@@ -140,7 +140,11 @@ and parse_targs_opt st =
 
 and parse_targ st =
   (* typestate arguments (IDENT -> IDENT) arrive with milestone 4 *)
-  parse_type st
+  match peek st with
+  (* a whole number: the length of a fixed-size array, Array[T, 4] (section 3.6). It is carried as
+     a path no name can spell. *)
+  | INT s -> let l = loc st in advance st; TyPath ([ s ], [], l)
+  | _ -> parse_type st
 
 and parse_effects ?(in_type = false) st =
   (* in a function type inside a parameter list, "! pure, x: Int" ends the effects

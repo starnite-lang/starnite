@@ -1,0 +1,4 @@
+# expect: E0201 4:7
+fn main():
+    var a: Array[Int, 3] = [1, 2, 3]
+    a[-1] = 0
