@@ -149,6 +149,7 @@ let run (m : Isel.mfunc) : X.insn list =
     | None -> iv.(x) <- Some { vreg = x; start = pos; stop = pos; weight = w; phys = -1; spilled = false; hints = [] } in
   let hint a b = match iv.(a) with Some i -> i.hints <- b :: i.hints | None -> () in
   let fixed : (int * int) list array = Array.make 32 [] in
+  let calls = ref [] in                       (* each call: its place and how often it runs *)
   for b = 0 to nb - 1 do
     let s = starts.(b) and e = bend b in
     if e > s then begin
@@ -158,11 +159,16 @@ let run (m : Isel.mfunc) : X.insn list =
       for k = e - 1 downto s do
         let mi = code.(k) in
         let u, d = du mi.ins in
-        let w = (match mi.depth with 0 -> 1.0 | 1 -> 10.0 | 2 -> 100.0 | 3 -> 1000.0 | _ -> 10000.0) in
+        let w = mi.freq in
+        let is_call = (match mi.ins with X.Call _ | X.CallInd _ -> true | _ -> false) in
+        if is_call then calls := (2 * k + 1, w) :: !calls;
         List.iter (fun x ->
             if x >= 32 then touch x (2 * k + 1) w
             else begin
-              fixed.(x) <- (2 * k + 1, (if live_end.(x) >= 0 then live_end.(x) else 2 * k + 1)) :: fixed.(x);
+              (* a register a call destroys is busy there only if what the call left in it is read;
+                 otherwise whoever holds it across the call saves it around the call *)
+              if live_end.(x) >= 0 then fixed.(x) <- (2 * k + 1, live_end.(x)) :: fixed.(x)
+              else if not is_call then fixed.(x) <- (2 * k + 1, 2 * k + 1) :: fixed.(x);
               live_end.(x) <- -1
             end) (d @ mi.xdef);
         List.iter (fun x -> if x >= 32 then touch x (2 * k) w else if live_end.(x) < 0 then live_end.(x) <- 2 * k) (u @ mi.xuse)
@@ -189,50 +195,79 @@ let run (m : Isel.mfunc) : X.insn list =
     done;
     (* stretches of one register never overlap, so they are in order of their ends too *)
     !lo >= Array.length a || fst a.(!lo) > e in
+  let calls = Array.of_list (List.sort compare !calls) in
+  (* the calls an interval lives across: the first of them, and one past the last *)
+  let crossed (i : interval) : int * int =
+    let first_after pos =
+      let lo = ref 0 and hi = ref (Array.length calls) in
+      while !lo < !hi do
+        let mid = (!lo + !hi) / 2 in
+        if fst calls.(mid) <= pos then lo := mid + 1 else hi := mid
+      done;
+      !lo in
+    let a = first_after i.start in
+    let b = ref a in
+    while !b < Array.length calls && fst calls.(!b) < i.stop do incr b done;
+    (a, !b) in
+  let is_callee_saved p = List.mem p callee_saved in
   let intervals = List.sort (fun a b -> compare (a.start, a.stop) (b.start, b.stop)) (List.filter_map (fun x -> x) (Array.to_list iv)) in
   let holder : interval option array = Array.make 32 None in
   let active = ref [] in
   let used = Array.make 32 false in
-  let cost i = i.weight /. float_of_int (i.stop - i.start + 1) in
   List.iter (fun cur ->
       active := List.filter (fun a ->
           if a.stop < cur.start then begin (if a.phys >= 0 then holder.(a.phys) <- None); false end else true) !active;
       let fl = is_float cur.vreg in
       let order = if fl then float_order else int_order in
       let ok p = holder.(p) = None && fixed_free p cur.start cur.stop in
+      (* what holding a register costs beyond the register itself: saved and brought back around
+         each call lived across, or, for one the callee must preserve, pushed and popped once *)
+      let ca, cb = crossed cur in
+      let around = ref 0.0 in
+      for c = ca to cb - 1 do around := !around +. 2.0 *. snd calls.(c) done;
+      let price p = if is_callee_saved p then (if used.(p) then 0.0 else 2.0) else !around in
+      let best = ref (-1) and best_price = ref infinity in
+      Array.iter (fun p -> if ok p && price p < !best_price then begin best := p; best_price := price p end) order;
       let hinted =
         List.find_map (fun h ->
             let p = if h < 32 then h else (match iv.(h) with Some i -> i.phys | None -> -1) in
-            if p >= 0 && Array.exists (fun q -> q = p) order && ok p then Some p else None) cur.hints in
-      let choice =
-        match hinted with
-        | Some p -> Some p
-        | None -> (
-            let best = ref None in
-            Array.iter (fun p -> if !best = None && ok p then best := Some p) order;
-            !best) in
-      match choice with
-      | Some p ->
-          cur.phys <- p; holder.(p) <- Some cur; used.(p) <- true; active := cur :: !active
-      | None ->
-          (* nothing free: the cheapest of this one and the holders it could replace goes to the frame *)
-          let victim = ref None in
-          List.iter (fun a ->
-              if a.phys >= 0 && is_float a.vreg = fl && fixed_free a.phys cur.start cur.stop then
-                match !victim with
-                | Some v when cost v <= cost a -> ()
-                | _ -> victim := Some a) !active;
-          (match !victim with
-           | Some v when cost v < cost cur ->
-               let p = v.phys in
-               v.phys <- -1; v.spilled <- true;
-               active := List.filter (fun a -> a != v) !active;
-               cur.phys <- p; holder.(p) <- Some cur; active := cur :: !active
-           | _ -> cur.spilled <- true)) intervals;
+            if p >= 0 && Array.exists (fun q -> q = p) order && ok p && price p <= !best_price +. 0.5 then Some p else None) cur.hints in
+      let choice = match hinted with Some p -> p | None -> !best in
+      let choice = if choice >= 0 && price choice > cur.weight && cur.weight > 0.0 then -1 else choice in
+      if choice >= 0 then begin
+        cur.phys <- choice; holder.(choice) <- Some cur; used.(choice) <- true; active := cur :: !active
+      end else begin
+        (* nothing free, or nothing worth its price: the cheapest of this one and the holders it
+           could replace goes to the frame *)
+        let victim = ref None in
+        List.iter (fun a ->
+            if a.phys >= 0 && is_float a.vreg = fl && fixed_free a.phys cur.start cur.stop && price a.phys <= cur.weight then
+              match !victim with
+              | Some v when v.weight <= a.weight -> ()
+              | _ -> victim := Some a) !active;
+        match !victim with
+        | Some v when v.weight < cur.weight ->
+            let p = v.phys in
+            v.phys <- -1; v.spilled <- true;
+            active := List.filter (fun a -> a != v) !active;
+            cur.phys <- p; holder.(p) <- Some cur; active := cur :: !active
+        | _ -> cur.spilled <- true
+      end) intervals;
   (* ---- the frame ---- *)
   let nslots = f.Ir.slots.Ir.len in
   let spill_slot = Array.make nreg (-1) in
   let extra = ref [] in
+  (* the registers to save before each call and bring back after it *)
+  let saves : (int, interval list) Hashtbl.t = Hashtbl.create 16 in
+  List.iter (fun i ->
+      if i.phys >= 0 && not (is_callee_saved i.phys) then begin
+        let ca, cb = crossed i in
+        for c = ca to cb - 1 do
+          let k = (fst calls.(c) - 1) / 2 in
+          Hashtbl.replace saves k (i :: (try Hashtbl.find saves k with Not_found -> []))
+        done;
+        if cb > ca then begin spill_slot.(i.vreg) <- nslots + List.length !extra; extra := i.vreg :: !extra end
+      end) intervals;
   List.iter (fun i -> if i.spilled then begin spill_slot.(i.vreg) <- nslots + List.length !extra; extra := i.vreg :: !extra end) intervals;
   let total = nslots + List.length !extra in
   let slot_off = Array.make (max 1 total) 0 in
@@ -331,7 +366,15 @@ let run (m : Isel.mfunc) : X.insn list =
         List.iter (fun p -> put (X.Pop p)) (List.rev saved);
         put X.Ret
     | i -> put (fix i) in
-  Array.iter (fun mi ->
+  Array.iteri (fun k mi ->
+      let around = (match mi.ins with X.Call _ | X.CallInd _ -> (try Hashtbl.find saves k with Not_found -> []) | _ -> []) in
+      List.iter (fun i ->
+          if is_float i.vreg then put (fix (X.Fmov (fnatural i.vreg, X.Mem (home_of i.vreg), X.Reg i.phys)))
+          else put (fix (X.Mov (natural i.vreg, X.Mem (home_of i.vreg), X.Reg i.phys)))) around;
+      let restore () =
+        List.iter (fun i ->
+            if is_float i.vreg then put (fix (X.Fmov (fnatural i.vreg, X.Reg i.phys, X.Mem (home_of i.vreg))))
+            else put (fix (X.Mov (natural i.vreg, X.Reg i.phys, X.Mem (home_of i.vreg))))) around in
       let u, d = du mi.ins in
       let sp = List.sort_uniq compare (List.filter spilled (u @ d)) in
       if sp = [] then emit_final mi (map_regs phys_of mi.ins)
@@ -424,5 +467,6 @@ let run (m : Isel.mfunc) : X.insn list =
                   let p = Hashtbl.find assigned x in
                   if is_float x then put (fix (X.Fmov (fnat x, slot x, X.Reg p))) else put (fix (X.Mov (nat x, slot x, X.Reg p)))
                 end) (List.sort_uniq compare d)
-      end) code;
+      end;
+      restore ()) code;
   List.rev !out

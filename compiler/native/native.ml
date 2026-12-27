@@ -10,17 +10,18 @@ let stats = { functions = 0; code_bytes = 0 }
 
 let dump_ir = ref false
 
-let compile ~(header : string) ~(defines : (string * string) list) ~(file : string) (c_text : string) : string =
+let compile ?(optimize = true) ~(header : string) ~(defines : (string * string) list) ~(file : string) (c_text : string) : string =
   let fail stage m l = raise (Error (Printf.sprintf "native backend, %s: %s (generated C, line %d)" stage m l)) in
   let u =
     try Front.parse ~header ~defines ~file c_text with
     | Cpp.Error (m, l) -> fail "reading" m l
     | Cparse.Error (m, l) -> fail "reading" m l in
   let p = try Lower.lower_unit u with Lower.Error (m, l) -> fail "lowering" m l | Lower.Not_const -> fail "lowering" "a constant was expected" 0 in
-  List.iter Ssa.run p.Lower.p_funcs;
-  if !dump_ir then List.iter (Ir.print_func stderr) p.Lower.p_funcs;
+  let data_refs = List.concat_map (fun (d : Lower.datum) -> List.map (fun (_, s, _) -> s) d.Lower.d_relocs) p.Lower.p_data in
+  let funcs = Pipeline.optimize ~inline:optimize p.Lower.p_funcs data_refs in
+  if !dump_ir then List.iter (Ir.print_func stderr) funcs;
   let defined = Hashtbl.create 256 in
-  List.iter (fun (f : Ir.func) -> Hashtbl.replace defined f.Ir.name ()) p.Lower.p_funcs;
+  List.iter (fun (f : Ir.func) -> Hashtbl.replace defined f.Ir.name ()) funcs;
   List.iter (fun (d : Lower.datum) -> Hashtbl.replace defined d.Lower.d_name ()) p.Lower.p_data;
   let local s =
     Hashtbl.mem defined s || (String.length s > 4 && String.sub s 0 4 = "stn_") || (String.length s > 2 && String.sub s 0 2 = ".L") in
@@ -37,7 +38,7 @@ let compile ~(header : string) ~(defines : (string * string) list) ~(file : stri
       symbols := { Elf.s_name = f.Ir.name; s_section = Elf.Text; s_offset = at; s_size = Bytes.length bytes; s_global = not f.Ir.static; s_func = true } :: !symbols;
       List.iter (fun (r : X86.reloc) -> relocs := (Elf.Text, { r with X86.r_offset = r.X86.r_offset + at }) :: !relocs) rs;
       stats.functions <- stats.functions + 1;
-      stats.code_bytes <- stats.code_bytes + Bytes.length bytes) p.Lower.p_funcs;
+      stats.code_bytes <- stats.code_bytes + Bytes.length bytes) funcs;
   let rodata = Buffer.create 4096 and data = Buffer.create 4096 in
   let bss = ref 0 in
   let place buf align = while Buffer.length buf mod align <> 0 do Buffer.add_char buf '\000' done; Buffer.length buf in

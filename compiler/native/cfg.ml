@@ -15,19 +15,25 @@ type t = {
   header : int array;             (* the header of the innermost loop a block is in, or -1 *)
 }
 
+(* The successors in the order a walk should take them so that the likelier one comes out next
+   to its block in the reverse postorder: the one to fall into is walked last. *)
+let walk_succs = function
+  | Br (_, a, b, h) when a <> b -> if h < 0 then [ a; b ] else [ b; a ]
+  | t -> succs t
+
 let compute (f : func) : t =
   let n = f.nblocks in
   let seen = Array.make n false in
   let post = ref [] in
   (* an explicit stack: a function can be thousands of blocks deep *)
-  let stack = ref [ (0, succs f.blocks.(0).term) ] in
+  let stack = ref [ (0, walk_succs f.blocks.(0).term) ] in
   seen.(0) <- true;
   while !stack <> [] do
     match !stack with
     | (b, []) :: rest -> post := b :: !post; stack := rest
     | (b, s :: ss) :: rest ->
         stack := (b, ss) :: rest;
-        if not seen.(s) then begin seen.(s) <- true; stack := (s, succs f.blocks.(s).term) :: !stack end
+        if not seen.(s) then begin seen.(s) <- true; stack := (s, walk_succs f.blocks.(s).term) :: !stack end
     | [] -> ()
   done;
   let rpo = Array.of_list !post in

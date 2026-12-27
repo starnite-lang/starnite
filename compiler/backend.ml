@@ -141,7 +141,7 @@ let build o (prog : Types.tprog) (exe : string) =
         @ (if Sys.getenv_opt "STN_CHECK_UNIQUE" <> None then [ ("STN_CHECK_UNIQUE", "1") ] else [])
         in
       let obj =
-        try Stn_native.Native.compile ~header:Runtime_src.header ~defines ~file:"main.c" c
+        try Stn_native.Native.compile ~optimize:o.release ~header:Runtime_src.header ~defines ~file:"main.c" c
         with Stn_native.Native.Error m -> Printf.eprintf "error: %s\n" m; exit 1 in
       let ofile = Filename.concat dir "main.o" in
       write ofile obj;

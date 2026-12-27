@@ -4,10 +4,10 @@
 open X86
 
 (* An instruction with what it reads and writes beyond its own operands (a call's argument and
-   clobbered registers, a return's result registers), the loop depth it sits at, and whether it
+   clobbered registers, a return's result registers), how often it is expected to run, and whether it
    must stay even when it turns out to move a register to itself (a 32-bit move that is there
    to clear the upper half). *)
-type mi = { mutable ins : insn; xuse : int list; xdef : int list; depth : int; keep : bool }
+type mi = { mutable ins : insn; xuse : int list; xdef : int list; freq : float; keep : bool }
 
 (* Bases that stand for places in the frame until the frame is laid out. *)
 let slot_base s = -100 - s           (* a stack slot of the function *)

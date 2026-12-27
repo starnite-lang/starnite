@@ -27,14 +27,14 @@ type st = {
   deferred : bool array;           (* compares made where they are branched on *)
   fused : bool array;              (* overflow flags branched on at once *)
   mutable out : mi list;
-  mutable depth : int;
+  mutable freq : float;
   mutable nlabel : int;
   mutable out_size : int;
 }
 
-let ins st i = st.out <- { ins = i; xuse = []; xdef = []; depth = st.depth; keep = false } :: st.out
-let ins_keep st i = st.out <- { ins = i; xuse = []; xdef = []; depth = st.depth; keep = true } :: st.out
-let insx st i xuse xdef = st.out <- { ins = i; xuse; xdef; depth = st.depth; keep = false } :: st.out
+let ins st i = st.out <- { ins = i; xuse = []; xdef = []; freq = st.freq; keep = false } :: st.out
+let ins_keep st i = st.out <- { ins = i; xuse = []; xdef = []; freq = st.freq; keep = true } :: st.out
+let insx st i xuse xdef = st.out <- { ins = i; xuse; xdef; freq = st.freq; keep = false } :: st.out
 let tmp st ty = 32 + fresh st.f ty
 let r n = 32 + n
 let sz ty = if ty = I64 then X.Q else X.L
@@ -229,10 +229,16 @@ let cond_of st (c : operand) : cond =
       match def_of st n with
       | Some { op = Ovf (k, signed, _, _) } -> CC (if signed || k = OMul && signed then X.O else if k = OMul then X.B_ else X.B_)
       | _ -> failwith "isel: a fused overflow flag without its instruction")
-  | V n ->
+  | V n -> (
       let ty = get st.f.vty n in
-      ins st (X.Test (sz ty, X.Reg (r n), X.Reg (r n)));
-      CC X.NE
+      match def_of st n with
+      | Some { op = Bin (And, V x, C k) } when uses_of st n = 1 && fits32 k && not (ty = I64 && Int64.compare k 0L < 0) ->
+          (* a mask that is only tested is tested where it is *)
+          ins st (X.Test (sz ty, X.Reg (r x), X.Imm k));
+          CC X.NE
+      | _ ->
+          ins st (X.Test (sz ty, X.Reg (r n), X.Reg (r n)));
+          CC X.NE)
   | _ ->
       let t = ireg st I64 c in
       ins st (X.Test (X.Q, X.Reg t, X.Reg t));
@@ -369,6 +375,8 @@ let sel st (i : instr) =
       match c with
       | Zext ->
           if from = I32 then ins_keep st (X.Mov (X.L, X.Reg d, X.Reg (ireg st I32 a)))
+          else if (match a with V x -> (match def_of st x with Some { op = Load _ } -> true | _ -> false) | _ -> false)
+          then ins st (X.Mov (X.L, X.Reg d, X.Reg (ireg st I32 a)))     (* a narrow load is already zero-extended *)
           else ins st (X.Movzx (X.L, d, msz from, X.Reg (ireg st I32 a)))
       | Sext -> ins st (X.Movsx (sz ty, d, msz from, X.Reg (ireg st from a)))
       | Trunc -> ins st (X.Mov (X.L, X.Reg d, X.Reg (ireg st from a)))
@@ -613,10 +621,23 @@ let select (pool : pool) (local : string -> bool) (f : func) : mfunc =
            | { op = Ovf _; dst2 } :: _ when dst2 = c -> fused.(c) <- true
            | _ -> ())
        | _ -> ()));
-  let st = { f; pool; local; def; nuses; deferred; fused; out = []; depth = 0; nlabel = f.nblocks; out_size = 0 } in
-  (* the layout: reverse postorder, with the blocks that end in a trap after all the others *)
+  let st = { f; pool; local; def; nuses; deferred; fused; out = []; freq = 1.0; nlabel = f.nblocks; out_size = 0 } in
+  (* Cold blocks: those that end in a trap, those a branch marked unlikely leads to, and those
+     reached only from cold blocks. The layout is reverse postorder with the cold blocks after
+     all the others, so the likely path runs straight. *)
+  let is_cold = Array.make f.nblocks false in
+  iter_blocks f (fun b ->
+      (match b.term with Unreachable when b.bid <> 0 -> is_cold.(b.bid) <- true | _ -> ());
+      match b.term with
+      | Br (_, t, e, h) when h <> 0 && t <> e ->
+          let u = if h > 0 then e else t in
+          if (match f.blocks.(u).preds with [ _ ] -> true | _ -> false) then is_cold.(u) <- true
+      | _ -> ());
+  Array.iter (fun b ->
+      let preds = f.blocks.(b).preds in
+      if b <> 0 && preds <> [] && List.for_all (fun p -> is_cold.(p)) preds then is_cold.(b) <- true) cfg.Cfg.rpo;
+  let cold b = is_cold.(b) in
   let order = Array.to_list cfg.Cfg.rpo in
-  let cold b = (match f.blocks.(b).term with Unreachable -> b <> 0 | _ -> false) in
   let order = Array.of_list (List.filter (fun b -> not (cold b)) order @ List.filter cold order) in
   (* the parameters, from where the caller put them *)
   let shapes = List.map (function
@@ -639,7 +660,7 @@ let select (pool : pool) (local : string -> bool) (f : func) : mfunc =
       | _ -> failwith "isel: a parameter without a place") f.params locs;
   Array.iteri (fun idx b ->
       let blk = f.blocks.(b) in
-      st.depth <- cfg.Cfg.depth.(b);
+      st.freq <- (match cfg.Cfg.depth.(b) with 0 -> 1.0 | 1 -> 10.0 | 2 -> 100.0 | 3 -> 1000.0 | _ -> 10000.0) *. (if cold b then 0.01 else 1.0);
       ins st (X.Label b);
       List.iter (sel st) blk.body;
       (match Hashtbl.find_opt moves b with
