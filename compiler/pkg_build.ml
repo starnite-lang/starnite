@@ -104,7 +104,7 @@ let read_dep_manifest ~what dir : Manifest.t =
   m
 
 let provider (root : Manifest.t) : Resolve.provider =
-  { Resolve.versions = (fun reg name -> Registry.versions (registry root reg) name);
+  { Resolve.versions = (fun reg name -> Registry.index (registry root reg) name);
     local = (fun src ~base name ->
         match src with
         | Manifest.Path p ->
@@ -439,9 +439,10 @@ let relock ?(write = true) (root : Manifest.t) ~(mode : mode) ~(accept : bool) :
         (* raise the floors to the newest versions, and again while that brings in packages that can move *)
         let rec go floors round =
           let r = Resolve.resolve p ~root ~floors in
+          let classes = Resolve.class_table r in
           let raised = List.filter_map (fun (n : Resolve.node) ->
               if not (wanted n) then None
-              else let v = Resolve.newest p r n in if Semver.equal v n.version then None else Some (n.name, v)) r.nodes in
+              else let v = Resolve.newest_in p classes n in if Semver.equal v n.version then None else Some (n.name, v)) r.nodes in
           if raised = [] || round >= 20 then r
           else go (raised @ List.filter (fun (n, v) -> not (List.exists (fun (n', v') -> n = n' && Semver.compat v = Semver.compat v') raised)) floors) (round + 1) in
         go floors0 0 in

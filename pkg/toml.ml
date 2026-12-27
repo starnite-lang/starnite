@@ -215,6 +215,7 @@ let rec value st depth : value =
       else if w = "" then (if at_end st || peek st = '\n' || peek st = '\r' then fail st.line "a value is missing" else fail st.line "'%c' cannot start a value" (peek st))
       else begin
         let plain = String.concat "" (String.split_on_char '_' w) in
+        if plain = "" || plain = "+" || plain = "-" then fail st.line "'%s' is not a value (strings are written in quotes)" w;
         let digits s = s <> "" && String.for_all (fun c -> c >= '0' && c <= '9') s in
         let body = if plain.[0] = '+' || plain.[0] = '-' then String.sub plain 1 (String.length plain - 1) else plain in
         if digits body && String.length body <= 18 && (body = "0" || body.[0] <> '0') && not (String.length w > 0 && (w.[0] = '_' || w.[String.length w - 1] = '_')) then Int (int_of_string plain)

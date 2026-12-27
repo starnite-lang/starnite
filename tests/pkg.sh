@@ -239,7 +239,7 @@ cp "$tmp/src/json-2.1.0/"*.stn .
 sed -i 's/fn parse\*(s: Str) -> Int:/fn parse*(s: Str) -> Int ! io:\n    print("parsing")/' json.stn
 printf '\ntest "parse":\n    assert parse("ab") == 4\n' >> json.stn
 publish; expect "publish json 3.0.0, which performs io" 0 "published 3.0.0"
-run cat "$tmp/reg/pkg/json/json-3.0.0.caps"; expect "the registry keeps its capability summary" 0 "fn	json.parse	io"
+run cat "$tmp/reg/pkg/json/json-3.0.0.meta"; expect "the registry keeps its capability summary" 0 "[caps]" "fn	json.parse	io" "[api]"
 cd "$tmp/app" || exit 1
 cp "$tmp/lock.1" starnite.lock
 sed -i 's/json = "2.1"/json = "3.0"/' starnite.toml
@@ -275,6 +275,198 @@ printf 'import mvs.helper\n\nfn main() ! io:\n    print(f"{helper.local_helper()
 s run main.stn; expect "a module of the package, by the package's name" 0 "7"
 printf 'import helper\n\nfn main() ! io:\n    print(f"{helper.local_helper()}")\n' > main.stn
 s run main.stn; expect "a module next to the program, as without a manifest" 0 "7"
+
+# ---------- what the registry refuses (section 3.8.5) ----------
+# semantic versioning: an exported item removed, a signature changed, an effect added, a variant
+# added to a type that is not open
+pkg shapes 1.0.0 ""
+cat > shapes.stn <<'STN'
+type Shape* = Circle(Int) | Square(Int)
+open type Colour* = Red | Green
+
+fn area*(s: Shape) -> Int:
+    match s:
+        Circle(r) -> 3 * r * r
+        Square(a) -> a * a
+
+fn name*(c: Colour) -> Str:
+    match c:
+        Red -> "red"
+        Green -> "green"
+
+fn helper*() -> Int:
+    1
+STN
+publish; expect "publish shapes 1.0.0" 0
+pkg shapes 1.0.1 ""
+sed '/^fn helper/,$d' "$tmp/src/shapes-1.0.0/shapes.stn" > shapes.stn
+publish; expect "E1112: an exported function removed" 1 "error[E1112]: shapes 1.0.1 breaks what shapes 1.0.0 exports" "the exported fn shapes.helper is removed" "publish it as 2.0.0"
+sed 's/fn helper\*() -> Int:/fn helper*(n: Int) -> Int:/' "$tmp/src/shapes-1.0.0/shapes.stn" > shapes.stn
+publish; expect "E1112: a signature changed" 1 "error[E1112]" "the signature of shapes.helper changes: was \`() -> Int\`, now \`(n: Int) -> Int\`"
+sed 's/fn helper\*() -> Int:/fn helper*() -> Int ! io:\n    print("x")/' "$tmp/src/shapes-1.0.0/shapes.stn" > shapes.stn
+printf '\ntest "helper":\n    assert helper() == 1\n' >> shapes.stn
+publish; expect "E1112: an effect added to an exported function" 1 "error[E1112]" "now \`() -> Int ! io\`"
+sed 's/type Shape\* = Circle(Int) | Square(Int)/type Shape* = Circle(Int) | Square(Int) | Dot/; s/        Square(a) -> a \* a/        Square(a) -> a * a\n        Dot -> 0/' "$tmp/src/shapes-1.0.0/shapes.stn" > shapes.stn
+publish; expect "E1112: a variant added to a type that is not open" 1 "error[E1112]" "the data type shapes.Shape, which is not open, gains the variant Dot"
+sed 's/open type Colour\* = Red | Green/open type Colour* = Red | Green | Blue/; s/        Green -> "green"/        Green -> "green"\n        Blue -> "blue"/' "$tmp/src/shapes-1.0.0/shapes.stn" > shapes.stn
+printf '\nfn extra*() -> Int:\n    2\n' >> shapes.stn
+publish; expect "an open type gains a variant, and a function is added: a minor change" 0 "published 1.0.1"
+publish; expect "a published version is never changed" 1 "error[E1108]: shapes 1.0.1 is already published"
+pkg shapes 2.0.0 ""
+sed '/^fn helper/,$d' "$tmp/src/shapes-1.0.0/shapes.stn" > shapes.stn
+publish; expect "a breaking change with a major version" 0 "published 2.0.0"
+
+# test requirements: a package with an effect is published with tests
+pkg noisy 1.0.0 ""
+printf 'fn say*(s: Str) ! io:\n    print(s)\n' > noisy.stn
+publish; expect "E1114: an effect and no tests" 1 "error[E1114]: noisy 1.0.0 performs io and has no tests"
+printf '\ntest "say":\n    assert 1 == 2\n' >> noisy.stn
+publish; expect "tests that fail" 1 "error[E1108]: the tests of noisy 1.0.0 fail in noisy.stn" "FAIL say"
+sed -i 's/assert 1 == 2/assert 1 == 1/' noisy.stn
+publish; expect "an effect with a test" 0 "published 1.0.0"
+
+# what a package may depend on, and what it must say
+pkg badsrc 1.0.0 'util = { path = "../util-1.0.0" }'
+printf 'fn f*() -> Int:\n    1\n' > badsrc.stn
+publish; expect "a registry package with a path dependency" 1 "error[E1108]" "a package of a registry depends only on packages of that registry"
+pkg nolicense 1.0.0 ""
+sed -i '/^license/d' starnite.toml
+printf 'fn f*() -> Int:\n    1\n' > nolicense.stn
+publish; expect "no license" 1 "error[E1108]: nolicense 1.0.0 names no license"
+pkg broken 1.0.0 ""
+printf 'fn f*() -> Int:\n    "not a number"\n' > broken.stn
+publish; expect "a package that does not build" 1 "error[E1108]: broken 1.0.0 does not build" "E0201"
+pkg lowest 1.0.0 'util = "1.0"'
+printf 'import util\n\nfn f*() -> Str:\n    util.newer()\n' > lowest.stn
+publish; expect "it must build with the lowest versions its manifest allows" 1 "error[E1108]: lowest 1.0.0 does not build with the lowest versions"
+
+# what goes into an archive, and what a registry takes out of one
+pkg tidy 1.0.0 ""
+printf 'fn f*() -> Int:\n    1\n' > tidy.stn
+printf 'secret' > .env; printf '\000\001\002' > tidy.bin; mkdir -p .hidden && echo x > .hidden/x.stn
+echo "# Tidy" > README.md; echo "MIT" > LICENSE
+s publish --dry-run; expect "publish --dry-run lists the files" 0 "  LICENSE" "  README.md" "  starnite.toml" "  tidy.stn" "left out, as not part of a package: tidy.bin" "nothing was published"
+refuse "a hidden file is never packaged" ".env"
+s registry pack . "$tmp/raw.tar.gz"; expect "an archive made by another tool" 0
+s publish --archive "$tmp/raw.tar.gz"; expect "the registry refuses a file that is not source" 1 "error[E1109]: the archive holds"
+rm -rf .env .hidden tidy.bin
+printf 'fn f*() -> Int:\n    1\n# \377\376 not text\n' > tidy.stn
+s registry pack . "$tmp/raw.tar.gz"
+s publish --archive "$tmp/raw.tar.gz"; expect "the registry refuses a file that is not text" 1 "error[E1109]: tidy.stn is not text"
+printf 'fn f*() -> Int:\n    1\n' > tidy.stn
+if command -v tar > /dev/null 2>&1 && command -v gzip > /dev/null 2>&1; then
+    tar -cf - . | gzip > "$tmp/system.tar.gz"
+    s publish --archive "$tmp/system.tar.gz"; expect "the registry refuses an archive that is not canonical" 1 "error[E1109]"
+fi
+printf 'not an archive at all' > "$tmp/junk.tar.gz"
+s publish --archive "$tmp/junk.tar.gz"; expect "the registry refuses what is not an archive" 1 "error[E1109]: the archive cannot be read"
+publish; expect "and takes the package as starnite packs it" 0 "published 1.0.0"
+
+# ---------- automated review, stage 1 (section 3.8.7) ----------
+# the red-team set: each of these is an upload a registry should not wave through
+# a name one edit away from a package that is there
+pkg jsom 1.0.0 ""
+printf 'fn parse*(s: Str) -> Int:\n    len(s)\n' > jsom.stn
+publish; expect "a look-alike name is queued for review" 0 "queued for review" "the name is one edit away from json"
+# encoded data in the source
+pkg blob 1.0.0 ""
+printf 'fn f*() -> Int:\n    1\n' > blob.stn
+publish; expect "publish blob 1.0.0" 0 "published 1.0.0 to"
+pkg blob 1.0.1 ""
+printf 'fn f*() -> Int:\n    len("%s")\n' "$(head -c 300 /dev/urandom | base64 | tr -d '\n')" > blob.stn
+publish; expect "a long run of encoded data is queued for review" 0 "queued for review" "read as encoded data"
+# a release that can do more, and hides how: quarantined, and not resolvable
+pkg blob 2.0.0 ""
+printf 'fn f*() -> Int ! io:\n    print("%s")\n    1\n\ntest "f":\n    assert f() == 1\n' "$(head -c 300 /dev/urandom | base64 | tr -d '\n')" > blob.stn
+publish; expect "wider capabilities and a high score: quarantined" 0 "held in quarantine" "blob.f gains effect io"
+mkdir "$tmp/q" && cd "$tmp/q" || exit 1
+printf '[package]\nname = "q"\nversion = "0.1.0"\n\n[dependencies]\nblob = "2.0"\n' > starnite.toml
+printf 'fn main() ! io:\n    print("x")\n' > main.stn
+s check main.stn; expect "a quarantined version is not resolved" 1 "error[E1102]: no version of blob meets \"2.0\""
+# a release that can do more, plainly: published, and flagged to whoever updates
+pkg plain 1.0.0 ""
+printf 'fn f*() -> Int:\n    1\n' > plain.stn
+publish; expect "publish plain 1.0.0" 0
+pkg plain 2.0.0 ""
+printf 'fn f*() -> Int ! io:\n    print("hello")\n    1\n\ntest "f":\n    assert f() == 1\n' > plain.stn
+publish; expect "wider capabilities and a low score: flagged" 0 "flagged: it can do more than the version before it" "plain.f gains effect io"
+cd "$tmp/q" || exit 1
+sed -i 's/blob = "2.0"/plain = "1.0"/' starnite.toml
+printf 'import plain\n\nfn main() ! io:\n    print(f"{plain.f()}")\n' > main.stn
+s check main.stn; expect "plain 1.0.0 resolves" 0
+sed -i 's/plain = "1.0"/plain = "2.0"/' starnite.toml
+s update plain --accept --as reviewer; expect "update says what the registry flagged" 0 "note: the registry has plain 2.0.0 flagged"
+# an upload whose claim about itself is false never reaches the index: the summary is the registry's own
+run cat "$tmp/reg/pkg/plain/plain-2.0.0.meta"; expect "the registry worked out the summary itself" 0 "fn	plain.f	io"
+
+# ---------- advisories ----------
+printf 'util\t<1.1.0\tSTN-2026-0001\tdouble overflows on large inputs\n' > "$tmp/reg/advisories"
+cd "$tmp/app" || exit 1
+s check main.stn; expect "W1120 on a build" 0 "warning[W1120]: util 1.0.0 has a security advisory: STN-2026-0001" "double overflows on large inputs"
+s audit; expect "audit lists them and fails" 1 "util 1.0.0  STN-2026-0001  double overflows on large inputs" "affects <1.1.0"
+s update; expect "update moves past it" 0 "util 1.0.0 -> 1.2.0"
+s audit; expect "audit after the update" 0 "no advisories"
+rm "$tmp/reg/advisories"
+
+# ---------- [policy] ----------
+mkdir "$tmp/policy" && cd "$tmp/policy" || exit 1
+printf '[package]\nname = "policy"\nversion = "0.1.0"\n\n[policy]\ndependencies.min-coverage = 70\n' > starnite.toml
+s add fmt; expect "E1113: no recorded coverage" 1 "error[E1113]: fmt 1.0.0 is below the [policy] bar: the registry has recorded no line coverage for it, and the bar is 70%"
+sed -i '1i coverage=64' "$tmp/reg/pkg/fmt/fmt-1.0.0.meta"; sed -i '1i coverage=91' "$tmp/reg/pkg/util/util-1.1.0.meta"
+s add fmt; expect "E1113 names the metric and its value" 1 "error[E1113]: fmt 1.0.0 is below the [policy] bar: line coverage is 64%, and the bar is 70%"
+run cat starnite.toml; refuse "a refused add leaves the manifest alone" "fmt"
+printf '\n[dependencies]\nfmt = { version = "1.0", policy = "exempt" }\n' >> starnite.toml
+printf 'fn main() ! io:\n    print("x")\n' > main.stn
+s check main.stn; expect "a dependency exempted from the bar" 0
+
+# ---------- [grants] and manifests that are wrong ----------
+mkdir "$tmp/grants" && cd "$tmp/grants" || exit 1
+printf '[package]\nname = "grants"\nversion = "0.1.0"\n\n[grants]\nfs = { read = ["./config"] }\nnet = { connect = ["api.example.com:443"], listen = [":8080"] }\nenv = ["PORT"]\nproc = []\n' > starnite.toml
+printf 'fn main() ! io:\n    print("granted")\n' > main.stn
+s run main.stn; expect "an application with [grants]" 0 "granted"
+mv main.stn lib.stn
+s check lib.stn; expect "E1120: [grants] in a library" 1 "error[E1120]" "starnite.toml:5"
+mv lib.stn main.stn
+sed -i 's/^proc = \[\]/disk = []/' starnite.toml
+s check main.stn; expect "E1121: an unknown key in [grants]" 1 "error[E1121]: [grants] has no key 'disk'" "starnite.toml:9"
+sed -i 's/^disk = \[\]/env = "PORT"/; /^env = \["PORT"\]/d' starnite.toml
+s check main.stn; expect "E1121: a malformed entry in [grants]" 1 "error[E1121]: [grants] env is a list of strings"
+bad_manifest() { # name, the text of the manifest, a line of the error
+    printf '%b' "$2" > starnite.toml
+    s check main.stn; expect "manifest: $1" 1 "error[E1100]" "$3"
+}
+bad_manifest "no package table" '[dependencies]\n' "a manifest starts with a [package] table"
+bad_manifest "a name that is not one" '[package]\nname = "My-Pkg"\nversion = "1.0.0"\n' "'My-Pkg' is not a package name"
+bad_manifest "a version that is not one" '[package]\nname = "a"\nversion = "1.0"\n' "'1.0' is not a version"
+bad_manifest "an unknown table" '[package]\nname = "a"\nversion = "1.0.0"\n\n[scripts]\nbuild = "make"\n' "unknown table [scripts]"
+bad_manifest "a constraint that is not one" '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nutil = "latest"\n' "'latest' is not a version" "starnite.toml:6"
+bad_manifest "a git dependency with no commit" '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nx = { git = "https://example.invalid/x" }\n' "a git dependency names its commit with rev"
+bad_manifest "a key given twice" '[package]\nname = "a"\nname = "b"\nversion = "1.0.0"\n' "the key 'name' is given twice" "starnite.toml:3"
+bad_manifest "text that is not TOML" '[package\nname = "a"\n' "starnite.toml:1"
+bad_manifest "a dependency on itself" '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\na = "1.0"\n' "the package depends on itself"
+printf '[package]\nname = "grants"\nversion = "0.1.0"\n\n[dependencies]\nutil = { version = "1.0", registry = "elsewhere" }\n' > starnite.toml
+s check main.stn; expect "E1115: a registry nobody named" 1 "error[E1115]: no registry is known by the name 'elsewhere'"
+printf '\n[registries]\nelsewhere = "../reg"\n' >> starnite.toml
+s check main.stn; expect "a registry named in the manifest" 0
+printf 'version = 1\nmanifest = ""\n\n[[package]]\nname = "util"\n' > starnite.lock
+s check main.stn; expect "a lock file that cannot be read" 1 "error[E1100]" "delete starnite.lock"
+rm starnite.lock
+
+# ---------- two major versions of one package ----------
+pkg util 2.0.0 ""
+printf 'fn double*(x: Int) -> Int:\n    x + x\n\nfn version*() -> Str:\n    "2.0.0"\n' > util.stn
+publish; expect "publish util 2.0.0" 0
+mkdir "$tmp/majors" && cd "$tmp/majors" || exit 1
+printf '[package]\nname = "majors"\nversion = "0.1.0"\n\n[dependencies]\nfmt = "1.0"\nutil = "2.0"\n' > starnite.toml
+printf 'fn main() ! io:\n    print("x")\n' > main.stn
+s tree; expect "the resolver keeps two major versions apart" 0 "  fmt 1.0.0" "    util 1.1.0" "  util 2.0.0"
+s check main.stn; expect "the checker cannot build them together yet" 1 "not supported yet: two versions of the package util in one build"
+
+# ---------- a program with no manifest is built as it always was ----------
+mkdir "$tmp/plainprog" && cd "$tmp/plainprog" || exit 1
+printf 'fn main() ! io:\n    print("no manifest")\n' > hello.stn
+s run hello.stn; expect "run without a manifest" 0 "no manifest"
+run ls; refuse "and nothing is written next to it" "starnite.lock"
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

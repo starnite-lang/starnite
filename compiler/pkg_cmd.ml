@@ -169,8 +169,11 @@ let tree (o : opts) =
   let root = root_manifest () in
   let lock = ensure_lock root in
   let find n v = List.find_opt (fun (e : Lockfile.entry) -> e.name = n && Semver.equal e.version v) lock.packages in
+  (* the locked version a requirement of the root means: the one of its name that meets it *)
   let direct = List.filter_map (fun (d : Manifest.dep) ->
-      Option.map (fun (e : Lockfile.entry) -> (d, e)) (List.find_opt (fun (e : Lockfile.entry) -> e.name = d.name) lock.packages)) (root.deps @ root.dev_deps) in
+      let named = List.filter (fun (e : Lockfile.entry) -> e.name = d.name) lock.packages in
+      let meets (e : Lockfile.entry) = match d.req with Some c -> Semver.satisfies c e.version | None -> true in
+      Option.map (fun (e : Lockfile.entry) -> (d, e)) (match List.find_opt meets named with Some e -> Some e | None -> (match named with e :: _ -> Some e | [] -> None))) (root.deps @ root.dev_deps) in
   match o.why with
   | Some target ->
       if not (List.exists (fun (e : Lockfile.entry) -> e.name = target) lock.packages) then Diag.fail "E1103" "%s is not a package of this build" target;
@@ -340,7 +343,7 @@ let review (r : Registry.t) ~(name : string) ~(entries : Tar.entry list) ~(caps 
              | Ok tar -> if String.length tar > 4096 && size > 4 * String.length tar then add 20 "the source is more than four times the size of the version before it"
              | Error _ -> ())
          | exception Sys_error _ -> ());
-        let fresh = List.filter (fun d -> not (List.mem_assoc d p.deps)) deps in
+        let fresh = List.filter (fun d -> not (List.mem_assoc d (Lazy.force p.deps))) deps in
         if fresh <> [] then add (min 30 (10 * List.length fresh)) (Printf.sprintf "new dependencies: %s" (String.concat ", " fresh));
         Caps.widenings ~old:before caps in
   let level = if !score >= 80 then `Very_high else if !score >= 50 then `High else `Low in
@@ -445,7 +448,7 @@ let accept_upload (r : Registry.t) ~(gz : string) ~(claimed : Caps.t option) : R
       let deps = List.map (fun (d : Manifest.dep) -> (d.name, Option.get d.req)) m0.deps in
       let rv = review r ~name ~entries ~caps ~deps:(List.map fst deps) ~prev:(if existing = [] then None else below) in
       let flags = match rv.status with "published" -> [] | s -> [ s ] in
-      let info = { Registry.version; checksum; size = String.length gz; flags; deps } in
+      let info = { Registry.version; checksum; size = String.length gz; flags; deps = Lazy.from_val deps } in
       let meta =
         [ ("review", rv.status); ("score", string_of_int rv.score); ("tests", string_of_int (List.length tests)) ]
         @ List.map (fun x -> ("reason", x)) rv.reasons @ List.map (fun x -> ("widened", x)) rv.widened in

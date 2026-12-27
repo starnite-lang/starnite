@@ -1,7 +1,31 @@
 (* SPDX-License-Identifier: GPL-3.0-or-later *)
 (* Files and directories, as the package manager uses them. *)
 
-let read_file f = In_channel.with_open_bin f In_channel.input_all
+(* The whole of a file, read through its descriptor into a string of its own size. A channel
+   would take a 64 KiB buffer for each file and count it against the collector, which for the
+   thousands of small files of an index was most of the time a resolution took. *)
+let read_file (f : string) : string =
+  let fd = try Unix.openfile f [ Unix.O_RDONLY; Unix.O_CLOEXEC ] 0 with Unix.Unix_error (e, _, _) -> raise (Sys_error (f ^ ": " ^ Unix.error_message e)) in
+  Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+      try
+        let size = (Unix.fstat fd).Unix.st_size in
+        let buf = ref (Bytes.create (max size 0 + 1)) and len = ref 0 in
+        (* one byte more than the size, so that the end is seen without a second buffer; a file
+           that grew, or that has no size of its own, is read on in pieces *)
+        let fin = ref false in
+        while not !fin do
+          if !len = Bytes.length !buf then begin
+            let bigger = Bytes.create (max 4096 (2 * Bytes.length !buf)) in
+            Bytes.blit !buf 0 bigger 0 !len;
+            buf := bigger
+          end;
+          match Unix.read fd !buf !len (Bytes.length !buf - !len) with
+          | 0 -> fin := true
+          | n -> len := !len + n
+          | exception Unix.Unix_error (Unix.EINTR, _, _) -> ()
+        done;
+        if !len = Bytes.length !buf then Bytes.unsafe_to_string !buf else Bytes.sub_string !buf 0 !len
+      with Unix.Unix_error (e, _, _) -> raise (Sys_error (f ^ ": " ^ Unix.error_message e)))
 
 let exists f = Sys.file_exists f
 let is_dir f = try Sys.is_directory f with Sys_error _ -> false

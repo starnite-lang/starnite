@@ -29,7 +29,7 @@ let max_files = 10_000
 let package_files (root : string) : Tar.entry list * string list =
   let skipped = ref [] in
   let files = Fsutil.walk root
-      ~keep:(fun rel ~dir -> if packaged rel ~dir then true else begin (if not (dir && (Filename.basename rel).[0] = '.') then skipped := rel :: !skipped); false end)
+      ~keep:(fun rel ~dir -> if packaged rel ~dir then true else begin (if (Filename.basename rel).[0] <> '.' then skipped := rel :: !skipped); false end)
       ~other:(fun rel -> skipped := rel :: !skipped) in
   if List.length files > max_files then Diag.fail "E1109" "the package in %s has more than %d files" root max_files;
   let total = ref 0 in

@@ -28,7 +28,34 @@ let parse_partial (s : string) : (t * int) option =
   | [ Some a; Some b; Some c ], Some pre -> Some ({ major = a; minor = b; patch = c; pre }, 3)
   | _ -> None
 
-let parse s = match parse_partial s with Some (v, 3) -> Some v | _ -> None
+(* major.minor.patch and nothing more, which is what nearly every version is: read in place *)
+let parse_plain (s : string) (off : int) (len : int) : t option =
+  let stop = off + len in
+  let pos = ref off and ok = ref true in
+  let num () =
+    let start = !pos and acc = ref 0 in
+    while !pos < stop && (let c = String.unsafe_get s !pos in c >= '0' && c <= '9') do
+      acc := (!acc * 10) + (Char.code (String.unsafe_get s !pos) - 48);
+      incr pos
+    done;
+    let n = !pos - start in
+    if n = 0 || n > 9 || (n > 1 && String.unsafe_get s start = '0') then ok := false;
+    !acc in
+  let dot () = if !pos < stop && String.unsafe_get s !pos = '.' then incr pos else ok := false in
+  if off < 0 || len < 0 || stop > String.length s then None
+  else begin
+    let a = num () in
+    dot ();
+    let b = num () in
+    dot ();
+    let c = num () in
+    if !ok && !pos = stop then Some { major = a; minor = b; patch = c; pre = [] } else None
+  end
+
+let parse s =
+  match parse_plain s 0 (String.length s) with
+  | Some v -> Some v
+  | None -> (match parse_partial s with Some (v, 3) -> Some v | _ -> None)
 
 let compare_ident a b =
   match number a, number b with
