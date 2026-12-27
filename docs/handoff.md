@@ -3,14 +3,14 @@
 Where the work stands, for whoever picks it up next. The README says what the compiler does; this
 file says what is open and how to work on it.
 
-## State (2026-12-15)
+## State (2026-12-27)
 
 - `main` has milestone 2 and milestone 3 so far: #41 (fixes), #40 (strings and data that stay,
   allocator passing) and #42 (arrays that grow on the value stack, security fixes), merged on
-  2026-12-12, and #43 (structs in arrays that stay, the stack-overflow trap for large frames),
-  merged on 2026-12-15.
-- `claude/starnite-next-z8fn0z` restarts from that `main` and adds data a function builds itself
-  on the value stack (below), in its own pull request.
+  2026-12-12; #43 (structs in arrays that stay, the stack-overflow trap for large frames), merged
+  on 2026-12-15; #44 (data a function builds itself on the value stack, below) and #45 (the
+  uniqueness check and loops written as functions, below), merged on 2026-12-27.
+- `claude/starnite-next-z8fn0z` is where the next work starts, from that `main`.
 
 ## Building and testing
 
@@ -119,6 +119,16 @@ inside a statement of a block on the way. `tests/run/built_here_shared.stn` hold
 `tests/stack.sh` now checks which functions of `tests/run/built_here.stn` place cells and which do
 not, since the corpus alone would pass a change that stopped placing anything.
 
+## Uniqueness and loops written as functions
+
+A loop over a function that yields from itself is written as a function of its own (`each_loop`),
+which reaches the variables around it through their addresses and so moves none of them. Its
+read-ahead (`u_scan` before `each_loop`) ran in the function around it, where they could move,
+so `outer = Cons(x, outer)` left `outer` unique for the loop's code, which then shared it, and
+the compiler's own check (`STN_CHECK_UNIQUE`) stopped the build. The read-ahead now pins the
+variables the body names (`each_caught`) while it runs. No benchmark's C changed.
+`tests/run/each_loop_unique.stn`.
+
 ## Next work
 
 1. A region for a whole call (section 10.3), which the value stack's marks stand in for now; with
@@ -127,5 +137,5 @@ not, since the corpus alone would pass a change that stopped placing anything.
 
 ## Open decisions for the owner
 
-- None. #41, #40, #42 and #43 were merged after review; merging later work is still the owner's
+- None. #41 to #45 were merged after review; merging later work is still the owner's
   call.
