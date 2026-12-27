@@ -71,6 +71,7 @@ type decl = {
   dty : ty;
   dinit : init option;
   dstorage : storage;
+  dconst : bool;                         (* a global declared const, itself and not what it points to *)
   dalign : int option;                   (* _Alignas(n) on the declaration *)
   dline : int;
 }

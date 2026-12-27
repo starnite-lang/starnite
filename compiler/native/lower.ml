@@ -25,6 +25,7 @@ type datum = {
   d_align : int;
   d_relocs : (int * string * int) list;     (* offset, symbol, addend: a 64-bit address *)
   d_ro : bool;                              (* never written: a string literal *)
+  d_const : bool;                           (* declared const: what it holds is known for good *)
 }
 
 type genv = {
@@ -351,7 +352,7 @@ let str_sym g (s : string) : string =
       g.nstr <- g.nstr + 1;
       let n = Printf.sprintf ".Lstr%d" g.nstr in
       Hashtbl.replace g.strs s n;
-      g.data <- { d_name = n; d_bytes = Bytes.of_string (s ^ "\000"); d_size = String.length s + 1; d_align = 1; d_relocs = []; d_ro = true } :: g.data;
+      g.data <- { d_name = n; d_bytes = Bytes.of_string (s ^ "\000"); d_size = String.length s + 1; d_align = 1; d_relocs = []; d_ro = true; d_const = true } :: g.data;
       n
 
 let int_expr n = { e = EInt (Int64.of_int n, false, true); line = 0 }
@@ -389,11 +390,11 @@ let rec need_global g name =
         let align = max (alignof g d.dty) (match d.dalign with Some a -> a | None -> 1) in
         let align = if size >= 16 then max align 16 else align in
         (match d.dinit with
-         | None -> g.data <- { d_name = name; d_bytes = Bytes.empty; d_size = size; d_align = align; d_relocs = []; d_ro = false } :: g.data
+         | None -> g.data <- { d_name = name; d_bytes = Bytes.empty; d_size = size; d_align = align; d_relocs = []; d_ro = false; d_const = false } :: g.data
          | Some init ->
              let buf = Bytes.make size '\000' and relocs = ref [] in
              ginit g buf relocs 0 d.dty init d.dline;
-             g.data <- { d_name = name; d_bytes = buf; d_size = size; d_align = align; d_relocs = !relocs; d_ro = false } :: g.data)
+             g.data <- { d_name = name; d_bytes = buf; d_size = size; d_align = align; d_relocs = !relocs; d_ro = false; d_const = d.dconst } :: g.data)
     | _ -> ()   (* defined elsewhere *)
   end
 

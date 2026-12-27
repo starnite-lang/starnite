@@ -239,6 +239,7 @@ type specs = {
   stypedef : bool;
   sattrs : attr list;
   salign : int option;
+  sconst : bool;
 }
 
 let binprec = function
@@ -260,6 +261,7 @@ let mk e line : expr = { e; line }
 
 let rec specs p : specs =
   let storage = ref SNone and typedef = ref false and attrs = ref [] and align = ref None in
+  let const = ref false in
   let base = ref None in            (* a struct, union, enum or typedef name *)
   let nlong = ref 0 and short = ref false and signed = ref false and unsigned = ref false in
   let word = ref KEof in            (* void char int float double _Bool *)
@@ -267,7 +269,7 @@ let rec specs p : specs =
   let continue = ref true in
   while !continue do
     match kind p with
-    | Kqual -> adv p
+    | Kqual -> (match ident_at p p.pos with "const" | "__const" -> const := true | _ -> ()); adv p
     | Katomic ->
       adv p;
       if kind p == LParen then begin        (* _Atomic(type) *)
@@ -323,7 +325,7 @@ let rec specs p : specs =
        | Kdouble -> TDouble
        | Kvec -> TVec
        | _ -> if !short then TInt (2, sg) else if !nlong > 0 then TInt (8, sg) else TInt (4, sg)) in
-  { sty; sstorage = !storage; stypedef = !typedef; sattrs = !attrs; salign = !align }
+  { sty; sstorage = !storage; stypedef = !typedef; sattrs = !attrs; salign = !align; sconst = !const }
 
 and struct_spec p is_union : ty =
   adv p;
@@ -669,7 +671,7 @@ let rec init_declarators p (s : specs) first ln0 : decl list =
     ignore (attributes p []);
     declare_var p name;
     let dinit = if kind p == Assign then begin adv p; Some (initializer_ p) end else None in
-    { dname = name; dty = ty; dinit; dstorage = s.sstorage; dalign = s.salign; dline = ln } in
+    { dname = name; dty = ty; dinit; dstorage = s.sstorage; dconst = false; dalign = s.salign; dline = ln } in
   let acc = ref [one first ln0] in
   while kind p == Comma do
     adv p;
@@ -850,7 +852,9 @@ let external_decl p =
           | TFunc _ -> p.globals <- func name ty params attrs None :: p.globals
           | _ ->
             let dinit = if kind p == Assign then begin adv p; Some (initializer_ p) end else None in
-            p.globals <- GVar { dname = name; dty = ty; dinit; dstorage = s.sstorage; dalign = s.salign; dline = dln } :: p.globals in
+            (* const in front of a pointer is about what the pointer points to *)
+            let rec own = function TArray (t, _) -> own t | TPtr _ -> false | _ -> true in
+            p.globals <- GVar { dname = name; dty = ty; dinit; dstorage = s.sstorage; dconst = s.sconst && own ty; dalign = s.salign; dline = dln } :: p.globals in
         emit first attrs ln;
         while kind p == Comma do
           adv p;

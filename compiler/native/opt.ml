@@ -15,6 +15,9 @@ let invert = function
 
 type outcome = Val of operand | Op of op | Same
 
+(* what a load from data that is never written gives: set for the program being compiled *)
+let const_load : (string -> int -> ty -> operand option) ref = ref (fun _ _ _ -> None)
+
 (* one instruction, its operands already what they stand for *)
 let simp ?(nz : bool array = [||]) (f : func) (def : instr option array) (i : instr) : outcome =
   let ty = i.ty in
@@ -176,6 +179,10 @@ let round (f : func) : bool =
                 if i.dst2 >= 0 then sub.(i.dst2) <- Some (C 0L);
                 i.op <- Nop; changed := true
             | Call ({ callee = Indirect (G (s, 0)) } as c) -> i.op <- Call { c with callee = Direct s }; changed := true
+            | Load (G (s, o), off) when (match !const_load s (o + off) i.ty with Some _ -> true | None -> false) ->
+                (match !const_load s (o + off) i.ty with
+                 | Some v -> sub.(i.dst) <- Some v; i.op <- Nop; changed := true
+                 | None -> ())
             | Ovf _ | Call _ | Store _ | Memcpy _ | AtomicAdd _ | Load _ -> ()
             | _ -> (
                 match simp ~nz f def i with

@@ -18,6 +18,31 @@ let compile ?(optimize = true) ~(header : string) ~(defines : (string * string) 
     | Cparse.Error (m, l) -> fail "reading" m l in
   let p = try Lower.lower_unit u with Lower.Error (m, l) -> fail "lowering" m l | Lower.Not_const -> fail "lowering" "a constant was expected" 0 in
   let data_refs = List.concat_map (fun (d : Lower.datum) -> List.map (fun (_, s, _) -> s) d.Lower.d_relocs) p.Lower.p_data in
+  (* what data declared const holds, for loads from it *)
+  let consts = Hashtbl.create 64 in
+  List.iter (fun (d : Lower.datum) -> if d.Lower.d_const then Hashtbl.replace consts d.Lower.d_name d) p.Lower.p_data;
+  Opt.const_load := (fun sym off ty ->
+      match Hashtbl.find_opt consts sym with
+      | None -> None
+      | Some d ->
+          let size = Ir.size_of ty in
+          if off < 0 || off + size > d.Lower.d_size then None
+          else begin
+            match List.filter (fun (o, _, _) -> o < off + size && off < o + 8) d.Lower.d_relocs with
+            | [ (o, s, add) ] when o = off && ty = Ir.I64 -> Some (Ir.G (s, add))
+            | _ :: _ -> None
+            | [] ->
+                let b = d.Lower.d_bytes in
+                let zero = Bytes.length b = 0 in
+                (match ty with
+                 | Ir.I8 -> Some (Ir.C (if zero then 0L else Int64.of_int (Bytes.get_int8 b off)))
+                 | Ir.I16 -> Some (Ir.C (if zero then 0L else Int64.of_int (Bytes.get_int16_le b off)))
+                 | Ir.I32 -> Some (Ir.C (if zero then 0L else Int64.of_int32 (Bytes.get_int32_le b off)))
+                 | Ir.I64 -> Some (Ir.C (if zero then 0L else Bytes.get_int64_le b off))
+                 | Ir.F32 -> Some (Ir.F (if zero then 0.0 else Int32.float_of_bits (Bytes.get_int32_le b off)))
+                 | Ir.F64 -> Some (Ir.F (if zero then 0.0 else Int64.float_of_bits (Bytes.get_int64_le b off)))
+                 | Ir.V128 -> None)
+          end);
   let funcs = Pipeline.optimize ~inline:optimize p.Lower.p_funcs data_refs in
   if !dump_ir then List.iter (Ir.print_func stderr) funcs;
   let defined = Hashtbl.create 256 in
