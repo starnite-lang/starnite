@@ -161,7 +161,8 @@ let run (m : Isel.mfunc) : X.insn list =
         let u, d = du mi.ins in
         let w = mi.freq in
         let is_call = (match mi.ins with X.Call _ | X.CallInd _ -> true | _ -> false) in
-        if is_call then calls := (2 * k + 1, w) :: !calls;
+        (* a call that does not come back leaves nothing to bring back after it *)
+        if is_call && not (k + 1 < n && code.(k + 1).ins = X.Ud2) then calls := (2 * k + 1, w) :: !calls;
         List.iter (fun x ->
             if x >= 32 then touch x (2 * k + 1) w
             else begin
@@ -287,7 +288,9 @@ let run (m : Isel.mfunc) : X.insn list =
   let saved = List.filter (fun p -> used.(p)) callee_saved in
   let npush = List.length saved in
   let frame = ref ((!off + 15) / 16 * 16) in
-  if (8 + 8 * npush + !frame) mod 16 <> 0 then frame := !frame + 8;
+  (* the stack is a multiple of 16 bytes at every call; a function that makes none need not care *)
+  let has_call = Array.exists (fun mi -> match mi.ins with X.Call _ | X.CallInd _ -> true | _ -> false) code in
+  if has_call && (8 + 8 * npush + !frame) mod 16 <> 0 then frame := !frame + 8;
   let frame = !frame in
   (* ---- the final instructions ---- *)
   let out = ref [] in
@@ -435,6 +438,10 @@ let run (m : Isel.mfunc) : X.insn list =
                   | X.LockXadd (s, mm, r) -> X.LockXadd (s, rewrite_mem mm, r)
                   | X.Fmov (z, a, b) -> X.Fmov (z, ro a, ro b)
                   | X.Test (s, a, b) -> X.Test (s, ro a, ro b)
+                  | X.Imul (s, d, a) -> X.Imul (s, d, ro a)
+                  | X.Imul3 (s, d, a, c) -> X.Imul3 (s, d, ro a, c)
+                  | X.Cmov (c, s, d, a) -> X.Cmov (c, s, d, ro a)
+                  | X.Cvttf2si (z, s, d, a) -> X.Cvttf2si (z, s, d, ro a)
                   | i -> i)
             end;
             let u, d = du !ins in
@@ -469,4 +476,23 @@ let run (m : Isel.mfunc) : X.insn list =
                 end) (List.sort_uniq compare d)
       end;
       restore ()) code;
-  List.rev !out
+  (* A register set to zero is cleared with an exclusive or, which is shorter, where the flags
+     that destroys are not read: the next instruction that touches the flags writes them, with
+     no jump or label on the way. *)
+  let final = Array.of_list (List.rev !out) in
+  let nf = Array.length final in
+  let flags_dead k =
+    let rec go j steps =
+      if j >= nf || steps > 8 then false
+      else
+        match final.(j) with
+        | X.Jcc _ | X.Setcc _ | X.Cmov _ | X.Alu ((X.Adc | X.Sbb), _, _, _) -> false
+        | X.Alu _ | X.Test _ | X.Imul _ | X.Imul3 _ | X.Neg _ | X.ShImm _ | X.Fcmp _ | X.Call _ | X.CallInd _ | X.Ret | X.Bsr _ | X.Bsf _ | X.Popcnt _ | X.LockXadd _ -> true
+        | X.Label _ | X.Jmp _ | X.JmpInd _ | X.Ud2 | X.Sh _ | X.Mul1 _ | X.Imul1 _ | X.Div _ | X.Idiv _ -> false
+        | _ -> go (j + 1) (steps + 1) in
+    go (k + 1) 0 in
+  Array.iteri (fun k i ->
+      match i with
+      | X.Mov ((X.L | X.Q), X.Reg p, X.Imm 0L) when flags_dead k -> final.(k) <- X.Alu (X.Xor, X.L, X.Reg p, X.Reg p)
+      | _ -> ()) final;
+  Array.to_list final

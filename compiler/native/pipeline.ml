@@ -34,6 +34,8 @@ let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : fu
         end;
         if Gvn.run f then Opt.simplify f
       end;
+      let rounds = ref 0 in
+      while !rounds < 4 && Opt.ifconv f do incr rounds; Opt.simplify f done;
       Hashtbl.replace sizes f.name (Opt.size f);
       Hashtbl.replace state f.name 2
     end in

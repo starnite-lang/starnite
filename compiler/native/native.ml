@@ -30,6 +30,7 @@ let compile ?(optimize = true) ~(header : string) ~(defines : (string * string) 
   let symbols = ref [] and relocs = ref [] in
   List.iter (fun (f : Ir.func) ->
       let m = Isel.select pool local f in
+      let m = { m with Isel.code = Coalesce.run f m.Isel.code } in
       let code = Regalloc.run m in
       let bytes, rs = (try X86.assemble code with Failure msg -> raise (Error (Printf.sprintf "native backend, encoding %s: %s" f.Ir.name msg))) in
       while Buffer.length text mod 16 <> 0 do Buffer.add_char text '\x90' done;

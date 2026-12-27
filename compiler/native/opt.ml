@@ -16,7 +16,7 @@ let invert = function
 type outcome = Val of operand | Op of op | Same
 
 (* one instruction, its operands already what they stand for *)
-let simp (f : func) (def : instr option array) (i : instr) : outcome =
+let simp ?(nz : bool array = [||]) (f : func) (def : instr option array) (i : instr) : outcome =
   let ty = i.ty in
   match Fold.op ty i.op with
   | Some o -> Val o
@@ -54,6 +54,10 @@ let simp (f : func) (def : instr option array) (i : instr) : outcome =
           | (And | Or), V x, V y when x = y -> Val (V x)
           | UDiv, x, C k when is_pow2 k -> Op (Bin (LShr, x, C (Int64.of_int (log2 k))))
           | URem, x, C k when is_pow2 k -> Op (Bin (And, x, C (Int64.pred k)))
+          | SDiv, x, C 1L -> Val x
+          | SRem, _, C 1L -> Val (C 0L)
+          (* a remainder only ever compared with zero: the low bits say as much *)
+          | SRem, x, C k when is_pow2 k && i.dst >= 0 && i.dst < Array.length nz && nz.(i.dst) -> Op (Bin (And, x, C (Int64.pred k)))
           | _ -> keep)
       | Conv (Zext, I8, x) when ty = I32 -> (
           match dop x with
@@ -140,6 +144,13 @@ let round (f : func) : bool =
   let def : instr option array = Array.make n None in
   iter_blocks f (fun b -> List.iter (fun i -> if i.dst >= 0 then def.(i.dst) <- Some i) b.body);
   let cfg = Cfg.compute f in
+  (* the registers whose every use is a comparison with zero *)
+  let nz = Array.make n true in
+  let other = function V x when x < n -> nz.(x) <- false | _ -> () in
+  iter_blocks f (fun b ->
+      List.iter (fun p -> List.iter (fun (_, o) -> other o) p.pargs) b.phis;
+      List.iter (fun i -> match i.op with Cmp ((Eq | Ne), _, V _, C 0L) -> () | op -> List.iter other (op_operands op)) b.body;
+      List.iter other (term_operands b.term));
   Array.iter (fun bid ->
       let b = f.blocks.(bid) in
       b.phis <- List.filter (fun p ->
@@ -167,7 +178,7 @@ let round (f : func) : bool =
             | Call ({ callee = Indirect (G (s, 0)) } as c) -> i.op <- Call { c with callee = Direct s }; changed := true
             | Ovf _ | Call _ | Store _ | Memcpy _ | AtomicAdd _ | Load _ -> ()
             | _ -> (
-                match simp f def i with
+                match simp ~nz f def i with
                 | Val o -> sub.(i.dst) <- Some o; i.op <- Nop; changed := true
                 | Op op -> i.op <- op; changed := true
                 | Same -> ())
@@ -242,6 +253,49 @@ let round (f : func) : bool =
 let simplify (f : func) =
   let rounds = ref 0 in
   while round f && !rounds < 12 do incr rounds done
+
+(* A branch round nothing, or round an instruction that costs next to nothing, whose only effect
+   is which value a phi takes, becomes the choice of that value: no branch to predict. A branch
+   marked likely or unlikely is left as it is. *)
+let ifconv (f : func) : bool =
+  compute_preds f;
+  let changed = ref false in
+  let cheap (i : instr) =
+    not (is_float i.ty) && i.dst2 < 0
+    && (match i.op with
+        | Mov _ | Bin ((Add | Sub | And | Or | Xor | Shl | LShr | AShr), _, _) | Cmp _ | Conv ((Zext | Sext | Trunc), _, _) -> true
+        | _ -> false) in
+  iter_blocks f (fun b ->
+      match b.term with
+      | Br (c, t, e, 0) when t <> e && not f.blocks.(t).dead && not f.blocks.(e).dead ->
+          let side x j =
+            let xb = f.blocks.(x) in
+            x <> 0 && xb.preds = [ b.bid ] && xb.phis = [] && xb.term = Jmp j && List.compare_length_with xb.body 1 <= 0 && List.for_all cheap xb.body in
+          let tb = f.blocks.(t) and eb = f.blocks.(e) in
+          (* the block where the two ways meet, and the block each way comes from *)
+          let shape =
+            match tb.term, eb.term with
+            | Jmp j, _ when j = e && side t e -> Some (e, t, b.bid)
+            | _, Jmp j when j = t && side e t -> Some (t, b.bid, e)
+            | Jmp j, Jmp j' when j = j' && j <> t && j <> e && j <> b.bid && side t j && side e j -> Some (j, t, e)
+            | _ -> None in
+          (match shape with
+           | Some (j, pt, pe) ->
+               let jb = f.blocks.(j) in
+               (match jb.phis with
+                | [ p ] when List.sort compare jb.preds = List.sort compare [ pt; pe ] && not (is_float p.pty)
+                             && List.mem_assoc pt p.pargs && List.mem_assoc pe p.pargs ->
+                    if pt <> b.bid then b.body <- b.body @ f.blocks.(pt).body;
+                    if pe <> b.bid then b.body <- b.body @ f.blocks.(pe).body;
+                    b.body <- b.body @ [ { op = Select (c, List.assoc pt p.pargs, List.assoc pe p.pargs); dst = p.pdst; dst2 = -1; ty = p.pty } ];
+                    jb.phis <- [];
+                    b.term <- Jmp j;
+                    changed := true
+                | _ -> ())
+           | None -> ())
+      | _ -> ());
+  if !changed then compute_preds f;
+  !changed
 
 (* how many instructions a function is *)
 let size (f : func) : int =

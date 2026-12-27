@@ -210,10 +210,19 @@ let emit_cmp st (c : cmp) ty (a : operand) (b : operand) : cond =
       let swap = (match a, b with C _, C _ -> false | C _, _ -> true | _ -> false) in
       let a, b = if swap then (b, a) else (a, b) in
       let c = if not swap then c else (match c with Slt -> Sgt | Sgt -> Slt | Sle -> Sge | Sge -> Sle | Ult -> Ugt | Ugt -> Ult | Ule -> Uge | Uge -> Ule | c -> c) in
-      let ra = ireg st ty a in
-      (match b, c with
-       | C 0L, (Eq | Ne) -> ins st (X.Test (sz ty, X.Reg ra, X.Reg ra))
-       | _ -> ins st (X.Alu (X.Cmp, sz ty, X.Reg ra, iopnd st ty b)));
+      let masked = (match a, b, c with
+          | V n, C 0L, (Eq | Ne) when uses_of st n = 1 -> (
+              match def_of st n with
+              | Some { op = Bin (And, V x, C k); ty = t } when t = ty && fits32 k && not (ty = I64 && Int64.compare k 0L < 0) -> Some (x, k)
+              | _ -> None)
+          | _ -> None) in
+      (match masked with
+       | Some (x, k) -> ins st (X.Test (sz ty, X.Reg (r x), X.Imm k))       (* a mask that is only tested is tested where it is *)
+       | None ->
+           let ra = ireg st ty a in
+           match b, c with
+           | C 0L, (Eq | Ne) -> ins st (X.Test (sz ty, X.Reg ra, X.Reg ra))
+           | _ -> ins st (X.Alu (X.Cmp, sz ty, X.Reg ra, iopnd st ty b)));
       CC (match c with
           | Eq -> X.E | Ne -> X.NE | Slt -> X.LT | Sle -> X.LE | Sgt -> X.G | Sge -> X.GE
           | Ult -> X.B_ | Ule -> X.BE | Ugt -> X.A | _ -> X.AE)
@@ -289,6 +298,100 @@ let sel_call st (i : instr) (c : call) =
         if is_float t then ins st (X.Fmov (fsz t, X.Reg (r d), X.Reg src)) else ins st (X.Mov (sz t, X.Reg (r d), X.Reg src))
       end) c.rets
 
+(* a value that is two shifts of one value put together, which make a rotation: the value and how far left *)
+let rotation st ty a b : (int * int) option =
+  let bits = if ty = I64 then 64 else 32 in
+  let one x = uses_of st x = 1 in
+  match def_of st a, def_of st b with
+  | Some { op = Bin (Shl, V x, C n) }, Some { op = Bin (LShr, V y, C m) } when x = y && one a && one b && Int64.to_int n + Int64.to_int m = bits && n <> 0L && m <> 0L -> Some (x, Int64.to_int n)
+  | Some { op = Bin (LShr, V y, C m) }, Some { op = Bin (Shl, V x, C n) } when x = y && one a && one b && Int64.to_int n + Int64.to_int m = bits && n <> 0L && m <> 0L -> Some (x, Int64.to_int n)
+  | _ -> None
+
+(* the multiplier and the shift that divide a signed 64-bit number by d, for d of 2 and more
+   either side of zero (Hacker's Delight, second edition, figure 10-1) *)
+let magic64 (d : int64) : int64 * int =
+  let two63 = Int64.min_int in
+  let ad = Int64.abs d in
+  let t = Int64.add two63 (Int64.shift_right_logical d 63) in
+  let anc = Int64.sub (Int64.sub t 1L) (Int64.unsigned_rem t ad) in
+  let p = ref 63 in
+  let q1 = ref (Int64.unsigned_div two63 anc) in
+  let r1 = ref (Int64.sub two63 (Int64.mul !q1 anc)) in
+  let q2 = ref (Int64.unsigned_div two63 ad) in
+  let r2 = ref (Int64.sub two63 (Int64.mul !q2 ad)) in
+  let again = ref true in
+  while !again do
+    incr p;
+    q1 := Int64.shift_left !q1 1; r1 := Int64.shift_left !r1 1;
+    if Int64.unsigned_compare !r1 anc >= 0 then begin q1 := Int64.add !q1 1L; r1 := Int64.sub !r1 anc end;
+    q2 := Int64.shift_left !q2 1; r2 := Int64.shift_left !r2 1;
+    if Int64.unsigned_compare !r2 ad >= 0 then begin q2 := Int64.add !q2 1L; r2 := Int64.sub !r2 ad end;
+    let delta = Int64.sub ad !r2 in
+    again := Int64.unsigned_compare !q1 delta < 0 || (!q1 = delta && !r1 = 0L)
+  done;
+  let m = Int64.add !q2 1L in
+  ((if Int64.compare d 0L < 0 then Int64.neg m else m), !p - 64)
+
+(* d = x / k or x % k for a constant k, signed, without a division: shifts when k is a power of
+   two, and otherwise the upper half of a product and a correction *)
+let div_const st ty (rem : bool) (d : int) (x : int) (k : int64) =
+  let k = Fold.norm ty k in
+  let s = sz ty in
+  let bits = if ty = I64 then 64 else 32 in
+  let pow2 = Int64.compare k 0L > 0 && Int64.logand k (Int64.pred k) = 0L in
+  if pow2 then begin
+    let n = (let rec go n v = if v = 1L then n else go (n + 1) (Int64.shift_right_logical v 1) in go 0 k) in
+    (* what must be added to a negative number for the shift to round toward zero *)
+    let t = tmp st ty in
+    ins st (X.Mov (s, X.Reg t, X.Reg x));
+    if n > 1 then ins st (X.ShImm (X.Sar, s, X.Reg t, bits - 1));
+    ins st (X.ShImm (X.Shr, s, X.Reg t, bits - n));
+    if not rem then begin
+      let q = tmp st ty in
+      ins st (X.Lea (s, q, { no_mem with base = t; index = x }));
+      ins st (X.ShImm (X.Sar, s, X.Reg q, n));
+      ins st (X.Mov (s, X.Reg d, X.Reg q))
+    end else begin
+      let u = tmp st ty in
+      ins st (X.Lea (s, u, { no_mem with base = t; index = x }));
+      ins st (X.Alu (X.And, s, X.Reg u, iopnd st ty (C (Int64.pred k))));
+      ins st (X.Alu (X.Sub, s, X.Reg u, X.Reg t));
+      ins st (X.Mov (s, X.Reg d, X.Reg u))
+    end
+  end else begin
+    (* in 64 bits whatever the width: a 32-bit number is widened first *)
+    let x64 = if ty = I64 then x else (let t = tmp st I64 in ins st (X.Movsx (X.Q, t, X.L, X.Reg x)); t) in
+    let m, sh = magic64 k in
+    let q = tmp st I64 in
+    ins st (X.Mov (X.Q, X.Reg X.rax, X.Imm m));
+    ins st (X.Imul1 (X.Q, X.Reg x64));
+    ins st (X.Mov (X.Q, X.Reg q, X.Reg X.rdx));
+    if Int64.compare k 0L > 0 && Int64.compare m 0L < 0 then ins st (X.Alu (X.Add, X.Q, X.Reg q, X.Reg x64));
+    if Int64.compare k 0L < 0 && Int64.compare m 0L > 0 then ins st (X.Alu (X.Sub, X.Q, X.Reg q, X.Reg x64));
+    if sh > 0 then ins st (X.ShImm (X.Sar, X.Q, X.Reg q, sh));
+    let sign = tmp st I64 in
+    ins st (X.Mov (X.Q, X.Reg sign, X.Reg x64));
+    ins st (X.ShImm (X.Shr, X.Q, X.Reg sign, 63));
+    (* the quotient rounds down: one more when the number is negative, one less when the divisor is *)
+    let q2 = tmp st I64 in
+    if Int64.compare k 0L > 0 then ins st (X.Lea (X.Q, q2, { no_mem with base = q; index = sign }))
+    else begin
+      ins st (X.Mov (X.Q, X.Reg q2, X.Reg q));
+      ins st (X.ShImm (X.Shr, X.Q, X.Reg q2, 63));
+      ins st (X.Alu (X.Add, X.Q, X.Reg q2, X.Reg q))
+    end;
+    if not rem then ins st (X.Mov (s, X.Reg d, X.Reg q2))
+    else begin
+      let p = tmp st I64 in
+      if fits32 k then ins st (X.Imul3 (X.Q, p, X.Reg q2, Int64.to_int k))
+      else begin ins st (X.Mov (X.Q, X.Reg p, X.Imm k)); ins st (X.Imul (X.Q, p, X.Reg q2)) end;
+      let u = tmp st I64 in
+      ins st (X.Mov (X.Q, X.Reg u, X.Reg x64));
+      ins st (X.Alu (X.Sub, X.Q, X.Reg u, X.Reg p));
+      ins st (X.Mov (s, X.Reg d, X.Reg u))
+    end
+  end
+
 let sel st (i : instr) =
   let d = if i.dst >= 0 then r i.dst else -1 in
   let ty = i.ty in
@@ -299,9 +402,15 @@ let sel st (i : instr) =
       let a, b = (match op, a, b with (FAdd | FMul), F _, V _ -> (b, a) | _ -> (a, b)) in
       mov_to st ty d a;
       ins st (X.Fop ((match op with FAdd -> X.FAdd | FSub -> X.FSub | FMul -> X.FMul | _ -> X.FDiv), fsz ty, d, fopnd st ty b))
+  | Bin ((Or | Xor | Add), V a, V b) when rotation st ty a b <> None ->
+      (match rotation st ty a b with
+       | Some (x, n) -> mov_to st ty d (V x); ins st (X.ShImm (X.Rol, sz ty, X.Reg d, n))
+       | None -> ())
   | Bin (Add, a, b) -> (
       let a, b = (match a, b with (C _ | A _), V _ -> (b, a) | _ -> (a, b)) in
       match a, b with
+      | (V _, C k) when ty = I64 && fits32 k -> ins st (X.Lea (X.Q, d, amem st (V i.dst) 0))     (* with the additions it is made of *)
+      | (V _, V _) when ty = I64 -> ins st (X.Lea (X.Q, d, amem st (V i.dst) 0))
       | V x, C k when fits32 k -> ins st (X.Lea (sz ty, d, { no_mem with base = r x; disp = Int64.to_int k }))
       | V x, V y -> ins st (X.Lea (sz ty, d, { no_mem with base = r x; index = r y }))
       | V x, A (s, o) -> ins st (X.Lea (X.Q, d, { no_mem with base = slot_base s; index = r x; disp = o }))
@@ -335,6 +444,8 @@ let sel st (i : instr) =
           mov_to st ty d a;
           ins st (X.Mov (X.L, X.Reg X.rcx, X.Reg rb));
           ins st (X.Sh (k, sz ty, X.Reg d)))
+  | Bin (((SDiv | SRem) as op), V x, C k) when k <> 0L && k <> 1L && k <> -1L && k <> Int64.min_int && Fold.norm ty k <> Fold.norm ty (Int64.shift_left 1L (Fold.bits ty - 1)) ->
+      div_const st ty (op = SRem) d (r x) k
   | Bin (((SDiv | SRem | UDiv | URem) as op), a, b) ->
       let rb = ireg st ty b in
       mov_to st ty X.rax a;
