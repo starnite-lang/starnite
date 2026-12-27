@@ -60,6 +60,11 @@ let du (i : insn) : int list * int list =
   | MovXG (_, d, s) | MovGX (_, d, s) -> ([ s ], [ d ])
   | Fxor (_, d, Reg s) when d = s -> ([], [ d ])
   | Fxor (_, d, s) | Fand (_, d, s) -> (d :: opnd_uses s, [ d ])
+  | Vmov (Reg d, s) -> (opnd_uses s, [ d ])
+  | Vmov (d, s) -> (opnd_uses d @ opnd_uses s, [])
+  | Vop (_, d, s) -> (d :: opnd_uses s, [ d ])
+  | Pshufd (d, s, _) -> (opnd_uses s, [ d ])
+  | Pmovmskb (d, s) -> ([ s ], [ d ])
   | RepMovsb -> ([ rdi; rsi; rcx ], [ rdi; rsi; rcx ])
   | RepStosb -> ([ rdi; rcx; rax ], [ rdi; rcx ])
 
@@ -107,6 +112,10 @@ let map_regs (g : int -> int) (i : insn) : insn =
   | MovGX (s, d, r) -> MovGX (s, g d, g r)
   | Fxor (z, d, a) -> Fxor (z, g d, o a)
   | Fand (z, d, a) -> Fand (z, g d, o a)
+  | Vmov (a, b) -> Vmov (o a, o b)
+  | Vop (k, d, a) -> Vop (k, g d, o a)
+  | Pshufd (d, a, k) -> Pshufd (g d, o a, k)
+  | Pmovmskb (d, s) -> Pmovmskb (g d, g s)
   | Jmp _ | Jcc _ | Label _ | Align _ | Ud2 | Call _ | Ret | Cwd _ | RepMovsb | RepStosb -> i
 
 (* whether removing an instruction whose results nobody reads changes nothing else *)
@@ -115,7 +124,7 @@ let removable (i : insn) : bool =
   | Mov (_, Reg _, _) | Movzx _ | Movsx _ | Lea _ | Imul3 _ | Setcc (_, Reg _) | Bsr _ | Bsf _ | Popcnt _ | MovGot _
   | Fmov (_, Reg _, _) | Cvtsi2f _ | Cvttf2si _ | Cvtf2f _ | MovXG _ | MovGX _ -> true
   | Alu ((Add | Sub | And | Or | Xor), _, Reg _, _) | Imul _ | Neg (_, Reg _) | Not (_, Reg _) | ShImm (_, _, Reg _, _)
-  | Fop _ | Fxor _ | Fand _ | Cmov _ -> true
+  | Fop _ | Fxor _ | Fand _ | Cmov _ | Vmov (Reg _, _) | Vop _ | Pshufd _ | Pmovmskb _ -> true
   | _ -> false
 
 let caller_saved = [ rax; rcx; rdx; rsi; rdi; r8; r9; r10; r11 ] @ List.init 16 xmm

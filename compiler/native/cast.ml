@@ -11,6 +11,7 @@ type ty =
   | TInt of int * bool            (* bytes (1, 2, 4, 8), signed *)
   | TFloat                        (* 4 bytes *)
   | TDouble
+  | TVec                          (* 16 bytes worked on as one value: an SSE2 register *)
   | TPtr of ty
   | TArray of ty * expr option    (* the length as written; None for [] *)
   | TFunc of ty * ty list * bool  (* result, parameters, variadic *)

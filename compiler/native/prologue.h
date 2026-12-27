@@ -35,6 +35,9 @@ typedef long intptr_t;
 #define UINT32_C(x) x ## U
 #define offsetof(t, m) __builtin_offsetof(t, m)
 #define __x86_64__ 1
+#define __SSE2__ 1
+typedef __stn_v128 __m128i;
+typedef __stn_v128 __m128i_u;
 #define __GNUC__ 13
 #define __OPTIMIZE__ 1
 #define __ORDER_LITTLE_ENDIAN__ 1234

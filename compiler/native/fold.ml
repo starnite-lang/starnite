@@ -89,6 +89,7 @@ let conv c from to_ a : operand option =
 (* the instruction as a constant, when it is one *)
 let op ty (o : op) : operand option =
   match o with
+  | Bin ((VCmpEq8 | VAnd), _, _) -> None
   | Bin (b, x, y) -> bin ty b x y
   | Cmp (c, t, x, y) -> cmp c t x y
   | Conv (c, from, x) -> conv c from ty x

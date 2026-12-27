@@ -6,11 +6,12 @@
    slots or behind pointers, and the lowering reads and writes their scalar leaves. A pointer is
    an I64. *)
 
-type ty = I8 | I16 | I32 | I64 | F32 | F64
+type ty = I8 | I16 | I32 | I64 | F32 | F64 | V128     (* V128: sixteen bytes in one SSE2 register *)
 
-let size_of = function I8 -> 1 | I16 -> 2 | I32 | F32 -> 4 | I64 | F64 -> 8
-let is_float = function F32 | F64 -> true | _ -> false
-let ty_name = function I8 -> "i8" | I16 -> "i16" | I32 -> "i32" | I64 -> "i64" | F32 -> "f32" | F64 -> "f64"
+let size_of = function I8 -> 1 | I16 -> 2 | I32 | F32 -> 4 | I64 | F64 -> 8 | V128 -> 16
+(* whether a value of the type lives in an SSE register *)
+let is_float = function F32 | F64 | V128 -> true | _ -> false
+let ty_name = function I8 -> "i8" | I16 -> "i16" | I32 -> "i32" | I64 -> "i64" | F32 -> "f32" | F64 -> "f64" | V128 -> "v128"
 
 type operand =
   | V of int                (* a virtual register *)
@@ -22,12 +23,15 @@ type operand =
 type binop =
   | Add | Sub | Mul | SDiv | UDiv | SRem | URem | And | Or | Xor | Shl | LShr | AShr
   | FAdd | FSub | FMul | FDiv
+  | VCmpEq8 | VAnd          (* on V128: each byte all ones where the two are equal, and bitwise and *)
 
 type cmp = Eq | Ne | Slt | Sle | Sgt | Sge | Ult | Ule | Ugt | Uge | FEq | FNe | FLt | FLe | FGt | FGe
 
 type conv = Zext | Sext | Trunc | SiToF | UiToF | FToSi | FToUi | FExt | FTrunc | Bits
 
 type unop = FNeg | FSqrt | FAbs | Clz | Ctz
+  | VSplat8                 (* a V128 of sixteen copies of the low byte of an I32 *)
+  | VMask                   (* an I32 whose bit n is the top bit of byte n of a V128 *)
 
 type ovf = OAdd | OSub | OMul
 
@@ -209,7 +213,7 @@ let map_term g = function
 
 (* whether an instruction can be dropped when its results are unused *)
 let pure = function
-  | Mov _ | Bin ((Add | Sub | Mul | And | Or | Xor | Shl | LShr | AShr | FAdd | FSub | FMul | FDiv), _, _)
+  | Mov _ | Bin ((Add | Sub | Mul | And | Or | Xor | Shl | LShr | AShr | FAdd | FSub | FMul | FDiv | VCmpEq8 | VAnd), _, _)
   | Un _ | Cmp _ | Conv _ | Select _ | Load _ | Ovf _ | Nop -> true
   (* a division traps on zero: kept unless the divisor is a constant that is not zero or minus one *)
   | Bin ((SDiv | UDiv | SRem | URem), _, C k) -> k <> 0L && k <> -1L
@@ -229,7 +233,7 @@ let show_operand = function
 let bin_name = function
   | Add -> "add" | Sub -> "sub" | Mul -> "mul" | SDiv -> "sdiv" | UDiv -> "udiv" | SRem -> "srem" | URem -> "urem"
   | And -> "and" | Or -> "or" | Xor -> "xor" | Shl -> "shl" | LShr -> "lshr" | AShr -> "ashr"
-  | FAdd -> "fadd" | FSub -> "fsub" | FMul -> "fmul" | FDiv -> "fdiv"
+  | FAdd -> "fadd" | FSub -> "fsub" | FMul -> "fmul" | FDiv -> "fdiv" | VCmpEq8 -> "vcmpeq8" | VAnd -> "vand"
 
 let cmp_name = function
   | Eq -> "eq" | Ne -> "ne" | Slt -> "slt" | Sle -> "sle" | Sgt -> "sgt" | Sge -> "sge" | Ult -> "ult" | Ule -> "ule"
@@ -247,7 +251,7 @@ let show_arg = function
 let show_op = function
   | Mov a -> show_operand a
   | Bin (b, x, y) -> Printf.sprintf "%s %s, %s" (bin_name b) (show_operand x) (show_operand y)
-  | Un (u, a) -> Printf.sprintf "%s %s" (match u with FNeg -> "fneg" | FSqrt -> "fsqrt" | FAbs -> "fabs" | Clz -> "clz" | Ctz -> "ctz") (show_operand a)
+  | Un (u, a) -> Printf.sprintf "%s %s" (match u with FNeg -> "fneg" | FSqrt -> "fsqrt" | FAbs -> "fabs" | Clz -> "clz" | Ctz -> "ctz" | VSplat8 -> "vsplat8" | VMask -> "vmask") (show_operand a)
   | Cmp (c, t, x, y) -> Printf.sprintf "cmp %s %s %s, %s" (cmp_name c) (ty_name t) (show_operand x) (show_operand y)
   | Conv (c, t, a) -> Printf.sprintf "%s %s %s" (conv_name c) (ty_name t) (show_operand a)
   | Select (c, a, b) -> Printf.sprintf "select %s, %s, %s" (show_operand c) (show_operand a) (show_operand b)

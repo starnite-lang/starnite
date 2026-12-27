@@ -25,6 +25,7 @@ type alu = Add | Or | Adc | Sbb | And | Sub | Xor | Cmp
 type sh = Shl | Shr | Sar | Rol | Ror
 type fsz = FS | FD                         (* single, double *)
 type fop = FAdd | FSub | FMul | FDiv | FSqrt | FMin | FMax
+type vop = PCmpEqB | PAnd | PUnpcklBW | PUnpcklWD
 
 type insn =
   | Mov of size * opnd * opnd              (* dst, src. src may be Imm: for Q into a register any 64-bit value (the shortest encoding is chosen), into memory a sign-extended 32-bit one *)
@@ -73,6 +74,11 @@ type insn =
   | MovGX of size * int * int              (* general register, xmm *)
   | Fxor of fsz * int * opnd               (* xorps, xorpd *)
   | Fand of fsz * int * opnd               (* andps, andpd *)
+  (* SSE2 on whole registers *)
+  | Vmov of opnd * opnd                    (* dst, src: xmm/xmm (movdqa), xmm/mem, mem/xmm (movdqu) *)
+  | Vop of vop * int * opnd                (* xmm op= xmm or aligned mem *)
+  | Pshufd of int * opnd * int             (* xmm = the doublewords of xmm or mem picked by the immediate *)
+  | Pmovmskb of int * int                  (* general register = the top bit of each byte of xmm *)
   (* string moves, for copies whose size is known only when they run or is large *)
   | RepMovsb
   | RepStosb
@@ -342,6 +348,15 @@ module Enc = struct
     | MovGX (sz, g, x) -> l_or_q "movd/movq" sz; rr st 0x66 (sz = Q) false 0x0F7E (xr x) (gpr g)
     | Fxor (f, d, src) -> sse st (pd f) false 0x0F57 (xr d) src
     | Fand (f, d, src) -> sse st (pd f) false 0x0F54 (xr d) src
+    | Vmov (Reg d, Reg s) -> rr st 0x66 false false 0x0F6F (xr d) (xr s)
+    | Vmov (Reg d, (Mem _ as src)) -> sse st 0xF3 false 0x0F6F (xr d) src
+    | Vmov (Mem m, Reg s) -> rm_mem st 0xF3 false false 0x0F7F (xr s) m 0
+    | Vmov _ -> fail "vmov: these operands"
+    | Vop (op, d, src) -> sse st 0x66 false (match op with PCmpEqB -> 0x0F74 | PAnd -> 0x0FDB | PUnpcklBW -> 0x0F60 | PUnpcklWD -> 0x0F61) (xr d) src
+    | Pshufd (d, Reg s, k) -> rr st 0x66 false false 0x0F70 (xr d) (xr s); byte b k
+    | Pshufd (d, Mem m, k) -> rm_mem st 0x66 false false 0x0F70 (xr d) m 1; byte b k
+    | Pshufd _ -> fail "pshufd: these operands"
+    | Pmovmskb (d, s) -> rr st 0x66 false false 0x0FD7 (gpr d) (xr s)
     | RepMovsb -> byte b 0xF3; byte b 0xA4
     | RepStosb -> byte b 0xF3; byte b 0xAA
     | Jmp _ | Jcc _ | Label _ | Align _ -> assert false

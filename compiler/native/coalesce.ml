@@ -52,7 +52,7 @@ let writes_memory (i : X.insn) : bool =
   match i with
   | X.Mov (_, X.Mem _, _) | X.Alu ((X.Add | X.Or | X.Adc | X.Sbb | X.And | X.Sub | X.Xor), _, X.Mem _, _)
   | X.Neg (_, X.Mem _) | X.Not (_, X.Mem _) | X.Sh (_, _, X.Mem _) | X.ShImm (_, _, X.Mem _, _) | X.Setcc (_, X.Mem _)
-  | X.LockXadd _ | X.Call _ | X.CallInd _ | X.Push _ | X.Pop _ | X.Fmov (_, X.Mem _, _) | X.RepMovsb | X.RepStosb -> true
+  | X.LockXadd _ | X.Call _ | X.CallInd _ | X.Push _ | X.Pop _ | X.Fmov (_, X.Mem _, _) | X.Vmov (X.Mem _, _) | X.RepMovsb | X.RepStosb -> true
   | _ -> false
 
 let ends_block (i : X.insn) : bool =
@@ -129,7 +129,7 @@ let round (f : Ir.func) (code : mi array) : mi array option =
     if mi.keep then None
     else
       match mi.ins with
-      | X.Mov (_, X.Reg a, X.Reg b) | X.Fmov (_, X.Reg a, X.Reg b) when a >= 32 && b >= 32 && a <> b && Ir.is_float (ty a) = Ir.is_float (ty b) -> Some (a, b)
+      | X.Mov (_, X.Reg a, X.Reg b) | X.Fmov (_, X.Reg a, X.Reg b) when a >= 32 && b >= 32 && a <> b && Ir.is_float (ty a) = Ir.is_float (ty b) && (ty a = Ir.V128) = (ty b = Ir.V128) -> Some (a, b)
       | _ -> None in
   Array.iter (fun mi ->
       match copy_of mi with
@@ -187,7 +187,7 @@ let round (f : Ir.func) (code : mi array) : mi array option =
         if not taken.(a - 32) && not taken.(b - 32) && not (Hashtbl.mem bad (min a b, max a b)) then begin
           taken.(a - 32) <- true; taken.(b - 32) <- true;
           (* the one that is left is the wider of the two *)
-          let wide x = (match ty x with Ir.I64 | Ir.F64 -> true | _ -> false) in
+          let wide x = (match ty x with Ir.I64 | Ir.F64 | Ir.V128 -> true | _ -> false) in
           let keep, gone = if wide a || not (wide b) then (a, b) else (b, a) in
           into.(gone - 32) <- keep;
           incr merged

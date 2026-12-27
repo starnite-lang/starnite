@@ -47,6 +47,10 @@ let run (m : Isel.mfunc) : X.insn list =
   let is_float v = Ir.is_float (Ir.get f.Ir.vty (v - 32)) in
   let natural v = if Ir.get f.Ir.vty (v - 32) = Ir.I64 then X.Q else X.L in
   let fnatural v = if Ir.get f.Ir.vty (v - 32) = Ir.F32 then X.FS else X.FD in
+  let is_vec v = v >= 32 && Ir.get f.Ir.vty (v - 32) = Ir.V128 in
+  (* a register of the SSE kind to or from its place in the frame *)
+  let fload p v (m : X.opnd) = if is_vec v then X.Vmov (X.Reg p, m) else X.Fmov (fnatural v, X.Reg p, m) in
+  let fstore v p (m : X.opnd) = if is_vec v then X.Vmov (m, X.Reg p) else X.Fmov (fnatural v, m, X.Reg p) in
   let nreg = 32 + f.Ir.vty.Ir.len in
   (* ---- instructions whose results nobody reads ---- *)
   let code = Array.copy m.Isel.code in
@@ -284,7 +288,7 @@ let run (m : Isel.mfunc) : X.insn list =
     end
   done;
   off := (!off + 7) / 8 * 8;
-  for s = nslots to total - 1 do slot_off.(s) <- !off; off := !off + 8 done;
+  List.iteri (fun k v -> slot_off.(nslots + k) <- !off; off := !off + (if is_vec v then 16 else 8)) (List.rev !extra);
   let saved = List.filter (fun p -> used.(p)) callee_saved in
   let npush = List.length saved in
   let frame = ref ((!off + 15) / 16 * 16) in
@@ -334,6 +338,9 @@ let run (m : Isel.mfunc) : X.insn list =
     | X.Cvtf2f (z, d, a) -> X.Cvtf2f (z, d, fix_opnd a)
     | X.Fxor (z, d, a) -> X.Fxor (z, d, fix_opnd a)
     | X.Fand (z, d, a) -> X.Fand (z, d, fix_opnd a)
+    | X.Vmov (a, b) -> X.Vmov (fix_opnd a, fix_opnd b)
+    | X.Vop (k, d, a) -> X.Vop (k, d, fix_opnd a)
+    | X.Pshufd (d, a, k) -> X.Pshufd (d, fix_opnd a, k)
     | i -> i in
   let phys_of x = if x < 32 then x else (match iv.(x) with Some i -> i.phys | None -> -1) in
   let spilled x = x >= 32 && (match iv.(x) with Some i -> i.spilled | None -> false) in
@@ -372,11 +379,11 @@ let run (m : Isel.mfunc) : X.insn list =
   Array.iteri (fun k mi ->
       let around = (match mi.ins with X.Call _ | X.CallInd _ -> (try Hashtbl.find saves k with Not_found -> []) | _ -> []) in
       List.iter (fun i ->
-          if is_float i.vreg then put (fix (X.Fmov (fnatural i.vreg, X.Mem (home_of i.vreg), X.Reg i.phys)))
+          if is_float i.vreg then put (fix (fstore i.vreg i.phys (X.Mem (home_of i.vreg))))
           else put (fix (X.Mov (natural i.vreg, X.Mem (home_of i.vreg), X.Reg i.phys)))) around;
       let restore () =
         List.iter (fun i ->
-            if is_float i.vreg then put (fix (X.Fmov (fnatural i.vreg, X.Reg i.phys, X.Mem (home_of i.vreg))))
+            if is_float i.vreg then put (fix (fload i.phys i.vreg (X.Mem (home_of i.vreg))))
             else put (fix (X.Mov (natural i.vreg, X.Reg i.phys, X.Mem (home_of i.vreg))))) around in
       let u, d = du mi.ins in
       let sp = List.sort_uniq compare (List.filter spilled (u @ d)) in
@@ -389,6 +396,7 @@ let run (m : Isel.mfunc) : X.insn list =
         let reads s x = not (s = X.Q && nat x = X.L) in
         (* in place, where one register that lives in the frame can be named as memory *)
         let folded =
+          if List.exists is_vec sp then None else
           match sp, mi.ins with
           | [ v ], X.Mov (s, X.Reg a, X.Reg b) when a = v && b <> v && s = nat v -> Some (X.Mov (s, slot v, X.Reg (ph b)))
           | [ v ], X.Mov (s, X.Reg a, X.Imm k) when a = v && s = nat v && Isel.fits32 k -> Some (X.Mov (s, slot v, X.Imm k))
@@ -461,7 +469,7 @@ let run (m : Isel.mfunc) : X.insn list =
                   p in
             let load x =
               let p = scratch x in
-              if is_float x then put (fix (X.Fmov (fnat x, X.Reg p, slot x))) else put (fix (X.Mov (nat x, X.Reg p, slot x))) in
+              if is_float x then put (fix (fload p x (slot x))) else put (fix (X.Mov (nat x, X.Reg p, slot x))) in
             List.iter (fun x -> if spilled x && not (Hashtbl.mem assigned x) then load x) u;
             (* a register that is only written can share a scratch register with one that is only read *)
             List.iter (fun x ->
@@ -472,7 +480,7 @@ let run (m : Isel.mfunc) : X.insn list =
             List.iter (fun x ->
                 if spilled x then begin
                   let p = Hashtbl.find assigned x in
-                  if is_float x then put (fix (X.Fmov (fnat x, slot x, X.Reg p))) else put (fix (X.Mov (nat x, slot x, X.Reg p)))
+                  if is_float x then put (fix (fstore x p (slot x))) else put (fix (X.Mov (nat x, slot x, X.Reg p)))
                 end) (List.sort_uniq compare d)
       end;
       restore ()) code;

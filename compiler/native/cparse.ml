@@ -11,7 +11,7 @@ exception Error of string * int
    compares small integers, not strings. *)
 type k =
   | KId | KInt | KFloat | KStr | KEof
-  | Kvoid | Kchar | Kshort | Kint | Klong | Kfloat | Kdouble | Ksigned | Kunsigned | Kbool
+  | Kvoid | Kchar | Kshort | Kint | Klong | Kfloat | Kdouble | Ksigned | Kunsigned | Kbool | Kvec
   | Kstruct | Kunion | Kenum
   | Ktypedef | Kstatic | Kextern | Kinline | Knoreturn
   | Kqual                      (* const volatile restrict register auto __extension__: read and dropped *)
@@ -26,7 +26,7 @@ type k =
 let keywords : (string * k) list = [
   "void", Kvoid; "char", Kchar; "short", Kshort; "int", Kint; "long", Klong;
   "float", Kfloat; "double", Kdouble; "signed", Ksigned; "__signed__", Ksigned; "unsigned", Kunsigned;
-  "_Bool", Kbool;
+  "_Bool", Kbool; "__stn_v128", Kvec;
   "struct", Kstruct; "union", Kunion; "enum", Kenum;
   "typedef", Ktypedef; "static", Kstatic; "extern", Kextern;
   "inline", Kinline; "__inline", Kinline; "__inline__", Kinline;
@@ -141,7 +141,7 @@ let is_typedef_name p i =
 (* whether a type name starts at token i: a cast, sizeof(type), a compound literal *)
 let starts_type p i =
   match kind_at p i with
-  | Kvoid | Kchar | Kshort | Kint | Klong | Kfloat | Kdouble | Ksigned | Kunsigned | Kbool
+  | Kvoid | Kchar | Kshort | Kint | Klong | Kfloat | Kdouble | Ksigned | Kunsigned | Kbool | Kvec
   | Kstruct | Kunion | Kenum | Kqual | Katomic | Kalignas -> true
   | KId -> is_typedef_name p i
   | _ -> false
@@ -294,7 +294,7 @@ let rec specs p : specs =
         | None -> fail p "_Alignas needs a constant the parser can work out"
       end;
       expect p RParen "\")\""
-    | Kvoid | Kchar | Kint | Kfloat | Kdouble | Kbool as k -> word := k; any := true; adv p
+    | Kvoid | Kchar | Kint | Kfloat | Kdouble | Kbool | Kvec as k -> word := k; any := true; adv p
     | Klong -> incr nlong; any := true; adv p
     | Kshort -> short := true; any := true; adv p
     | Ksigned -> signed := true; any := true; adv p
@@ -321,6 +321,7 @@ let rec specs p : specs =
        | Kbool -> TInt (1, false)
        | Kfloat -> TFloat
        | Kdouble -> TDouble
+       | Kvec -> TVec
        | _ -> if !short then TInt (2, sg) else if !nlong > 0 then TInt (8, sg) else TInt (4, sg)) in
   { sty; sstorage = !storage; stypedef = !typedef; sattrs = !attrs; salign = !align }
 

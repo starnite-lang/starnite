@@ -38,7 +38,7 @@ let insx st i xuse xdef = st.out <- { ins = i; xuse; xdef; freq = st.freq; keep 
 let tmp st ty = 32 + fresh st.f ty
 let r n = 32 + n
 let sz ty = if ty = I64 then X.Q else X.L
-let msz = function I8 -> X.B | I16 -> X.W | I32 | F32 -> X.L | I64 | F64 -> X.Q
+let msz = function I8 -> X.B | I16 -> X.W | I32 | F32 -> X.L | I64 | F64 | V128 -> X.Q
 let fsz ty = if ty = F32 then X.FS else X.FD
 let fits32 k = Int64.compare k (-0x80000000L) >= 0 && Int64.compare k 0x7FFFFFFFL <= 0
 let new_label st = st.nlabel <- st.nlabel + 1; st.nlabel - 1
@@ -172,7 +172,8 @@ let copy_big st (d : operand) (s : operand) n =
 
 (* a value into memory *)
 let store_val st ty (m : X.mem) (v : operand) =
-  if is_float ty then begin
+  if ty = V128 then ins st (X.Vmov (X.Mem m, X.Reg (freg st ty v)))
+  else if is_float ty then begin
     match v with
     | F x ->
         let bits = fbits ty x in
@@ -465,6 +466,22 @@ let sel st (i : instr) =
       ins st (X.Bsr (X.Q, d, X.Reg (ireg st I64 a)));
       ins st (X.Alu (X.Xor, X.Q, X.Reg d, X.Imm 63L))
   | Un (Ctz, a) -> ins st (X.Bsf (X.L, d, X.Reg (ireg st I32 a)))
+  | Un (VSplat8, a) -> (
+      match a with
+      | C k ->
+          let bits = Int64.mul (Int64.logand k 0xFFL) 0x0101010101010101L in
+          if bits = 0L then ins st (X.Fxor (X.FS, d, X.Reg d)) else ins st (X.Vmov (X.Reg d, X.Mem { no_mem with sym = Some (pool_sym st bits 16) }))
+      | _ ->
+          (* the byte into the low end, then doubled three times over *)
+          ins st (X.MovXG (X.L, d, ireg st I32 a));
+          ins st (X.Vop (X.PUnpcklBW, d, X.Reg d));
+          ins st (X.Vop (X.PUnpcklWD, d, X.Reg d));
+          ins st (X.Pshufd (d, X.Reg d, 0)))
+  | Un (VMask, a) -> ins st (X.Pmovmskb (d, freg st V128 a))
+  | Bin (((VCmpEq8 | VAnd) as op), a, b) ->
+      let rb = freg st V128 b in
+      mov_to st ty d a;
+      ins st (X.Vop ((if op = VCmpEq8 then X.PCmpEqB else X.PAnd), d, X.Reg rb))
   | Cmp (c, t, a, b) ->
       if not (i.dst < Array.length st.deferred && st.deferred.(i.dst)) then begin
         match emit_cmp st c t a b with
@@ -578,7 +595,8 @@ let sel st (i : instr) =
       | I32 -> ins st (X.Mov (X.L, X.Reg d, X.Mem m))
       | I16 -> ins st (X.Movzx (X.L, d, X.W, X.Mem m))
       | I8 -> ins st (X.Movzx (X.L, d, X.B, X.Mem m))
-      | F32 | F64 -> ins st (X.Fmov (fsz ty, X.Reg d, X.Mem m)))
+      | F32 | F64 -> ins st (X.Fmov (fsz ty, X.Reg d, X.Mem m))
+      | V128 -> ins st (X.Vmov (X.Reg d, X.Mem m)))
   | Store (t, a, off, v) ->
       let m = amem st a off in
       store_val st t m v

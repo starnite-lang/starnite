@@ -52,6 +52,7 @@ let rec sizeof g = function
   | TVoid | TFunc _ -> 1
   | TInt (n, _) -> n
   | TFloat -> 4
+  | TVec -> 16
   | TDouble | TPtr _ -> 8
   | TArray (t, Some e) -> Int64.to_int (const_int g e) * sizeof g t
   | TArray (_, None) -> 0
@@ -61,6 +62,7 @@ and alignof g = function
   | TVoid | TFunc _ -> 1
   | TInt (n, _) -> n
   | TFloat -> 4
+  | TVec -> 16
   | TDouble | TPtr _ -> 8
   | TArray (t, _) -> alignof g t
   | TStruct k | TUnion k -> (layout g k).align
@@ -143,6 +145,7 @@ let reg_ty line = function
   | TInt _ -> I.I32
   | TFloat -> I.F32
   | TDouble -> I.F64
+  | TVec -> I.V128
   | _ -> err line "a struct or void where a value is needed"
 
 let mem_ty line = function
@@ -152,6 +155,7 @@ let mem_ty line = function
   | TInt _ | TPtr _ -> I.I64
   | TFloat -> I.F32
   | TDouble -> I.F64
+  | TVec -> I.V128
   | _ -> err line "a struct or void where a scalar is stored"
 
 (* the widest integers that cover n bytes from off *)
@@ -168,7 +172,7 @@ let chunks off n =
    union of one member is that member; any other union is copied as the integers that cover it. *)
 let rec leaves g t base acc =
   match t with
-  | TInt _ | TPtr _ | TFloat | TDouble -> (base, mem_ty 0 t) :: acc
+  | TInt _ | TPtr _ | TFloat | TDouble | TVec -> (base, mem_ty 0 t) :: acc
   | TArray (et, Some e) ->
       let n = Int64.to_int (const_int g e) and sz = sizeof g et in
       let acc = ref acc in
@@ -318,7 +322,7 @@ let rec convert ctx line (v : I.operand) (from : ty) (to_ : ty) : I.operand =
       else convert ctx line (emit ctx I.I32 (I.Conv (I.FToSi, ft, v))) (TInt (4, true)) to_
   | TFloat, TDouble -> emit ctx I.F64 (I.Conv (I.FExt, I.F32, v))
   | TDouble, TFloat -> emit ctx I.F32 (I.Conv (I.FTrunc, I.F64, v))
-  | TFloat, TFloat | TDouble, TDouble -> v
+  | TFloat, TFloat | TDouble, TDouble | TVec, TVec -> v
   | _ -> err line "a conversion between types that cannot be converted"
 
 let promote = function TInt (n, _) when n < 4 -> TInt (4, true) | t -> t
@@ -876,6 +880,18 @@ and gen_call ctx line (fn : expr) (args : expr list) : res * ty =
   let const_arg v = match v with I.C k -> Some (Int64.to_int k) | _ -> None in
   match builtin, args with
   | Some "__builtin_expect", [ x; _ ] -> let v, t = gen_val ctx x in (RVal v, t)
+  (* the SSE2 the runtime's header uses for its tables and strings *)
+  | Some "_mm_loadu_si128", [ p ] -> let v, _ = gen_val ctx p in (RMem (v, 0), TVec)
+  | Some "_mm_set1_epi8", [ c ] ->
+      let v, t = gen_val ctx c in
+      (RVal (emit ctx I.V128 (I.Un (I.VSplat8, convert ctx line v t (TInt (4, true))))), TVec)
+  | Some (("_mm_cmpeq_epi8" | "_mm_and_si128") as name), [ x; y ] ->
+      let vx, _ = gen_val ctx x in
+      let vy, _ = gen_val ctx y in
+      (RVal (emit ctx I.V128 (I.Bin ((if name = "_mm_cmpeq_epi8" then I.VCmpEq8 else I.VAnd), vx, vy))), TVec)
+  | Some "_mm_movemask_epi8", [ x ] ->
+      let vx, _ = gen_val ctx x in
+      (RVal (emit ctx I.I32 (I.Un (I.VMask, vx))), TInt (4, true))
   | Some "__builtin_unreachable", [] ->
       terminate ctx I.Unreachable;
       dead_end ctx;
