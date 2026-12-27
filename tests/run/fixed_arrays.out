@@ -1,5 +1,5 @@
 14.0 0.0
-[3, 4, 5, 6] 3 4 Some(only)
+[3, 4, 5, 6] 3 4 only 2.5
 another name of more than fifteen bytes! [0.0, 0.0, 9.5] [a tag that is longer than fifteen bytes, another name of more than fifteen bytes]
 ship [0.0, 0.0, 0.0] [a tag that is longer than fifteen bytes, t] false true
 [[7, 0, 0], [0, 7, 0], [0, 0, 7]] true false

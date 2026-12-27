@@ -21,6 +21,7 @@ dune build
 SKIP_SELFTEST=1 tests/run.sh                        # the corpus with GCC
 CC=clang CORPUS_C_ONLY=1 SKIP_SELFTEST=1 tests/run.sh
 tests/deep.sh; tests/model.sh; tests/copies.sh; tests/yield.sh; tests/stack.sh; tests/portable.sh
+tests/checks.sh                                     # check removal (milestone 5)
 tests/fuzz/campaign.sh --count 500
 ```
 
@@ -128,6 +129,30 @@ so `outer = Cons(x, outer)` left `outer` unique for the loop's code, which then 
 the compiler's own check (`STN_CHECK_UNIQUE`) stopped the build. The read-ahead now pins the
 variables the body names (`each_caught`) while it runs. No benchmark's C changed.
 `tests/run/each_loop_unique.stn`.
+
+## Milestone 5: pools, check removal, fixed-size arrays
+
+On `claude/project-thread-2wgfv0` (draft #48), from the `main` of 2026-12-27.
+
+- `Pool[T]` and `Ref[T]` (section 12): `runtime/stn_runtime.h`, all `static inline`. A slot is its
+  generation and then its element, side by side (`STN_POOL_ITEM`, `STN_POOL_GEN`). The interpreter
+  has `VPool` and `VRef`. `tests/run/pools.stn`.
+- `compiler/ranges.ml` is pass 10a (sections 12.3 and 17.2), over the typed tree since there is no
+  Core yet. It keeps, for each check it looked at, whether every settled run proved it; `cgen.ml`
+  asks `Ranges.proven kind node` and writes the `_sure` form of the check, which is plain C in an
+  optimized build and a test that stops with `compiler fault` in a debug build or with
+  `STN_CHECK_RANGES=1`. `STN_NO_RANGES=1` turns the pass off. `--explain-checks` lists what is
+  left and why. The fuzz campaigns should run with `STN_CHECK_RANGES=1`, as CI does.
+- What the pass follows: ranges of integers; differences `x - y <= c` between two of them, an
+  array length among them; (pool, ref) pairs known good. Not followed: variables a closure
+  captures and assigns, `U64`, products of two unknowns, an invariant that needs more than one
+  symbol between two others. A check is never hoisted out of a loop it was not made before.
+- `Array[T, N]` (section 3.6) is the built-in `FixedArray[T, n]`, the length a type named by its
+  digits (`Types.fixed_parts`); in C a struct of one array. `tests/run/fixed_arrays.stn`.
+- Left: `N` from a `const`; a fixed-size array lent to a function is copied (structs are passed by
+  value); array patterns and slices of one; `where` clauses as a source of facts (section 17.3 is
+  not built); `Option[Ref[T]]` in 8 bytes; pools in the fuzzer's programs.
+- `bench/pool_bfs/run.sh` is the gate (section 21.5); `bench/fixed/run.sh` the matrices.
 
 ## Next work
 

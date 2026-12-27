@@ -117,7 +117,7 @@ jobs:
         # when repeated hangs (120 s each) use up the time
         timeout-minutes: 15
         # STN_CHECK_UNIQUE: the compiler checks its own account of what is unique as it goes
-        run: STN_CHECK_UNIQUE=1 tests/fuzz/campaign.sh --count 500 --shrink --keep fuzz-failures
+        run: STN_CHECK_UNIQUE=1 STN_CHECK_RANGES=1 tests/fuzz/campaign.sh --count 500 --shrink --keep fuzz-failures
       - name: Crash fuzzing
         # the bytes of each program are changed, and the compiler must not crash on what is left
         timeout-minutes: 5

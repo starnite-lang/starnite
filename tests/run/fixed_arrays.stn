@@ -26,7 +26,7 @@ fn identity(n: Int) -> Array[Array[Int, 3], 3]:
         m[i][i] = n
     m
 
-fn first[T, N](a: Array[T, N]) -> T:
+fn head_of[T, N](a: Array[T, N]) -> T:
     a[0]
 
 fn count[T, N](a: Array[T, N]) -> Int:
@@ -54,7 +54,7 @@ fn main() ! io:
     var a: Array[Int, 4] = [1, 2, 3, 4]
     bump(mut a)
     bump(mut a)
-    print(f"{a} {first(a)} {count(a)} {first(["only"; 1])}")
+    print(f"{a} {head_of(a)} {count(a)} {head_of(["only"; 1])} {head_of([2.5, 3.5])}")
     var b = Body("ship", [0.0; 3], ["a tag that is longer than fifteen bytes", "t"])
     let before = b
     rename(mut b, "another name of more than fifteen bytes")

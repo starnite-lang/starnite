@@ -58,6 +58,11 @@ in_bfs=$(awk -F: -v a="$first" -v b="$last" '$2 >= a && $2 < b' "$tmp/out" | gre
 in_loop=$(awk -F: -v a="$edges" -v b="$last" '$2 > a && $2 < b' "$tmp/out" | grep -c 'ref check kept')
 if [ "$in_bfs" = 1 ] && [ "$in_loop" = 0 ] && grep -q "bfs.stn:$edges:.*ref check kept" "$tmp/out"; then pass=$((pass + 1))
 else echo "FAIL checks/pool_bfs: $in_bfs ref checks in bfs, $in_loop in the loop over the edges"; cat "$tmp/out"; fail=$((fail + 1)); fi
+# fixed-size arrays (section 3.6): with the lengths in the types, the matrix products of
+# bench/fixed test no index
+"$starnite" check --explain-checks bench/fixed/mat.stn > "$tmp/out" 2>&1
+if ! grep -q 'bounds check kept' "$tmp/out" && grep -q 'kept\|none is left' "$tmp/out"; then pass=$((pass + 1))
+else echo "FAIL checks/fixed: a bounds check is left in bench/fixed/mat.stn"; cat "$tmp/out"; fail=$((fail + 1)); fi
 # a ref of another pool: the interpreter and a debug build stop; a release build must not crash
 for mode in --interp ""; do
     "$starnite" run $mode tests/checks/other_pool.stn < /dev/null > "$tmp/out" 2>&1; echo "exit $?" >> "$tmp/out"
