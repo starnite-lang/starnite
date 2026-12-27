@@ -1,0 +1,80 @@
+# Data built on the value stack must be made where its own mark is the innermost one open
+# (section 10.4). Two places where another mark can sit above it, found in review: a block inside
+# the value that puts something on the value stack (named arguments given out of order become
+# one, holding each argument in a let), and a var given a builder's result inside the scope,
+# which takes a mark of its own. Each keeps the heap, and so does an array that grows past such
+# a var.
+
+type List = Nil | Cons(head: Int, tail: List)
+
+fn sum(l: List) -> Int:
+    match l:
+        Nil -> 0
+        Cons(v, t) -> v + sum(t)
+
+# writes over what the value stack gave back
+fn scribble(n: Int) -> Int:
+    let ys = [4702111234474983744 + 0 * i for i in 0..n]
+    len(ys)
+
+fn g(k: Int) -> Int:
+    k * 2
+
+fn pair(a: Int, b: Int) -> List:
+    Cons(a, Cons(b, Nil))
+
+fn mk(n: Int, s: Str) -> List:
+    Cons(len(s) + n, Cons(n, Nil))
+
+fn mk2(n: Int, l: List) -> List:
+    Cons(sum(l) + n, Nil)
+
+# a builder called with its arguments out of order: a block holds them, a string among them
+fn named_let(k: Int) -> Int:
+    let p = mk(s = f"item {k} and some more", n = g(k))
+    let w = scribble(32)
+    sum(p) + w
+
+fn named_field(k: Int) -> Int:
+    let t = Cons(1, mk(s = f"item {k} and some more", n = g(k)))
+    let w = scribble(32)
+    sum(t) + w
+
+# the same, given to a var, with a builder's result held by the block
+fn named_assign(k: Int) -> Int:
+    var xs = Nil
+    for i in 0..k:
+        xs = Cons(i, Cons(0, xs))
+    xs = Cons(1, mk2(l = pair(k, k), n = g(k)))
+    let w = scribble(32)
+    sum(xs) + w
+
+# a var given a builder's result in the loop, under the list built across turns
+fn builder_var_inside(n: Int) -> Int:
+    var ys = Nil
+    for i in 0..n:
+        var xs = pair(i, i)
+        ys = Cons(sum(xs), ys)
+        let w = scribble(16)
+        ys = Cons(w - w, ys)
+    sum(ys)
+
+# and under an array that grows
+fn builder_var_grow(n: Int) -> Int:
+    var arr: Array[Int] = []
+    for i in 0..n:
+        var xs = pair(i, i)
+        arr.push(sum(xs))
+        let zs = Cons(7, Cons(7, Nil))
+        arr.push(sum(zs) - 14)
+    var t = 0
+    for x in arr:
+        t += x
+    t
+
+fn main():
+    print(f"{named_let(7)}")
+    print(f"{named_field(7)}")
+    print(f"{named_assign(7)}")
+    print(f"{builder_var_inside(10)}")
+    print(f"{builder_var_grow(40)}")

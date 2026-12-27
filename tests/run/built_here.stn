@@ -1,0 +1,119 @@
+# Data a function builds itself with its constructors stays off the heap when the name it is bound
+# to stays (section 10.4): a let of a value made fresh, and a var that starts as one and is then
+# only given values that may hold the one it had (a list or a tree built in a loop). Each cell is
+# made on the value stack, and the end of the name's scope takes them all back. A name that keeps
+# its value past the call, or a loop that would leave a cell behind on each turn, keeps the heap.
+
+type List = Nil | Cons(head: Int, tail: List)
+type Tree = Leaf | Node(left: Tree, key: Int, right: Tree)
+
+fn sum(l: List) -> Int:
+    match l:
+        Nil -> 0
+        Cons(v, t) -> v + sum(t)
+
+fn size(t: Tree) -> Int:
+    match t:
+        Leaf -> 0
+        Node(l, _, r) -> size(l) + 1 + size(r)
+
+fn depth(t: Tree) -> Int:
+    match t:
+        Leaf -> 0
+        Node(l, _, r) ->
+            let a = depth(l)
+            let b = depth(r)
+            1 + (if a > b: a else: b)
+
+# a builder: its result is made where the caller's binding is
+fn pair(a: Int, b: Int) -> List:
+    Cons(a, Cons(b, Nil))
+
+# writes over what the value stack gave back
+fn scribble(n: Int) -> Int:
+    let ys = [4702111234474983744 + 0 * i for i in 0..n]
+    len(ys)
+
+fn count_down(n: Int) -> Int:
+    var xs = Nil
+    for i in 0..n:
+        xs = Cons(i, xs)
+    sum(xs)
+
+fn zigzag(n: Int) -> Int:
+    var t = Leaf
+    var i = 0
+    while i < n:
+        t = if i % 3 == 0: Node(t, i, Leaf) else: Node(Leaf, i, Node(t, -i, Leaf))
+        i += 1
+    size(t) * 1000 + depth(t)
+
+fn with_builder(n: Int) -> Int:
+    var xs = pair(n, n + 1)
+    for i in 0..n:
+        if i % 2 == 0:
+            xs = Cons(i, xs)
+        else:
+            xs = Cons(i, Cons(sum(pair(i, i)), xs))
+    sum(xs)
+
+fn one_let() -> Int:
+    let t = Node(Node(Leaf, 1, Leaf), 2, if scribble(3) > 2: Node(Leaf, 3, Leaf) else: Leaf)
+    let w = scribble(16)
+    size(t) + w
+
+# a cell left behind on every turn: on the heap, where the last one is all that is kept
+fn last_only(n: Int) -> Int:
+    var t = Leaf
+    for i in 0..n:
+        t = Node(Leaf, i, Leaf)
+    size(t)
+
+# made inside a block that put a string on the value stack: the string's mark goes first
+fn after_string(n: Int) -> Int:
+    var xs = Nil
+    for i in 0..n:
+        let s = f"item {i}"
+        xs = Cons(len(s), xs)
+    let w = scribble(64)
+    sum(xs) + w
+
+# the list leaves the call: on the heap
+fn kept(n: Int) -> List:
+    var xs = Nil
+    for i in 0..n:
+        xs = Cons(i * i, xs)
+    xs
+
+# leaving early, from inside the loop and after it
+fn first_over(n: Int, limit: Int) -> Int:
+    var xs = Nil
+    for i in 0..n:
+        xs = Cons(i, xs)
+        if sum(xs) > limit:
+            return sum(xs)
+    return -1
+
+fn in_branches(n: Int) -> Int:
+    var total = 0
+    for k in 0..n:
+        var xs = Nil
+        if k % 2 == 0:
+            xs = Cons(k, xs)
+        else:
+            xs = Cons(k, Cons(k, xs))
+        let w = scribble(8)
+        total += sum(xs) + w
+    total
+
+fn main():
+    print(f"{count_down(100)}")
+    print(f"{zigzag(30)}")
+    print(f"{with_builder(10)}")
+    print(f"{one_let()}")
+    print(f"{last_only(50)}")
+    print(f"{after_string(12)}")
+    print(f"{sum(kept(5))}")
+    print(f"{first_over(100, 50)} {first_over(3, 50)}")
+    print(f"{in_branches(6)}")
+    print(f"{count_down(2000)}")
