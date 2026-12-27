@@ -1,0 +1,6 @@
+# Check removal (section 17.2) must keep this check: a loop that shortens the array it indexes: the check of xs[i] stays, and fails.
+fn main() ! io:
+    var xs = [1, 2, 3, 4]
+    for i in 0..len(xs):
+        let _ = xs.pop()
+        print(f"{xs[i]}")

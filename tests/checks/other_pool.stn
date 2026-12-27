@@ -1,0 +1,10 @@
+# A ref used with a pool that did not make it (section 12.4): a debug build and the interpreter
+# stop; an optimized build is memory-safe, and may name an unrelated element or none.
+
+fn main() ! io:
+    var cats: Pool[Str] = Pool()
+    var dogs: Pool[Str] = Pool()
+    let tom = cats.add("Tom")
+    let rex = dogs.add("Rex")
+    print(f"{cats[tom]} {dogs[rex]}")
+    print(f"{dogs.contains(tom)}")

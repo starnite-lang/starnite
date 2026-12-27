@@ -1,0 +1,6 @@
+# expect: E0201 5:23
+fn main():
+    var p: Pool[Int] = Pool()
+    let _ = p.add(1)
+    for (r, x) in mut p:
+        x = 2

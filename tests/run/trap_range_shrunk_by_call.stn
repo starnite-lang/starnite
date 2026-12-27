@@ -1,0 +1,12 @@
+# Check removal (section 17.2) must keep this check: a call that is given the array as mut may shorten it.
+fn shrink(mut xs: Array[Int]):
+    let _ = xs.pop()
+    let _ = xs.pop()
+
+fn main() ! io:
+    var xs = [1, 2, 3, 4]
+    let n = len(xs)
+    for i in 0..n:
+        if i == 1:
+            shrink(mut xs)
+        print(f"{xs[i]}")

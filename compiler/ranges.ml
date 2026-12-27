@@ -606,6 +606,23 @@ let assume_le (st : state) (v : aval) (w : aval) (c : int64) : state =
         Env e
       end
 
+(* v and w differ: when one is a constant at an end of the other's range, that end moves in *)
+let assume_ne (st : state) (v : aval) (w : aval) : state =
+  let one st (v : aval) (w : aval) =
+    match st, v.eq with
+    | Env e, Some (s, k) when w.lo = w.hi ->
+        let c = w.lo in
+        let lo, hi = lower e s, upper e s in
+        (match sub_ov c k with
+         | Ok c' ->
+             if lo = c' && hi = c' then Bot
+             else if lo = c' then Env (meet_num e s (add_s c' 1L, pinf))
+             else if hi = c' then Env (meet_num e s (ninf, sub_s c' 1L))
+             else st
+         | _ -> st)
+    | _ -> st in
+  one (one st v w) w v
+
 let callee_name (r : run) (cl : callee) : string =
   match cl with
   | CBuiltin (n, _) -> n
@@ -614,7 +631,8 @@ let callee_name (r : run) (cl : callee) : string =
 
 let show_range (v : aval) =
   let b x = if x = ninf then "any" else if x = pinf then "any" else Int64.to_string x in
-  if v.lo = ninf && v.hi = pinf then "nothing bounds it"
+  if v.lo = v.hi then Printf.sprintf "it is %s" (b v.lo)
+  else if v.lo = ninf && v.hi = pinf then "nothing bounds it"
   else if v.lo = ninf then Printf.sprintf "it may be anything up to %s" (b v.hi)
   else if v.hi = pinf then Printf.sprintf "it is at least %s, with no bound above" (b v.lo)
   else Printf.sprintf "it is between %s and %s" (b v.lo) (b v.hi)
@@ -848,8 +866,8 @@ and cond (r : run) (st : state) (e : texpr) : state * state =
            | Le -> (le_ va vb, lt_ vb va)
            | Gt -> (lt_ vb va, le_ va vb)
            | Ge -> (le_ vb va, lt_ va vb)
-           | Eq -> ((match le_ va vb with Bot -> Bot | s -> assume_le s vb va 0L), st)
-           | _ -> (st, (match le_ va vb with Bot -> Bot | s -> assume_le s vb va 0L)))
+           | Eq -> ((match le_ va vb with Bot -> Bot | s -> assume_le s vb va 0L), assume_ne st va vb)
+           | _ -> (assume_ne st va vb, (match le_ va vb with Bot -> Bot | s -> assume_le s vb va 0L)))
       | _ -> (st, st))
   | XCall (CBuiltin ("contains@Pool", _), [ p; rf ], _) -> (
       let st, _ = expr r st e in
@@ -1110,7 +1128,21 @@ and call (r : run) (st : state) (e : texpr) (cl : callee) (args : targ list) : s
             | Some (root, path), Some _ when not (List.mem W path) -> (shift env (root, path, k_slots) 0L 1L, top)
             | Some wp, _ -> (kill_prefix env wp, top)
             | None, _ -> (env, top))
-        | "abs@Int" -> (env, let v = av 0 in if le 0L v.lo then v else range 0L (imax (sub_s 0L v.lo) v.hi))
+        | "abs@Int" ->
+            let v = av 0 in
+            if le 0L v.lo then (env, v)
+            else begin
+              let res = range 0L (imax (sub_s 0L v.lo) v.hi) in
+              (* abs(x % n) with n above 0 is below n *)
+              match (arg 0).a.e with
+              | XBin (Mod, _, d) -> (
+                  match place_of d, int_kind d.ty with
+                  | Some pd, Some _ ->
+                      let sd = sym_of_place r pd k_val d.ty in
+                      if le 1L (lower env sd) then (env, { res with ub = [ (sd, -1L) ] }) else (env, res)
+                  | _ -> (env, res))
+              | _ -> (env, res)
+            end
         | "core:min" when int_kind e.ty <> None ->
             let a = av 0 and b = av 1 in
             (env, { lo = imin a.lo b.lo; hi = imin a.hi b.hi; eq = None; ub = keep4 (ubs a @ ubs b); lb = []; ubd = [] })

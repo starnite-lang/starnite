@@ -1,0 +1,4 @@
+1
+trap: index out of range at tests/run/trap_range_field_replaced_by_call.stn:10:19
+index 1, length 1
+exit 2

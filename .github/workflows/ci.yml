@@ -66,6 +66,10 @@ jobs:
         # every closure and cell on the heap gives the same output (tests/stack.sh)
         if: matrix.cc == 'gcc-14'
         run: tests/stack.sh
+      - name: Check removal
+        # what --explain-checks lists, the same output with the range analysis off and with every
+        # removed check kept as a test, and the ref checks of the Pool search (tests/checks.sh)
+        run: tests/checks.sh
 
   portable:
     name: portable (byte-wise and big-endian)

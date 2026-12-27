@@ -1,0 +1,195 @@
+# Check removal (sections 12.3 and 17.2): loops whose bounds checks, overflow checks and ref checks
+# the range analysis can and cannot remove. What it keeps is listed by --explain-checks and
+# compared in tests/checks.sh; here the program must give the same answers on the interpreter and
+# on both builds, the debug build testing every check that was removed.
+
+type Node = struct(next: Array[Int], weight: Int)
+type Ship = struct(hull: Int, target: Ref[Ship]?)
+
+fn sum_while(xs: Array[Int]) -> Int:
+    var s = 0
+    var i = 0
+    while i < len(xs):
+        s = s +% xs[i]
+        i += 1
+    s
+
+fn sum_range(xs: Array[Int]) -> Int:
+    var s = 0
+    for i in 0..len(xs):
+        s = s +% xs[i]
+    s
+
+fn reversed(xs: Array[Int]) -> Array[Int]:
+    var out = [0; len(xs)]
+    let n = len(xs)
+    for i in 0..n:
+        out[i] = xs[n - 1 - i]
+    out
+
+fn reverse_in_place(mut xs: Array[Int]):
+    var i = 0
+    var j = len(xs) - 1
+    while i < j:
+        let t = xs[i]
+        xs[i] = xs[j]
+        xs[j] = t
+        i += 1
+        j -= 1
+
+fn lower_bound(xs: Array[Int], key: Int) -> Int:
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi:
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] < key:
+            lo = mid + 1
+        else:
+            hi = mid
+    lo
+
+fn lower_bound_halved(xs: Array[Int], key: Int) -> Int:
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi:
+        let mid = (lo + hi) / 2
+        if xs[mid] < key:
+            lo = mid + 1
+        else:
+            hi = mid
+    lo
+
+fn primes_up_to(n: Int) -> Int:
+    var composite = [false; n + 1]
+    var count = 0
+    var i = 2
+    while i <= n:
+        if not composite[i]:
+            count = count +% 1
+            var j = i * i
+            while j <= n:
+                composite[j] = true
+                j += i
+        i += 1
+    count
+
+fn largest_step(xs: Array[Int]) -> Int:
+    var best = 0
+    for i in 1..len(xs):
+        let d = xs[i] -% xs[i - 1]
+        if d > best:
+            best = d
+    best
+
+fn digest(bytes: Array[U8]) -> U32:
+    var h: U32 = 17
+    for i in 0..len(bytes):
+        h = h *% 31 +% U32(bytes[i])
+    h % 1000
+
+fn bucket(xs: Array[Int], n: Int) -> Array[Int]:
+    var counts = [0; n]
+    if n > 0:
+        for x in xs:
+            let b = abs(x % n)
+            counts[b] = counts[b] +% 1
+    counts
+
+fn table(rows: Int, cols: Int) -> Int:
+    var cells = [0; rows * cols]
+    var total = 0
+    for r in 0..rows:
+        for c in 0..cols:
+            let at = r * cols + c
+            if at < len(cells):
+                cells[at] = at
+                total = total +% cells[at]
+    total
+
+fn clamp_index(xs: Array[Int], i: Int) -> Int:
+    if len(xs) == 0:
+        return -1
+    xs[min(max(i, 0), len(xs) - 1)]
+
+fn first_half(xs: Array[Int]) -> Int:
+    var s = 0
+    for i in 0..len(xs) / 2:
+        s = s +% xs[i] +% xs[len(xs) - 1 - i]
+    s
+
+fn narrow(xs: Array[Int]) -> Array[U8]:
+    var out: Array[U8] = []
+    for x in xs:
+        if x >= 0 and x < 256:
+            out.push(U8(x))
+        else:
+            out.push(U8((x % 256 + 256) % 256))
+    out
+
+# what the analysis must not remove: each of these can fail
+fn unknown_index(xs: Array[Int], i: Int) -> Int:
+    xs[i]
+
+fn unknown_sum(a: Int, b: Int) -> Int:
+    a + b
+
+fn unknown_ratio(a: Int, b: Int) -> Int:
+    a / b
+
+fn walk(g: Array[Node], start: Int) -> Array[Int]:
+    var dist = [-1; len(g)]
+    var queue = [start]
+    dist[start] = 0
+    var head = 0
+    while head < len(queue):
+        let u = queue[head]
+        head += 1
+        for v in g[u].next:
+            if dist[v] < 0:
+                dist[v] = dist[u] + 1
+                queue.push(v)
+    dist
+
+# pools: a ref the loop over a pool gives is good for it, and one tested once is not tested again
+fn total_hull(fleet: Pool[Ship]) -> Int:
+    var sum = 0
+    for (r, s) in fleet:
+        sum = sum +% fleet[r].hull
+    sum
+
+fn total_threat(fleet: Pool[Ship]) -> Int:
+    var sum = 0
+    for (r, s) in fleet:
+        match s.target:
+            Some(t) ->
+                if fleet.contains(t):
+                    sum = sum +% fleet[t].hull
+            None -> ()
+    sum
+
+fn twice(fleet: Pool[Ship], r: Ref[Ship]) -> Int:
+    fleet[r].hull +% fleet[r].hull
+
+fn repair(mut fleet: Pool[Ship], r: Ref[Ship]):
+    fleet[r].hull = fleet[r].hull +% 5
+    fleet[r].hull = fleet[r].hull *% 2
+
+fn main() ! io:
+    let xs = [3, 1, 4, 1, 5, 9, 2, 6]
+    print(f"{sum_while(xs)} {sum_range(xs)} {reversed(xs)}")
+    var ys = [1, 2, 3, 4, 5]
+    reverse_in_place(mut ys)
+    print(f"{ys} {lower_bound([1, 3, 5, 7], 5)} {lower_bound([], 5)} {lower_bound_halved([1, 3, 5, 7], 8)} {lower_bound_halved([2], 1)}")
+    print(f"{primes_up_to(100)} {primes_up_to(1)} {largest_step([1, 5, 2, 9])} {largest_step([])} {digest([104, 105])}")
+    print(f"{bucket([5, -7, 12, 3], 4)} {bucket([1], 0)} {table(3, 4)} {table(0, 5)}")
+    print(f"{clamp_index(xs, -5)} {clamp_index(xs, 100)} {clamp_index(xs, 2)} {clamp_index([], 2)} {first_half(xs)} {narrow([1, 300, -1])}")
+    print(f"{unknown_index(xs, 7)} {unknown_sum(40, 2)} {unknown_ratio(84, 2)}")
+    let g = [Node([1, 2], 0), Node([2], 0), Node([0], 0), Node([], 0)]
+    print(f"{walk(g, 0)}")
+    var fleet: Pool[Ship] = Pool()
+    let a = fleet.add(Ship(10, None))
+    let b = fleet.add(Ship(20, Some(a)))
+    let c = fleet.add(Ship(30, Some(b)))
+    let gone = fleet.remove(b)
+    repair(mut fleet, a)
+    print(f"{total_hull(fleet)} {total_threat(fleet)} {twice(fleet, c)} {gone.is_some()}")

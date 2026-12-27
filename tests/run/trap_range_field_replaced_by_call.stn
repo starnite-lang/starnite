@@ -1,0 +1,11 @@
+# Check removal (section 17.2) must keep this check: a call that is given the struct as mut may replace the array in its field.
+type S = struct(items: Array[Int], n: Int)
+
+fn cut(mut s: S):
+    s.items = [1]
+
+fn main() ! io:
+    var s = S([1, 2, 3], 3)
+    for i in 0..len(s.items):
+        print(f"{s.items[i]}")
+        cut(mut s)

@@ -1,0 +1,15 @@
+tests/run/ranges.stn:63:31: overflow check kept: the sum may not fit: the left side nothing bounds it, the right side it is 1
+tests/run/ranges.stn:69:23: overflow check kept: the product may not fit: the left side it is between 2 and 1099511627775, the right side it is between 2 and 1099511627775
+tests/run/ranges.stn:99:26: overflow check kept: the product may not fit: the left side nothing bounds it, the right side nothing bounds it
+tests/run/ranges.stn:103:24: overflow check kept: the product may not fit: the left side it is between 0 and 9223372036854775806, the right side it is at least 1, with no bound above
+tests/run/ranges.stn:103:31: overflow check kept: the sum may not fit: the left side it is at least 0, with no bound above, the right side it is between 0 and 9223372036854775806
+tests/run/ranges.stn:131:5: bounds check kept: the index is not known to be inside the array: nothing bounds it
+tests/run/ranges.stn:134:7: overflow check kept: the sum may not fit: the left side nothing bounds it, the right side nothing bounds it
+tests/run/ranges.stn:137:7: check of the divisor kept: the divisor may be zero: nothing bounds it
+tests/run/ranges.stn:142:10: bounds check kept: the index is not known to be inside the array: nothing bounds it
+tests/run/ranges.stn:147:18: bounds check kept: the index is not known to be inside the array: nothing bounds it
+tests/run/ranges.stn:148:16: bounds check kept: the index is not known to be inside the array: nothing bounds it
+tests/run/ranges.stn:149:35: overflow check kept: the sum may not fit: the left side nothing bounds it, the right side it is 1
+tests/run/ranges.stn:171:5: ref check kept: nothing shows that the pool still holds the element of this ref
+tests/run/ranges.stn:174:21: ref check kept: nothing shows that the pool still holds the element of this ref
+exit 0

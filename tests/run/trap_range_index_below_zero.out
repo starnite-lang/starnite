@@ -1,0 +1,7 @@
+4
+3
+2
+1
+trap: index out of range at tests/run/trap_range_index_below_zero.stn:6:18
+index -1, length 4
+exit 2
