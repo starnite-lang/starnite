@@ -21,18 +21,27 @@ let optimize ~(inline : bool) (funcs : func list) (data_refs : string list) : fu
       Ssa.run f;
       Opt.simplify f;
       if inline then begin
-        List.iter (fun n -> match Hashtbl.find_opt by_name n with Some g -> visit g | None -> ()) (callees f);
         let pick name =
           match Hashtbl.find_opt by_name name with
           | Some g when Hashtbl.find_opt state name = Some 2 && not g.noinline && not g.variadic ->
               let size = Hashtbl.find sizes name in
               if g.always_inline || size <= (if g.inline_hint then 60 else 25) then Some g else None
           | _ -> None in
-        if Inline.run f pick then begin
-          Ssa.run f;
-          Opt.simplify f
-        end;
-        if Gvn.run f then Opt.simplify f;
+        (* Inlining shows what a call through a pointer calls, when the pointer came out of a
+           struct the caller had just filled in, and that call can then be inlined in its turn. *)
+        let again = ref true and turns = ref 0 in
+        while !again && !turns < 3 do
+          incr turns;
+          List.iter (fun n -> match Hashtbl.find_opt by_name n with Some g -> visit g | None -> ()) (callees f);
+          let inlined = Inline.run f pick in
+          if inlined then begin
+            Ssa.run f;
+            Opt.simplify f
+          end;
+          let numbered = Gvn.run f in
+          if numbered then Opt.simplify f;
+          again := inlined || numbered
+        done;
         let rounds = ref 0 in
         while !rounds < 3 && Range.run f do incr rounds; Opt.simplify f done
       end;
