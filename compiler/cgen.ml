@@ -742,7 +742,7 @@ let rec deep_into st (t : ty) : string =
           (* the clone counted each element once more; the copy takes its place, slot for slot *)
           Printf.sprintf "StnPool* p = stn_pool_clone(*src); %s *dst = p;"
             (if boxy st et then
-               Printf.sprintf "for (uint32_t s = 0; s < p->used; s++) if (p->gens[s] & 1) { %s* e = &((%s*)p->items)[s]; %s %s(e, &((%s*)(*src)->items)[s]); }"
+               Printf.sprintf "for (uint32_t s = 0; s < p->used; s++) if (STN_POOL_GEN(p, s) & 1) { %s* e = &STN_POOL_ITEM(p, %s, s); %s %s(e, &STN_POOL_ITEM(*src, %s, s)); }"
                  ec ec (drop_stmt st et "*e") (deep_into st et) ec
              else "")
       | TTuple ts ->
@@ -1555,11 +1555,11 @@ let is_pool (t : ty) = match repr t with TNamed ("Pool", _) -> true | _ -> false
 
 (* The slot of the ref [rv] in the pool [pv], for the access [at]: tested against the pool
    (section 12.2), which traps when the element is gone. *)
-let pool_slot fc ?(place = false) (at : texpr) pv rv loc =
+let pool_slot fc ?(place = false) (at : texpr) ec pv rv loc =
   ignore fc;
   (* a (pool, ref) pair already known to be good needs no test (section 12.3) *)
-  if Ranges.proven (if place then Ranges.PoolPlace else Ranges.PoolRef) at then Printf.sprintf "stn_pool_at_sure(%s, %s, %s)" pv rv (loc_args loc)
-  else (Ranges.keep (if place then Ranges.PoolPlace else Ranges.PoolRef) at; Printf.sprintf "stn_pool_at(%s, %s, %s)" pv rv (loc_args loc))
+  if Ranges.proven (if place then Ranges.PoolPlace else Ranges.PoolRef) at then Printf.sprintf "stn_pool_at_sure(%s, %s, STN_POOL_STRIDE(%s), %s)" pv rv ec (loc_args loc)
+  else (Ranges.keep (if place then Ranges.PoolPlace else Ranges.PoolRef) at; Printf.sprintf "stn_pool_at(%s, %s, STN_POOL_STRIDE(%s), %s)" pv rv ec (loc_args loc))
 
 (* The index [value] into an array of [len] elements, tested unless the range analysis showed it
    inside for [node] (section 17.2): then a debug build still tests it, as a fault of the compiler. *)
@@ -1780,7 +1780,9 @@ and expr_at fc (e : texpr) : r =
       (* p[r]: the element where it is, once the pool is seen to hold it (section 12.2) *)
       let av = hold_source fc a (expr fc a) i in
       let rv = tmp fc i.ty (expr fc i).c in
-      { c = Printf.sprintf "((%s*)(%s)->items)[%s]" (ct fc t) av (pool_slot fc e av rv e.l); owned = false }
+      (* the slot is worked out once, however many times what reads the element writes it *)
+      let sv = tmp fc (TInt U32) (pool_slot fc e (ct fc t) av rv e.l) in
+      { c = Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" av (ct fc t) sv; owned = false }
   | XIndex ({ e = XVar v; _ }, i) when Hashtbl.mem fc.cached v.vid ->
       let d, n = Hashtbl.find fc.cached v.vid in
       let iv = tmp fc (TInt IInt) (expr fc i).c in
@@ -3811,7 +3813,8 @@ and place_lvalue ?(write = true) fc (p : place) : string =
         let et = match repr t with TNamed ("Pool", [ et ]) -> et | _ -> assert false in
         let rv = tmp fc ix.ty (expr fc ix).c in
         if write then (if sure then line fc "STN_ASSUME_UNIQUE(%s);" lv else line fc "stn_pool_make_unique(&%s);" lv);
-        go (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ~place:true ix lv rv ix.l)) et rest
+        let sv = tmp fc (TInt U32) (pool_slot fc ~place:true ix (cty fc.st et) lv rv ix.l) in
+        go (Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" lv (cty fc.st et) sv) et rest
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -3851,7 +3854,8 @@ and place_deferred ?(write = true) fc (p : place) : unit -> string =
         fun lv ->
           if write then (if p.via = None && Hashtbl.mem u_vars p.root.vid then line fc "STN_ASSUME_UNIQUE(%s);" lv
                          else line fc "stn_pool_make_unique(&%s);" lv);
-          k (Printf.sprintf "((%s*)(%s)->items)[%s]" (cty fc.st et) lv (pool_slot fc ~place:true ix lv rv ix.l))
+          let sv = tmp fc (TInt U32) (pool_slot fc ~place:true ix (cty fc.st et) lv rv ix.l) in
+          k (Printf.sprintf "STN_POOL_ITEM(%s, %s, %s)" lv (cty fc.st et) sv)
     | PIndex ix :: rest ->
         let et = match repr t with TArray et -> et | _ -> assert false in
         let iv = tmp fc (TInt IInt) (expr fc ix).c in
@@ -4227,10 +4231,10 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       Option.iter (fun k -> k (Printf.sprintf "(uint64_t)%s->len" pv)) count;
       line fc "for (uint32_t %s = 0; %s < %s->used; %s++) {" sl sl pv sl;
       fc.ind <- fc.ind + 1;
-      line fc "if (!(%s->gens[%s] & 1)) continue;" pv sl;
+      line fc "if (!(STN_POOL_GEN_AT(%s, %s, STN_POOL_STRIDE(%s)) & 1)) continue;" pv sl (ct fc et);
       push fc FLoop;
       let pair = TTuple [ TNamed ("Ref", [ et ]); et ] in
-      let x = tmp fc pair (Printf.sprintf "(%s){ stn_pool_ref(%s, %s), ((%s*)%s->items)[%s] }" (ct fc pair) pv sl (ct fc et) pv sl) in
+      let x = tmp fc pair (Printf.sprintf "(%s){ stn_pool_ref(%s, %s, STN_POOL_STRIDE(%s)), STN_POOL_ITEM(%s, %s, %s) }" (ct fc pair) pv sl (ct fc et) pv (ct fc et) sl) in
       let _, binds = pat_test fc pair p x in
       bind_pattern fc binds;
       push fc FScope;
@@ -4245,6 +4249,9 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
          that grows on the value stack needs none: a push can only add after the elements the
          loop reads, and what it moves from stays where it is until the scope ends *)
       let grown = match a.e with XVar v -> grows_on_vs v | _ -> false in
+      (* nor does an array that cannot change while the loop runs: a binding that is never
+         assigned, or a field or element of one, which the loop pins (see note_moves) *)
+      let grown = grown || stable_place fc a in
       let av = if grown then tmp fc a.ty (expr fc a).c else tmp fc a.ty (own fc (expr fc a) a.ty) in
       if not grown then own_in fc av a.ty;
       let i = fresh st "_i" in
@@ -4260,9 +4267,22 @@ and loop_over fc (src : titer) (p : tpat) ?(before = fun () -> ()) ?count ?pop_a
       line fc "for (int64_t %s = 0; %s < %s; %s++) {" i i len i;
       fc.ind <- fc.ind + 1;
       push fc FLoop;
-      let x = tmp fc et (Printf.sprintf "%s[%s]" data i) in
-      let _, binds = pat_test fc et p x in
-      bind_pattern fc binds;
+      (* An element that is a struct, a tuple or a ref is named where it is, not copied: the array
+         does not move while the loop runs, and a copy of the whole element is carried through
+         the loop by the C compiler even where the body reads one field of it. *)
+      let in_place = match repr et with
+        | TTuple _ | TNamed ("Ref", _) -> true
+        | TNamed _ as t -> is_struct st t
+        | _ -> false in
+      (match p with
+       | TPVar v when in_place && not v.vcell && not v.vcaptured && not v.vmut ->
+           let n = var_name v in
+           line fc "%s const* %s = &%s[%s];" (ct fc et) n data i;
+           Hashtbl.replace fc.vars v.vid (VPtr n)
+       | _ ->
+           let x = tmp fc et (Printf.sprintf "%s[%s]" data i) in
+           let _, binds = pat_test fc et p x in
+           bind_pattern fc binds);
       push fc FScope;
       body ();
       pop fc;
@@ -5394,6 +5414,11 @@ and binds_view fc (v : var) (e : texpr) =
    scope that encloses this one, and the let neither counts nor releases it. A use that consumes
    the let duplicates it then, as for any borrowed variable. *)
 and borrows_stable fc (v : var) (e : texpr) =
+  not v.vcell && not v.vcaptured && rc fc e.ty && stable_place fc e
+
+(* a binding that cannot change, or a field or element of one: what it names stays where it is,
+   alive, to the end of the binding's scope *)
+and stable_place fc (e : texpr) =
   let immutable (w : var) =
     match Hashtbl.find_opt fc.vars w.vid with
     | Some (VDirect _ | VPtr _) -> not w.vmut && w.vkind <> VParam MMut && not w.vcell
@@ -5404,7 +5429,7 @@ and borrows_stable fc (v : var) (e : texpr) =
     | XField (b, _, _) | XTupleGet (b, _) -> stable b
     | XIndex (a, i) -> stable a && writes_nothing i
     | _ -> false in
-  not v.vcell && not v.vcaptured && rc fc e.ty && stable e
+  stable e
 
 and borrows_array_string fc (v : var) (e : texpr) =
   match repr (ts fc e.ty), e.e with
@@ -6015,6 +6040,7 @@ and stmt_body fc (s : tstmt) =
        let x = expr fc rhs in
        let rv = tmp fc (TInt IInt) (borrow fc x rhs.ty) in
        let dst = var_read fc root in
+       Ranges.keep Ranges.Overflow e;
        line fc "if (__builtin_add_overflow(%s, %s, &%s)) stn_overflow(%s);" dst rv dst (loc_args e.l)
    | SAssign ({ via = None; path = []; root; _ }, { e = XSlice ({ e = XVar src; _ }, lo, hi); l; _ })
      when src.vid = root.vid && not root.vcell && repr (ts fc root.vty) = TStr
@@ -6778,7 +6804,9 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       line fc "stn_map_put(&%s, &%s, NULL);" lv k;
       unit_ ()
   (* ---- pools (section 12) ---- *)
-  | "lit@Pool" -> owned (Printf.sprintf "stn_pool_new(%s)" (elem_ops st (ts fc (elt ()))))
+  | "lit@Pool" ->
+      let et = ts fc (elt ()) in
+      owned (Printf.sprintf "stn_pool_new(%s, STN_POOL_STRIDE(%s), STN_POOL_OFF(%s))" (elem_ops st et) (cty st et) (cty st et))
   | "len@Pool" -> value (Printf.sprintf "((int64_t)(%s)->len)" (b 0))
   | "slots@Pool" -> value (Printf.sprintf "((int64_t)(%s)->used)" (b 0))
   | "slot@Ref" -> value (Printf.sprintf "((int64_t)(%s).slot)" (b 0))
@@ -6794,15 +6822,15 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   | "contains@Pool" ->
       let pv = tmp fc (arg 0).a.ty (b 0) in
       let rv = tmp fc (arg 1).a.ty (b 1) in
-      value (tmp fc TBool (Printf.sprintf "((uint8_t)stn_pool_has(%s, %s, %s))" pv rv la))
+      value (tmp fc TBool (Printf.sprintf "((uint8_t)stn_pool_has(%s, %s, STN_POOL_STRIDE(%s), %s))" pv rv (cty st (ts fc (elt ()))) la))
   | "get@Pool" ->
       let et = ts fc (elt ()) in
       let pv = tmp fc (arg 0).a.ty (b 0) in
       let rv = tmp fc (arg 1).a.ty (b 1) in
       let res = fresh st "_r" in
       line fc "%s %s;" (ct fc t) res;
-      line fc "if (stn_pool_has(%s, %s, %s)) {" pv rv la;
-      let held = tmp fc et (dup_expr st et (Printf.sprintf "((%s*)(%s)->items)[(%s).slot]" (cty st et) pv rv)) in
+      line fc "if (stn_pool_has(%s, %s, STN_POOL_STRIDE(%s), %s)) {" pv rv (cty st et) la;
+      let held = tmp fc et (dup_expr st et (Printf.sprintf "STN_POOL_ITEM(%s, %s, (%s).slot)" pv (cty st et) rv)) in
       let sv = construct fc t 1 [ held ] in
       line fc "  %s = %s;" res sv.c;
       line fc "} else {";
@@ -6833,9 +6861,9 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
       let pv = tmp fc (arg 0).a.ty (b 0) in
       let a = tmp fc (TArray pair) (Printf.sprintf "stn_array_new(%s, (%s)->len > 0 ? (int64_t)(%s)->len : 1)" (elem_ops st pair) pv pv) in
       let sl = fresh st "_s" in
-      line fc "for (uint32_t %s = 0; %s < (%s)->used; %s++) if ((%s)->gens[%s] & 1) {" sl sl pv sl pv sl;
-      line fc "  %s _v = ((%s*)(%s)->items)[%s];" (cty st et) (cty st et) pv sl;
-      line fc "  ((%s*)%s->data)[%s->len++] = (%s){ stn_pool_ref(%s, %s), %s };" (cty st pair) a a (cty st pair) pv sl (dup_expr st et "_v");
+      line fc "for (uint32_t %s = 0; %s < (%s)->used; %s++) if (STN_POOL_GEN(%s, %s) & 1) {" sl sl pv sl pv sl;
+      line fc "  %s _v = STN_POOL_ITEM(%s, %s, %s);" (cty st et) pv (cty st et) sl;
+      line fc "  ((%s*)%s->data)[%s->len++] = (%s){ stn_pool_ref(%s, %s, STN_POOL_STRIDE(%s)), %s };" (cty st pair) a a (cty st pair) pv sl (cty st et) (dup_expr st et "_v");
       line fc "}";
       { c = a; owned = true }
   | "remove@Map" ->

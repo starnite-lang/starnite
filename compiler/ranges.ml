@@ -1021,6 +1021,8 @@ and for_loop (r : run) (st : state) (node : tstmt) (p : tpat) (src : titer) ~mut
                       let kl, kh = krange k in
                       let h = set_num h s (imax va.lo kl, imin (sub_s vb.hi 1L) kh) in
                       let h = add_dif h s g (-1L) in
+                      (* a turn is run: the end was above the start *)
+                      let h = meet_num h g (add_s va.lo 1L, pinf) in
                       add_dif h low s 0L
                   | _ -> h in
                 (Env enter, head) in
