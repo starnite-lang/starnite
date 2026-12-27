@@ -114,11 +114,13 @@ first=$(nm 0)
 printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\n%s = "1.0"\n' "$first" > starnite.toml
 printf 'import %s\n\nfn main() ! io:\n    print(f"{%s.count()} packages")\n' "$first" "$first" > main.stn
 m "resolve and write the lock ($n packages)" "$starnite" tree > /dev/null
+# publishing built each package against its dependencies, which put them in the cache
+rm -rf "$out/cache"
 m "fetch into an empty cache" "$starnite" fetch
 m "fetch again (nothing to do)" "$starnite" fetch
 m "tree (reads the lock)" "$starnite" tree > /dev/null
 m "deps" "$starnite" deps > /dev/null
-m "verify (every tree hashed again)" "$starnite" verify 2> /dev/null
+m "verify (every tree hashed again)" "$starnite" verify --quiet
 m "check, all $n packages imported" "$starnite" check main.stn
 "$starnite" run --interp main.stn
 # what the package manager adds to a build that uses none of its packages

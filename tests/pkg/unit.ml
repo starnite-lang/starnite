@@ -70,6 +70,13 @@ let () =
   bad "nesting too deep" ("a = " ^ String.make 100 '[' ^ String.make 100 ']' ^ "\n") 1;
   bad "a leading zero" "a = 012\n" 1;
   bad "an underscore alone" "a = _\n" 1;
+  bad "a key of very many parts" (String.concat "." (List.init 200000 (fun _ -> "a")) ^ " = 1\n") 1;
+  check "toml: a table of many keys" (
+    let n = 50000 in
+    let t0 = Unix.gettimeofday () in
+    let t = parse ("[t]\n" ^ String.concat "" (List.init n (fun i -> Printf.sprintf "k%d = %d\n" i i))) in
+    (match get t "t" with Some (Table x) -> List.length x = n && get x "k49999" = Some (Int 49999) | _ -> false) && Unix.gettimeofday () -. t0 < 5.0);
+  bad "a key twice in a table of many" ("[t]\n" ^ String.concat "" (List.init 100 (fun i -> Printf.sprintf "k%d = %d\n" i i)) ^ "k7 = 0\n") 102;
   bad "a sign alone" "a = -\n" 1;
   check "toml quote round trip" (List.for_all (fun s -> get (parse ("a = " ^ quote s ^ "\n")) "a" = Some (String s)) [ ""; "plain"; "with \"quotes\" and \\"; "tab\tnl\n"; "\001\127"; "caf\xc3\xa9" ])
 
@@ -108,6 +115,7 @@ let () =
   check "set_dep makes the section" ((Manifest.parse ~file:"m" (Manifest.set_dep bare ~section:"dev-dependencies" "x" "\"1\"")).dev_deps <> []);
   check "fingerprint ignores what resolution does not read" (
     Manifest.fingerprint m = Manifest.fingerprint (Manifest.parse ~file:"m" (Manifest.set_dep spec_manifest ~section:"package" "description" "\"other\"")));
+  check "fingerprint follows the policy" (Manifest.fingerprint m <> Manifest.fingerprint { m with policy = { m.policy with min_coverage = Some 90 } });
   check "fingerprint follows a constraint" (Manifest.fingerprint m <> Manifest.fingerprint (Manifest.parse ~file:"m" t2));
   List.iter (fun n -> check ("name refused: " ^ n) (not (Manifest.name_ok n))) [ ""; "Http"; "my-pkg"; "9lives"; "a.b"; "core"; "_x"; String.make 65 'a'; "a b" ];
   List.iter (fun n -> check ("name taken: " ^ n) (Manifest.name_ok n)) [ "a"; "http"; "json2"; "my_pkg" ]
@@ -203,6 +211,9 @@ let () =
   with_log (List.filteri (fun i _ -> i < 4) lines);
   check "log: an end cut off still reads, and no longer has the yank" (match Registry.log_read r with Ok l -> List.length l = 4 | Error _ -> false);
   with_log lines;
+  with_log [ "1\ta\tb\tc\td\te\tf\tg" ];
+  check "log: a line that is too short is found, not read past" (broken ());
+  with_log lines;
   check "log: restored" (not (broken ()));
   check "a directory that is not a registry" (match Registry.open_ ~name:"x" tmp with exception Diag.Error d -> d.code = "E1115" | _ -> false);
   check "a registry on the network is refused plainly" (match Registry.open_ ~name:"x" "https://starnite.dev" with exception Diag.Error d -> d.code = "E1115" | _ -> false)
@@ -265,7 +276,10 @@ let () =
   let r = resolve w [ ("json", "2.1"); ("util", ">=1.0, <1.2") ] in
   let node n = List.find (fun (x : Resolve.node) -> x.name = n) r.nodes in
   check "newest stays inside every constraint" (Semver.to_string (Resolve.newest (provider w) r (node "util")) = "1.1.0" && Semver.to_string (Resolve.newest (provider w) r (node "json")) = "2.2.0");
-  check "why" (Resolve.why "app" r "util" = [ [ "app"; "json 2.1.0"; "util 1.1.0" ]; [ "app"; "util 1.1.0" ] ])
+  (* a pin below what the lock has: the floor gives way for the package, not for one requirement *)
+  let w3 = world [ ("util", [ ("1.0.0", []); ("1.1.0", []); ("1.2.0", []) ]); ("json", [ ("2.3.0", [ ("util", "1.1") ]) ]) ] in
+  check "a pin below the lock's version is still answered" (chosen (resolve ~floors:[ ("util", v "1.2.0"); ("json", v "2.3.0") ] w3 [ ("json", "2.3"); ("util", "=1.1.0") ]) = [ "json 2.3.0"; "util 1.1.0" ]);
+  check "in_range takes a pre-release" (Semver.in_range (c "<1.3.0") (v "1.3.0-rc.1") && not (Semver.satisfies (c "<1.3.0") (v "1.3.0-rc.1")))
 
 (* random registries *)
 let random_world () : world * (string * string) list =

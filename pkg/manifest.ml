@@ -189,7 +189,12 @@ let dep_line (d : dep) =
 
 let fingerprint (m : t) : string =
   let lines l = List.sort compare (List.map dep_line l) in
-  Sha256.string (String.concat "\n" (lines m.deps @ [ "--dev" ] @ lines m.dev_deps @ [ "--registries" ] @ List.sort compare (List.map (fun (k, v) -> k ^ " " ^ v) m.registries)))
+  let opt = function Some n -> string_of_int n | None -> "-" in
+  (* the bar and who is exempt from it: a lock made under another bar is checked again *)
+  let policy = Printf.sprintf "--policy %s %s %b %s" (opt m.policy.min_coverage) (opt m.policy.min_mutation) m.policy.effect_coverage
+      (String.concat " " (List.sort compare (List.filter_map (fun (d : dep) -> if d.policy_exempt then Some d.name else None) (m.deps @ m.dev_deps)))) in
+  Sha256.string (String.concat "\n" (lines m.deps @ [ "--dev" ] @ lines m.dev_deps @ [ "--registries" ] @ List.sort compare (List.map (fun (k, v) -> k ^ " " ^ v) m.registries)
+                                     @ (if m.policy = no_policy then [] else [ policy ])))
 
 (* ---------- editing (starnite add, starnite remove) ---------- *)
 

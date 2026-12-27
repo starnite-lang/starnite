@@ -66,6 +66,12 @@ jobs:
         # every closure and cell on the heap gives the same output (tests/stack.sh)
         if: matrix.cc == 'gcc-14'
         run: tests/stack.sh
+      - name: Packages
+        # the package commands on a registry made in a temporary directory, and the package
+        # library's own tests: resolution on random registries, damaged input, and the codecs
+        # against sha256sum, gzip and tar (tests/pkg.sh)
+        if: matrix.cc == 'gcc-14'
+        run: tests/pkg.sh
 
   portable:
     name: portable (byte-wise and big-endian)

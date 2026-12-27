@@ -34,6 +34,8 @@ starnite test tests/unit/prelude_test.stn  # test blocks, including rejection te
 starnite emit-c file.stn                   # the generated C
 ```
 
+A file at or under a directory with a `starnite.toml` is built with the packages its manifest names (section 3.8): `starnite new`, `add`, `update`, `tree`, `vendor`, `publish` and the rest are listed by `starnite help packages`, and [docs/packages.md](docs/packages.md) says what is there and what is not yet.
+
 Exit status follows section 11.5: 0 on success, 1 when an error reaches `main`, 2 on a trap. A debug build also exits with 3 when reference counts do not balance at exit.
 
 ## Layout
@@ -41,6 +43,7 @@ Exit status follows section 11.5: 0 on success, 1 when an error reaches `main`, 
 | Directory | Contents | Licence |
 |---|---|---|
 | `compiler/` | The bootstrap compiler: `lexer.ml`, `parser.ml` (pass 1), `loader.ml` (the imports of pass 2), `typecheck.ml` and `exhaust.ml` (passes 2 to 6), `interp.ml` (the reference interpreter), `cgen.ml` (passes 10, 13 and 16), `main.ml` (the `starnite` command) | GPL-3.0-or-later |
+| `pkg/` | The package manager's own code, which needs nothing of the compiler: versions, manifests, the lock file, archives, the registry's files, resolution (section 3.8); `compiler/pkg_build.ml` and `compiler/pkg_cmd.ml` tie it to builds and commands | GPL-3.0-or-later |
 | `runtime/` | The C runtime: heap block header, allocator, strings, arrays, closures, errors, traps | Apache-2.0 |
 | `stdlib/` | `prelude.stn`, the core prelude loaded before every module | Apache-2.0 |
 | `tests/` | The conformance corpus (`tests/run.sh`) | GPL-3.0-or-later |

@@ -214,7 +214,17 @@ let chosen_edges (c : cls) : (string * Semver.constr option * cls) list =
   | None, Some v -> List.map2 (fun (n, cc) e -> (n, Some cc, e)) v.deps v.edges
   | None, None -> []
 
-let resolve (p : provider) ~(root : Manifest.t) ~(floors : (string * Semver.t) list) : result =
+(* a conflict in a class that a lock holds up: the floor may be what is in the way *)
+exception Floor_in_the_way of string
+
+let rec resolve (p : provider) ~(root : Manifest.t) ~(floors : (string * Semver.t) list) : result =
+  (* A floor gives way for its whole package when the versions chosen cannot agree with it: a
+     manifest that now pins a package below what the lock has is still answered, as it would
+     be with no lock. Each retry takes one package's floors away, so there are few. *)
+  try resolve_once p ~root ~floors
+  with Floor_in_the_way name -> resolve p ~root ~floors:(List.filter (fun (n, _) -> n <> name) floors)
+
+and resolve_once (p : provider) ~(root : Manifest.t) ~(floors : (string * Semver.t) list) : result =
   let st = { p; floors = Hashtbl.create 16; pkgs = Hashtbl.create 64; todo = []; root_name = root.name } in
   List.iter (fun (n, v) -> Hashtbl.replace st.floors n (v :: (try Hashtbl.find st.floors n with Not_found -> []))) floors;
   let from () = root.name in
@@ -242,10 +252,12 @@ let resolve (p : provider) ~(root : Manifest.t) ~(floors : (string * Semver.t) l
   List.iter (fun c -> List.iter (fun (_, req, e) -> ask e req (fun () -> who c.pkg.pname c.sel_v)) (chosen_edges c)) reached;
   (* the version of a class must meet everything the build asks of the class *)
   List.iter (fun c ->
-      if c.pkg.plocal = None && not (List.for_all (fun (_, req, _) -> match req with Some r -> Semver.satisfies r c.sel_v | None -> true) c.asked) then
+      if c.pkg.plocal = None && not (List.for_all (fun (_, req, _) -> match req with Some r -> Semver.satisfies r c.sel_v | None -> true) c.asked) then begin
+        if Hashtbl.mem st.floors c.pkg.pname then raise (Floor_in_the_way c.pkg.pname);
         Diag.fail "E1102" "no version of %s meets every constraint on it" c.pkg.pname
           ~notes:(List.sort compare (List.rev_map (fun (_, req, by) -> Printf.sprintf "%s requires %s %s" by c.pkg.pname (show_constraint req)) c.asked))
-          ~help:"loosen one of these constraints, or move the package that imposes it to a version that agrees") reached;
+          ~help:"loosen one of these constraints, or move the package that imposes it to a version that agrees"
+      end) reached;
   let nodes = List.map (fun c ->
       let pk = c.pkg in
       let deps = List.sort_uniq compare (List.map (fun (n, _, e) -> (n, e.sel_v)) (chosen_edges c)) in
@@ -281,18 +293,3 @@ let newest_in (p : provider) (classes : (key, (Semver.constr option * requirer) 
 let class_table (r : result) = let t = Hashtbl.create 64 in List.iter (fun (k, cs) -> Hashtbl.replace t k cs) r.classes; t
 
 let newest (p : provider) (r : result) (n : node) : Semver.t = newest_in p (class_table r) n
-
-(* the ways from the root to a package, for `starnite tree --why`: each a list of names *)
-let why (root_name : string) (r : result) (target : string) : string list list =
-  let node n v = List.find_opt (fun x -> x.name = n && Semver.equal x.version v) r.nodes in
-  let label (x : node) = Printf.sprintf "%s %s" x.name (Semver.to_string x.version) in
-  let out = ref [] in
-  let rec go path (seen : string list) (n, v) =
-    match node n v with
-    | None -> ()
-    | Some x ->
-        let path = label x :: path in
-        if n = target then out := List.rev path :: !out
-        else if not (List.mem n seen) then List.iter (go path (n :: seen)) x.deps in
-  List.iter (go [ root_name ] []) r.direct;
-  List.rev !out

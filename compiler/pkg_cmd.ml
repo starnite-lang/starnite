@@ -21,7 +21,8 @@ let usage =
   deps                    what each dependency can do: pure, effects, trusted code
   fetch                   put the source of every locked package in the cache
   vendor                  copy dependency sources into vendor/
-  publish                 publish the package (--registry <name>, --dry-run)
+  publish                 publish the package (--registry <name>, --dry-run; --archive <file>
+                          takes an archive made elsewhere, whose tests run only with --run-tests)
   yank <version>          hide a published version from new resolutions (--undo)
   audit                   list locked versions with security advisories
   verify                  check every locked package against its checksum and the registry's log
@@ -34,12 +35,13 @@ options: --locked  fail if starnite.lock would change      --offline  use only t
 type opts = {
   mutable accept : bool; mutable dev : bool; mutable why : string option; mutable reg : string option; mutable path : string option;
   mutable git : string option; mutable rev : string option; mutable archive : string option; mutable dry : bool; mutable undo : bool;
+  mutable run_tests : bool;
 }
 
 let fail_usage fmt = Printf.ksprintf (fun m -> prerr_endline ("error: " ^ m); prerr_string usage; exit 2) fmt
 
 let parse_args (args : string list) : opts * string list =
-  let o = { accept = false; dev = false; why = None; reg = None; path = None; git = None; rev = None; archive = None; dry = false; undo = false } in
+  let o = { accept = false; dev = false; why = None; reg = None; path = None; git = None; rev = None; archive = None; dry = false; undo = false; run_tests = false } in
   let rec go acc = function
     | "--accept" :: r -> o.accept <- true; go acc r
     | "--dev" :: r -> o.dev <- true; go acc r
@@ -48,6 +50,7 @@ let parse_args (args : string list) : opts * string list =
     | "--quiet" :: r -> quiet := true; go acc r
     | "--dry-run" :: r -> o.dry <- true; go acc r
     | "--undo" :: r -> o.undo <- true; go acc r
+    | "--run-tests" :: r -> o.run_tests <- true; go acc r
     | "--why" :: x :: r -> o.why <- Some x; go acc r
     | "--registry" :: x :: r -> o.reg <- Some x; go acc r
     | "--path" :: x :: r -> o.path <- Some x; go acc r
@@ -103,12 +106,22 @@ let add (o : opts) (spec : string) =
   if not (Manifest.name_ok name) then Diag.fail "E1100" "'%s' is not a package name" name;
   if name = root.name then Diag.fail "E1100" "a package cannot depend on itself";
   let q = Toml.quote in
+  (* what the manifest already says of this dependency beyond where it comes from stays said:
+     adding a package again to move its version must not take its allow-list away *)
+  let kept =
+    match List.find_opt (fun (d : Manifest.dep) -> d.name = name) (root.deps @ root.dev_deps) with
+    | Some d ->
+        (match d.effects with Some es -> [ Printf.sprintf "effects = [%s]" (String.concat ", " (List.map q es)) ] | None -> [])
+        @ (if d.trusted_deny then [ "trusted = \"deny\"" ] else [])
+        @ (if d.policy_exempt then [ "policy = \"exempt\"" ] else [])
+    | None -> [] in
+  let table fields = "{ " ^ String.concat ", " (fields @ kept) ^ " }" in
   let entry =
     match o.path, o.git with
-    | Some p, None -> Printf.sprintf "{ path = %s }" (q p)
+    | Some p, None -> table [ "path = " ^ q p ]
     | None, Some u -> (
         match o.rev with
-        | Some r -> Printf.sprintf "{ git = %s, rev = %s }" (q u) (q r)
+        | Some r -> table [ "git = " ^ q u; "rev = " ^ q r ]
         | None -> Diag.fail "E1100" "a git dependency names its commit: --rev <commit>")
     | Some _, Some _ -> Diag.fail "E1100" "--path and --git are two sources; give one"
     | None, None ->
@@ -123,7 +136,8 @@ let add (o : opts) (spec : string) =
               match List.rev (List.filter (fun (i : Registry.info) -> (not (Registry.hidden i)) && i.version.pre = []) all) with
               | i :: _ -> Semver.to_string i.version
               | [] -> Diag.fail "E1103" "every version of '%s' is yanked or a pre-release; name one with %s@<version>" name name) in
-        if reg = "default" then q version else Printf.sprintf "{ version = %s, registry = %s }" (q version) (q reg) in
+        if reg = "default" && kept = [] then q version
+        else table ([ "version = " ^ q version ] @ (if reg = "default" then [] else [ "registry = " ^ q reg ])) in
   let section = if o.dev then "dev-dependencies" else "dependencies" in
   let other = if o.dev then "dependencies" else "dev-dependencies" in
   let text = Fsutil.read_file root.file in
@@ -177,13 +191,31 @@ let tree (o : opts) =
   match o.why with
   | Some target ->
       if not (List.exists (fun (e : Lockfile.entry) -> e.name = target) lock.packages) then Diag.fail "E1103" "%s is not a package of this build" target;
-      let out = ref [] in
-      let rec go path seen (e : Lockfile.entry) =
-        let path = entry_text e :: path in
-        if e.name = target then out := List.rev path :: !out
-        else if not (List.mem e.name seen) then List.iter (fun (n, v) -> Option.iter (go path (e.name :: seen)) (find n v)) e.deps in
-      List.iter (fun (_, e) -> go [ root.name ] [] e) direct;
-      List.iter (fun chain -> print_endline (String.concat " -> " chain)) (List.sort_uniq compare !out)
+      (* One line for each package that requires it: the shortest way from the root to that
+         package, then the package asked about. Every way there is would be a list as long as
+         the graph is tangled. *)
+      let way : (string, string list) Hashtbl.t = Hashtbl.create 64 in
+      let queue = Queue.create () in
+      List.iter (fun (_, (e : Lockfile.entry)) ->
+          if not (Hashtbl.mem way (entry_text e)) then begin Hashtbl.replace way (entry_text e) [ entry_text e; root.name ]; Queue.add e queue end) direct;
+      while not (Queue.is_empty queue) do
+        let e = Queue.pop queue in
+        let here = Hashtbl.find way (entry_text e) in
+        List.iter (fun (n, v) ->
+            match find n v with
+            | Some d when not (Hashtbl.mem way (entry_text d)) -> Hashtbl.replace way (entry_text d) (entry_text d :: here); Queue.add d queue
+            | _ -> ()) e.deps
+      done;
+      let lines = ref [] in
+      List.iter (fun (_, (e : Lockfile.entry)) -> if e.name = target then lines := [ root.name; entry_text e ] :: !lines) direct;
+      List.iter (fun (e : Lockfile.entry) ->
+          match Hashtbl.find_opt way (entry_text e) with
+          | Some here when e.name <> target ->
+              List.iter (fun (n, v) -> match find n v with
+                  | Some d when d.name = target -> lines := List.rev (entry_text d :: here) :: !lines
+                  | _ -> ()) e.deps
+          | _ -> ()) lock.packages;
+      List.iter (fun chain -> print_endline (String.concat " -> " chain)) (List.sort_uniq compare !lines)
   | None ->
       Printf.printf "%s %s\n" root.name (Semver.to_string root.version);
       let shown = Hashtbl.create 16 in
@@ -224,6 +256,7 @@ let fetch () =
   let root = root_manifest () in
   let lock = ensure_lock root in
   let ws = workspace root lock in
+  locate_all ws;
   Printf.printf "%d package%s in place\n" (Hashtbl.length ws.pkgs) (if Hashtbl.length ws.pkgs = 1 then "" else "s")
 
 let copy_tree src dst =
@@ -266,11 +299,18 @@ let valid_utf8 (s : string) : bool =
     else
       let c = Char.code (String.unsafe_get s i) in
       let cont k = i + k < n && Char.code s.[i + k] land 0xC0 = 0x80 in
+      (* the second byte is held to the range that leaves out overlong forms, the surrogates and
+         what lies past U+10FFFF *)
+      let second lo hi = i + 1 < n && (let d = Char.code s.[i + 1] in d >= lo && d <= hi) in
       if c = 0 then false
       else if c < 0x80 then go (i + 1)
       else if c >= 0xC2 && c <= 0xDF && cont 1 then go (i + 2)
-      else if c >= 0xE0 && c <= 0xEF && cont 1 && cont 2 then go (i + 3)
-      else if c >= 0xF0 && c <= 0xF4 && cont 1 && cont 2 && cont 3 then go (i + 4)
+      else if c = 0xE0 && second 0xA0 0xBF && cont 2 then go (i + 3)
+      else if c = 0xED && second 0x80 0x9F && cont 2 then go (i + 3)
+      else if ((c >= 0xE1 && c <= 0xEC) || c = 0xEE || c = 0xEF) && cont 1 && cont 2 then go (i + 3)
+      else if c = 0xF0 && second 0x90 0xBF && cont 2 && cont 3 then go (i + 4)
+      else if c = 0xF4 && second 0x80 0x8F && cont 2 && cont 3 then go (i + 4)
+      else if c >= 0xF1 && c <= 0xF3 && cont 1 && cont 2 && cont 3 then go (i + 4)
       else false in
   go 0
 
@@ -319,7 +359,7 @@ type review = { status : string; score : int; reasons : string list; widened : s
 (* Automated review, stage 1 (section 3.8.7): deterministic checks and plain anomaly scores
    against the package's own history, and the fixed table that turns them into a status. No
    model is asked anything. *)
-let review (r : Registry.t) ~(name : string) ~(entries : Tar.entry list) ~(caps : Caps.t) ~(deps : string list) ~(prev : Registry.info option) : review =
+let review (r : Registry.t) ~(name : string) ~(entries : Tar.entry list) ~(caps : Caps.t) ~(deps : string list) ~(first : bool) ~(prev : Registry.info option) : review =
   let score = ref 0 and reasons = ref [] in
   let add n why = score := !score + n; reasons := why :: !reasons in
   let size = List.fold_left (fun a (e : Tar.entry) -> a + String.length e.data) 0 entries in
@@ -332,9 +372,11 @@ let review (r : Registry.t) ~(name : string) ~(entries : Tar.entry list) ~(caps 
   let widened =
     match prev with
     | None ->
-        if List.exists (fun other -> edit_distance_le1 name other) (Registry.names r) then
+        if first && List.exists (fun other -> edit_distance_le1 name other) (Registry.names r) then
           add 60 (Printf.sprintf "the name is one edit away from %s" (String.concat ", " (List.filter (edit_distance_le1 name) (Registry.names r))));
-        []
+        (* every earlier version is in quarantine: there is nothing cleared to compare with, and
+           what this one can do is new *)
+        if first then [] else Caps.widenings ~old:Caps.empty caps
     | Some p ->
         let before = Registry.caps r name p.version in
         (match Fsutil.read_file (Registry.archive_path r name p.version) with
@@ -363,7 +405,7 @@ let has_tests (entries : Tar.entry list) : string list =
 
 (* The registry's side of `starnite publish`: everything is worked out again from the archive,
    and nothing the uploader says is taken on trust. *)
-let accept_upload (r : Registry.t) ~(gz : string) ~(claimed : Caps.t option) : Registry.info * review =
+let accept_upload ?(run_tests = true) (r : Registry.t) ~(gz : string) ~(claimed : Caps.t option) : Registry.info * review =
   let tar = match Gzip.decompress ~max_size:(2 * Store.max_total) gz with Ok t -> t | Error m -> Diag.fail "E1109" "the archive cannot be read: %s" m in
   let entries = match Tar.unpack ~max_size:Store.max_total ~max_entries:Store.max_files tar with Ok e -> e | Error m -> Diag.fail "E1109" "the archive cannot be read: %s" m in
   if not (Tar.is_canonical tar) then
@@ -419,14 +461,19 @@ let accept_upload (r : Registry.t) ~(gz : string) ~(claimed : Caps.t option) : R
            Diag.fail "E1108" "the capability summary sent with %s is not the one its source gives" what
              ~notes:(List.map (fun l -> "the source: " ^ l) (Caps.widenings ~old:c caps) @ List.map (fun l -> "the upload: " ^ l) (Caps.widenings ~old:caps c))
        | _ -> ());
-      let api = api_of prog imported name in
+      let api = api_of ~dir:(Fsutil.canonical work) prog imported name in
       (* tests run on the registry's side, each file a program of its own (section 3.8.5) *)
       let tests = has_tests entries in
       if (not (Caps.is_pure caps)) && tests = [] then
         Diag.fail "E1114" "%s performs %s and has no tests" what (String.concat ", " (List.sort_uniq compare (List.concat_map snd caps.Caps.fns)))
           ~help:"a package with an effect is published with tests that reach it";
       Unix.putenv "STARNITE_REGISTRY" r.root;
-      List.iter (fun t ->
+      (* A test is a program, and a program can read and write files. Until tests can be run with
+         recording I/O handlers (section 3.8.4, with milestone 4) there is no sandbox to run a
+         stranger's tests in: the tests of an archive made elsewhere are run only when asked. *)
+      if tests <> [] && not run_tests then
+        note "note: the tests of %s were not run: an archive made elsewhere is run only with --run-tests, since there is no sandbox yet" what;
+      if run_tests then List.iter (fun t ->
           let status, out = Fsutil.capture ~cwd:work [ Sys.executable_name; "test"; t ] in
           if status <> 0 then
             Diag.fail "E1108" "the tests of %s fail in %s" what t
@@ -444,13 +491,15 @@ let accept_upload (r : Registry.t) ~(gz : string) ~(claimed : Caps.t option) : R
                    ~help:(Printf.sprintf "publish it as %s" (Semver.to_string (Semver.next_breaking version)))
            | None -> ())
        | None -> ());
-      let below = match List.rev (List.filter (fun (i : Registry.info) -> Semver.compare i.version version < 0) existing) with p :: _ -> Some p | [] -> None in
+      (* what the review compares with: the last version below this one that is not held in
+         quarantine, so that sending a refused upload again as the next version changes nothing *)
+      let below = match List.rev (List.filter (fun (i : Registry.info) -> Semver.compare i.version version < 0 && not (List.mem "quarantined" i.flags)) existing) with p :: _ -> Some p | [] -> None in
       let deps = List.map (fun (d : Manifest.dep) -> (d.name, Option.get d.req)) m0.deps in
-      let rv = review r ~name ~entries ~caps ~deps:(List.map fst deps) ~prev:(if existing = [] then None else below) in
+      let rv = review r ~name ~entries ~caps ~deps:(List.map fst deps) ~first:(existing = []) ~prev:below in
       let flags = match rv.status with "published" -> [] | s -> [ s ] in
       let info = { Registry.version; checksum; size = String.length gz; flags; deps = Lazy.from_val deps } in
       let meta =
-        [ ("review", rv.status); ("score", string_of_int rv.score); ("tests", string_of_int (List.length tests)) ]
+        [ ("review", rv.status); ("score", string_of_int rv.score); ("tests", string_of_int (List.length tests)); ("tests-run", string_of_bool (run_tests && tests <> [])) ]
         @ List.map (fun x -> ("reason", x)) rv.reasons @ List.map (fun x -> ("widened", x)) rv.widened in
       Registry.add r ~name ~info ~archive:gz ~caps ~api ~meta ~who:(who ()) ~date:(today ());
       (info, rv))
@@ -491,7 +540,7 @@ let publish (o : opts) =
         end;
         (gz, None, reg_of (Some root), what) in
   ignore claimed;
-  let info, rv = accept_upload r ~gz ~claimed:None in
+  let info, rv = accept_upload ~run_tests:(o.archive = None || o.run_tests) r ~gz ~claimed:None in
   ignore label;
   (match rv.status with
    | "published" -> Printf.printf "published %s to the registry '%s'\n" (Semver.to_string info.version) r.name
@@ -528,7 +577,7 @@ let audit () =
       | Manifest.Registry reg ->
           let advs = match Hashtbl.find_opt by_registry reg with Some a -> a | None -> let a = Registry.advisories (registry root reg) in Hashtbl.replace by_registry reg a; a in
           List.iter (fun (a : Registry.advisory) ->
-              if a.apkg = e.name && Semver.satisfies a.arange e.version then begin
+              if a.apkg = e.name && Semver.in_range a.arange e.version then begin
                 incr found;
                 Printf.printf "%s  %s  %s\n  affects %s\n" (entry_text e) a.aid a.asummary (String.trim a.arange.text)
               end) advs
@@ -617,4 +666,5 @@ let main (cmd : string) (args : string list) : int =
       Printf.eprintf "error[%s]: %s\n  --> %s:%d:%d\n" code msg l.file l.line l.col; 1
   | Syntax.Unsupported (msg, _) -> Printf.eprintf "error: not supported yet: %s\n" msg; 1
   | Sys_error m -> Printf.eprintf "error: %s\n" m; 1
+  | Stack_overflow -> prerr_endline "error[E1100]: a file is nested too deeply to be read"; 1
   | Unix.Unix_error (e, f, a) -> Printf.eprintf "error: %s: %s %s\n" (Unix.error_message e) f a; 1

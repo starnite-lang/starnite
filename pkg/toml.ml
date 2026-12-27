@@ -27,11 +27,28 @@ type node =
   | Tbl of tbl
   | Tbls of tbl list ref   (* an array of tables, the last one first *)
 
-and tbl = { mutable items : (string * node * int) list; mutable defined : bool; mutable inline : bool }
+(* [index] is made once a table has many keys, so that a table of thousands is not searched from
+   its start for each of them *)
+and tbl = { mutable items : (string * node * int) list; mutable count : int; mutable index : (string, node) Hashtbl.t option; mutable defined : bool; mutable inline : bool }
 
-let new_tbl () = { items = []; defined = false; inline = false }
+let new_tbl () = { items = []; count = 0; index = None; defined = false; inline = false }
 
-let find (t : tbl) k = let rec go = function [] -> None | (k', n, _) :: r -> if String.equal k k' then Some n else go r in go t.items
+let find (t : tbl) k =
+  match t.index with
+  | Some h -> Hashtbl.find_opt h k
+  | None -> let rec go = function [] -> None | (k', n, _) :: r -> if String.equal k k' then Some n else go r in go t.items
+
+let add (t : tbl) k (n : node) line =
+  t.items <- (k, n, line) :: t.items;
+  t.count <- t.count + 1;
+  match t.index with
+  | Some h -> Hashtbl.replace h k n
+  | None ->
+      if t.count > 32 then begin
+        let h = Hashtbl.create 128 in
+        List.iter (fun (k, n, _) -> Hashtbl.replace h k n) t.items;
+        t.index <- Some h
+      end
 
 let rec freeze_tbl (t : tbl) : table = List.rev_map (fun (k, n, l) -> (k, freeze n, l)) t.items
 
@@ -72,6 +89,8 @@ let end_of_line st =
   if at_end st then ()
   else if peek st = '\n' then begin st.i <- st.i + 1; st.line <- st.line + 1 end
   else fail st.line "unexpected '%c' after a value" (peek st)
+
+let max_depth = 64
 
 let is_bare c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' || c = '-'
 
@@ -158,14 +177,13 @@ let key_part st =
 
 (* a.b.c, with blanks allowed around the dots *)
 let key st =
-  let rec go acc =
+  let rec go acc n =
+    if n > max_depth then fail st.line "a key has too many parts";
     blanks st;
     let k = key_part st in
     blanks st;
-    if peek st = '.' then begin st.i <- st.i + 1; go (k :: acc) end else List.rev (k :: acc) in
-  go []
-
-let max_depth = 64
+    if peek st = '.' then begin st.i <- st.i + 1; go (k :: acc) (n + 1) end else List.rev (k :: acc) in
+  go [] 0
 
 let rec value st depth : value =
   if depth > max_depth then fail st.line "values are nested too deeply";
@@ -232,12 +250,12 @@ and set (t : tbl) (k : string list) (n : node) line =
   | [] -> ()
   | [ last ] ->
       if find t last <> None then fail line "the key '%s' is given twice" last;
-      t.items <- (last, n, line) :: t.items
+      add t last n line
   | part :: rest -> (
       match find t part with
       | None ->
           let sub = new_tbl () in
-          t.items <- (part, Tbl sub, line) :: t.items;
+          add t part (Tbl sub) line;
           set sub rest n line
       | Some (Tbl sub) when not sub.inline -> set sub rest n line
       | Some _ -> fail line "'%s' is already a value, and cannot hold the key '%s'" part (String.concat "." rest))
@@ -250,7 +268,7 @@ let rec descend (t : tbl) (k : string list) line : tbl =
       match find t part with
       | None ->
           let sub = new_tbl () in
-          t.items <- (part, Tbl sub, line) :: t.items;
+          add t part (Tbl sub) line;
           descend sub rest line
       | Some (Tbl sub) when not sub.inline -> descend sub rest line
       | Some (Tbls ts) -> (match !ts with last :: _ -> descend last rest line | [] -> fail line "'%s' is empty" part)
@@ -284,7 +302,7 @@ let parse (s : string) : table =
           let fresh = new_tbl () in
           fresh.defined <- true;
           (match find parent last with
-           | None -> parent.items <- (last, Tbls (ref [ fresh ]), line) :: parent.items
+           | None -> add parent last (Tbls (ref [ fresh ])) line
            | Some (Tbls ts) -> ts := fresh :: !ts
            | Some _ -> fail line "'%s' is already a value, and cannot be an array of tables" last);
           cur := fresh
@@ -293,7 +311,7 @@ let parse (s : string) : table =
           | None ->
               let fresh = new_tbl () in
               fresh.defined <- true;
-              parent.items <- (last, Tbl fresh, line) :: parent.items;
+              add parent last (Tbl fresh) line;
               cur := fresh
           | Some (Tbl t) when (not t.defined) && not t.inline -> t.defined <- true; cur := t
           | Some (Tbl _) -> fail line "the table [%s] is given twice" (String.concat "." k)
@@ -306,7 +324,7 @@ let parse (s : string) : table =
         st.i <- st.i + 1;
         blanks st;
         let v = value st 0 in
-        let n = match v with Table items -> let t = new_tbl () in t.items <- List.rev_map (fun (k, v, l) -> (k, Leaf v, l)) items; t.inline <- true; t.defined <- true; Tbl t | v -> Leaf v in
+        let n = match v with Table items -> let t = new_tbl () in List.iter (fun (k, v, l) -> add t k (Leaf v) l) items; t.inline <- true; t.defined <- true; Tbl t | v -> Leaf v in
         set !cur k n line;
         end_of_line st
       end

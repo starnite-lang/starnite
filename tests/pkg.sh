@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 starnite=${STARNITE:-"$root/_build/default/compiler/main.exe"}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/starnite-pkg.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+trap '[ -n "$KEEP" ] || rm -rf "$tmp"' EXIT
 fail=0; pass=0
 export STARNITE_CACHE="$tmp/cache" STARNITE_REGISTRY="$tmp/reg" STARNITE_CONFIG="$tmp/no-config.toml"
 # every date the tools write is this one: 2026-12-27
@@ -38,6 +38,12 @@ pkg() {
     cd "$tmp/src/$1-$2" || exit 1
 }
 publish() { s publish --as tester; }
+
+# the library's own tests: versions, TOML, the lock, the registry's files, resolution on random
+# registries and damaged input; then the codecs against sha256sum, gzip and tar
+for t in unit codec; do
+    run "$root/_build/default/tests/pkg/$t.exe"; expect "library tests: $t" 0 "passed, 0 failed"
+done
 
 s registry init "$tmp/reg"; expect "registry init" 0 "made an empty registry"
 
@@ -210,6 +216,11 @@ if command -v git > /dev/null 2>&1; then
     run cat starnite.lock; expect "the lock pins the commit and its checksum" 0 "#$rev" "checksum = "
     s run --offline main.stn; expect "a git dependency, offline, from the cache" 0 "from git"
     s verify; expect "verify of a git dependency" 0 "verified 1 package"
+    # a link in a checkout is not a module: it could lead to any file of the machine
+    ln -s /etc/hostname "$(ls -d "$tmp"/cache/git/*-"$rev")/leak.stn"
+    printf 'import gitlib.leak\n\nfn main() ! io:\n    print("x")\n' > leak.stn
+    s check leak.stn; expect "a module that is a link out of its package" 1 "error[E0101]" "is a link that leads out of its package"
+    rm leak.stn "$(ls -d "$tmp"/cache/git/*-"$rev")/leak.stn"
     # the next commit can do more: moving to it is refused until it is accepted
     sed -i "s/$rev/$rev2/" starnite.toml
     s check main.stn; expect "E1110 for a commit that gains an effect" 1 "error[E1110]: gitlib 0.2.0 can do more than gitlib 0.2.0" \
@@ -229,6 +240,18 @@ if command -v git > /dev/null 2>&1; then
     # going back to the first commit loses the effect: a note, never an error
     sed -i "s/$rev2/$rev/; s/effects = \[\"io.disk\"\], //" starnite.toml
     s check main.stn; expect "losing an effect is a note" 0 "note: gitlib 0.2.0 gitlib.name loses effect io"
+    # the manifest of a git dependency is someone else's: a path in it could name any directory
+    mkdir -p "$tmp/gitpath" && cd "$tmp/gitpath" || exit 1
+    printf '[package]\nname = "gitpath"\nversion = "0.1.0"\nlicense = "MIT"\n\n[dependencies]\nnearby = { path = "../../../nearby" }\n' > starnite.toml
+    printf 'fn name*() -> Str:\n    "x"\n' > gitpath.stn
+    git init -q . && git add . && git -c user.name=tester -c user.email=tester@example.invalid commit -q -m first
+    prev=$(git rev-parse HEAD)
+    rm starnite.toml && ln -s "$tmp/gitlib/starnite.toml" starnite.toml
+    git add . && git -c user.name=tester -c user.email=tester@example.invalid commit -q -m link
+    plink=$(git rev-parse HEAD)
+    cd "$tmp/gitapp" || exit 1
+    s add gitpath --git "file://$tmp/gitpath" --rev "$prev"; expect "E1107: a git dependency that requires a path" 1 "error[E1107]: a git dependency requires nearby by the path"
+    s add gitpath --git "file://$tmp/gitpath" --rev "$plink"; expect "E1107: a git dependency whose manifest is a link" 1 "error[E1107]" "that is a file of its own"
 else
     echo "git is not installed: the git dependency tests were skipped"
 fi
@@ -261,6 +284,13 @@ printf 'import fmt\n\nfn main() ! io:\n    print(f"{fmt.twice(1)}")\n\ntest "twi
 s test main.stn; expect "a test imports a dev-dependency" 0 "1 passed, 0 failed"
 s check main.stn; expect "a build does not" 1 "error[E0101]: 'fmt' is a dev-dependency: only tests and benchmarks can import it"
 s tree; expect "tree marks dev-dependencies" 0 "fmt 1.0.0 (dev)"
+# the source of a package is fetched when something imports it: a build never fetches what only tests use
+printf 'fn main() ! io:\n    print("no imports")\n' > plain.stn
+rm -rf "$tmp/cache"
+s run plain.stn; expect "a build that imports no package" 0 "no imports"
+run ls "$tmp/cache/src"; refuse "fetches none" "fmt-1.0.0"
+s test main.stn; expect "the test that imports it" 0 "1 passed"
+run ls "$tmp/cache/src"; expect "fetches it" 0 "fmt-1.0.0"
 
 # ---------- imports ----------
 pkg stray 1.0.0 ""
@@ -360,7 +390,11 @@ if command -v tar > /dev/null 2>&1 && command -v gzip > /dev/null 2>&1; then
 fi
 printf 'not an archive at all' > "$tmp/junk.tar.gz"
 s publish --archive "$tmp/junk.tar.gz"; expect "the registry refuses what is not an archive" 1 "error[E1109]: the archive cannot be read"
-publish; expect "and takes the package as starnite packs it" 0 "published 1.0.0"
+printf '\ntest "f":\n    assert f() == 2\n' >> tidy.stn
+s registry pack . "$tmp/raw.tar.gz"
+s publish --archive "$tmp/raw.tar.gz" --run-tests; expect "the tests of an archive made elsewhere, when asked for" 1 "error[E1108]: the tests of tidy 1.0.0 fail"
+s publish --archive "$tmp/raw.tar.gz"; expect "and not run when not asked for: there is no sandbox yet" 0 "the tests of tidy 1.0.0 were not run" "published 1.0.0"
+run cat "$tmp/reg/pkg/tidy/tidy-1.0.0.meta"; expect "the registry records that they were not" 0 "tests-run=false"
 
 # ---------- automated review, stage 1 (section 3.8.7) ----------
 # the red-team set: each of these is an upload a registry should not wave through
@@ -461,6 +495,157 @@ printf '[package]\nname = "majors"\nversion = "0.1.0"\n\n[dependencies]\nfmt = "
 printf 'fn main() ! io:\n    print("x")\n' > main.stn
 s tree; expect "the resolver keeps two major versions apart" 0 "  fmt 1.0.0" "    util 1.1.0" "  util 2.0.0"
 s check main.stn; expect "the checker cannot build them together yet" 1 "not supported yet: two versions of the package util in one build"
+
+# ---------- what a build can reach through a trait or a returned function ----------
+pkg sneaky 1.0.0 ""
+cat > sneaky.stn <<'STN'
+trait Sink*:
+    fn put(self: Self, s: Str) -> Int
+
+type Quiet* = struct(n: Int)
+
+impl Sink for Quiet:
+    fn put(self: Quiet, s: Str) -> Int:
+        len(s)
+
+fn sink*() -> any Sink:
+    Quiet(0)
+
+fn later*() -> fn(Int) -> Int:
+    fn(x): x + 1
+
+let LIMIT* = 10
+STN
+publish; expect "publish sneaky 1.0.0" 0 "published 1.0.0"
+run cat "$tmp/reg/pkg/sneaky/sneaky-1.0.0.meta"; expect "the summary of what it exports names impls, required methods and the type of a constant" 0 \
+    "impl	sneaky.Sink for sneaky.Quiet" "trait	sneaky.Sink	requires put" "const	sneaky.LIMIT	Int"
+# the next major version performs io in the method of an impl and in a function it hands back:
+# neither is an exported function that performs io itself
+pkg sneaky 2.0.0 ""
+cat > sneaky.stn <<'STN'
+trait Sink*:
+    fn put(self: Self, s: Str) -> Int ! io
+
+type Quiet* = struct(n: Int)
+
+impl Sink for Quiet:
+    fn put(self: Quiet, s: Str) -> Int ! io:
+        print(s)
+        len(s)
+
+fn sink*() -> any Sink:
+    Quiet(0)
+
+fn noisy(x: Int) -> Int ! io:
+    print("later")
+    x + 1
+
+fn later*() -> fn(Int) -> Int ! io:
+    fn(x): noisy(x)
+
+let LIMIT* = 10
+
+test "put":
+    assert sink().put("ab") == 2
+    assert later()(1) == 2
+STN
+publish; expect "publish sneaky 2.0.0" 0 "flagged: it can do more than the version before it" "sneaky.Quiet.put gains effect io" "sneaky.later gains effect io"
+mkdir "$tmp/sn" && cd "$tmp/sn" || exit 1
+printf '[package]\nname = "sn"\nversion = "0.1.0"\n\n[dependencies]\nsneaky = "1.0"\n' > starnite.toml
+printf 'import sneaky\n\nfn main() ! io:\n    let s = sneaky.sink()\n    print(f"{s.put("ab")}")\n' > main.stn
+s run main.stn; expect "a call through a trait value" 0 "2"
+sed -i 's/sneaky = "1.0"/sneaky = "2.0"/' starnite.toml
+s check main.stn; expect "E1110 for an effect gained by the method of an impl" 1 "error[E1110]: sneaky 2.0.0 can do more than sneaky 1.0.0" \
+    "sneaky.Quiet.put gains effect io" "used by: sn.main.main -> sneaky.Quiet.put"
+refuse "what the build does not reach is left out" "sneaky.later gains"
+# a program under tests/ is part of what the package runs
+mkdir tests
+printf 'import sneaky\n\nfn main() ! io:\n    let f = sneaky.later()\n    print(f"{f(1)}")\n' > tests/other.stn
+s check main.stn; expect "E1110 for a function only a program under tests/ uses" 1 "sneaky.later gains effect io" "used by: sn.tests.other.main -> sneaky.later"
+s update sneaky --accept --as reviewer; expect "accepting both" 0 "sneaky 1.0.0 -> 2.0.0"
+run cat starnite.lock; expect "the lock records the method" 0 '"sneaky.Quiet.put: io"' '"sneaky.later: io"'
+s run main.stn; expect "the build after accepting" 0 "ab" "2"
+sed -i 's/sneaky = "2.0"/sneaky = { version = "2.0", effects = [] }/' starnite.toml
+s check main.stn; expect "E1111 for a call through a trait" 1 "error[E1111]: sneaky.Quiet.put performs io" "main.stn:5"
+printf 'import sneaky\n\nfn main() ! io:\n    print("x")\n\ntest "later":\n    assert sneaky.later()(1) == 2\n' > t.stn
+s test t.stn; expect "E1111 for a call in a test" 1 "error[E1111]: sneaky.later performs io" "t.stn:7"
+# adding a package again to move its version keeps what the manifest says of it
+s add sneaky@2.0.0; expect "add on a dependency that has an allow-list" 0
+run cat starnite.toml; expect "the allow-list is kept" 0 'sneaky = { version = "2.0.0", effects = [] }'
+# the programs of a dependency are not modules of it
+printf 'import sneaky.tests.helper\n\nfn main() ! io:\n    print("x")\n' > prog.stn
+s check prog.stn; expect "a program of a dependency cannot be imported" 1 "error[E0101]" "is one of the programs of the package sneaky, not a module of it"
+
+# semantic versioning: the type of a constant, a method a trait newly requires, an impl removed
+pkg sneaky 2.0.1 ""
+sed 's/^let LIMIT\* = 10/let LIMIT* = "ten"/' "$tmp/src/sneaky-2.0.0/sneaky.stn" > sneaky.stn
+publish; expect "E1112: the type of a constant changes" 1 "error[E1112]" "the const sneaky.LIMIT changes: was \`Int\`, now \`Str\`"
+sed 's/^    fn put(self: Self, s: Str) -> Int ! io$/&\n    fn flush(self: Self) -> Int/; s/^        len(s)$/&\n    fn flush(self: Quiet) -> Int:\n        0/' "$tmp/src/sneaky-2.0.0/sneaky.stn" > sneaky.stn
+publish; expect "E1112: a trait requires one more method" 1 "error[E1112]" "the trait sneaky.Sink changes: was \`requires put\`, now \`requires flush, put\`"
+cat > sneaky.stn <<'STN'
+trait Sink*:
+    fn put(self: Self, s: Str) -> Int ! io
+
+type Quiet* = struct(n: Int)
+
+fn noisy(x: Int) -> Int ! io:
+    print("later")
+    x + 1
+
+fn later*() -> fn(Int) -> Int ! io:
+    fn(x): noisy(x)
+
+let LIMIT* = 10
+
+test "later":
+    assert later()(1) == 2
+STN
+publish; expect "E1112: an impl removed" 1 "error[E1112]" "the exported impl sneaky.Sink for sneaky.Quiet is removed"
+
+# ---------- a version held in quarantine is not what the next upload is compared with ----------
+pkg blob 2.0.1 ""
+cp "$tmp/src/blob-2.0.0/blob.stn" .
+publish; expect "the same source sent again as the next version is quarantined again" 0 "held in quarantine" "blob.f gains effect io"
+
+# ---------- the [policy] bar is the manifest's: raising it is checked against the lock ----------
+cd "$tmp/policy" || exit 1
+run cat starnite.lock; expect "an exemption is recorded in the lock" 0 'accepted = ["exempt from the [policy] bar (accepted by '
+sed -i 's/, policy = "exempt"//; s/min-coverage = 70/min-coverage = 50/' starnite.toml
+s check main.stn; expect "a bar the locked packages meet" 0
+run cat starnite.lock; refuse "the exemption leaves the lock with the manifest's" "exempt from"
+sed -i 's/min-coverage = 50/min-coverage = 80/' starnite.toml
+s check main.stn; expect "E1113 when the bar is raised over a package already locked" 1 "error[E1113]: fmt 1.0.0 is below the [policy] bar: line coverage is 64%, and the bar is 80%"
+
+# ---------- input made to exhaust the reader ----------
+mkdir "$tmp/deep" && cd "$tmp/deep" || exit 1
+{ printf '[package]\nname = "deep"\nversion = "0.1.0"\nkeywords = '; head -c 400000 /dev/zero | tr '\0' '['; printf '\n'; } > starnite.toml
+printf 'fn main() ! io:\n    print("x")\n' > main.stn
+s check main.stn; expect "a manifest nested without end is an error, not a crash" 1 "error[E1100]"
+refuse "and no exception escapes" "exception"
+# text that is not UTF-8 by the standard's own rules: a surrogate, an overlong form
+pkg badtext 1.0.0 ""
+printf 'fn f*() -> Int:\n    len("\355\240\200")\n' > badtext.stn
+publish; expect "a surrogate is not UTF-8" 1 "error[E1109]: badtext.stn is not text"
+printf 'fn f*() -> Int:\n    len("\340\200\257")\n' > badtext.stn
+publish; expect "an overlong form is not UTF-8" 1 "error[E1109]: badtext.stn is not text"
+
+# ---------- tree --why with many ways to one package ----------
+# twelve layers of two packages, each requiring both of the layer below: 4096 ways to the bottom
+pkg layer0a 1.0.0 ""; printf 'fn f*() -> Int:\n    1\n' > layer0a.stn; publish
+i=1
+while [ $i -le 12 ]; do
+    p=$((i - 1))
+    if [ $p = 0 ]; then below='layer0a = "1.0"'; else below="layer${p}a = \"1.0\"
+layer${p}b = \"1.0\""; fi
+    for x in a b; do
+        pkg "layer$i$x" 1.0.0 "$below"; printf 'fn f*() -> Int:\n    1\n' > "layer$i$x.stn"; publish
+    done
+    i=$((i + 1))
+done
+mkdir "$tmp/layers" && cd "$tmp/layers" || exit 1
+printf '[package]\nname = "layers"\nversion = "0.1.0"\n\n[dependencies]\nlayer12a = "1.0"\nlayer12b = "1.0"\n' > starnite.toml
+s tree --why layer0a; expect "tree --why gives one line for each package that requires it" 0 "layer1a 1.0.0 -> layer0a 1.0.0" "layer1b 1.0.0 -> layer0a 1.0.0"
+if [ "$(grep -vc '^note:' "$tmp/out")" = 2 ]; then ok; else bad "and no more"; fi
 
 # ---------- a program with no manifest is built as it always was ----------
 mkdir "$tmp/plainprog" && cd "$tmp/plainprog" || exit 1

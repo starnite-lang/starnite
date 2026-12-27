@@ -142,6 +142,10 @@ let satisfies (c : constr) (v : t) : bool =
       || List.exists (fun p -> match p with
           | Ge x | Gt x | Lt x | Le x | Eq x -> x.pre <> [] && x.major = v.major && x.minor = v.minor && x.patch = v.patch) c.parts)
 
+(* Is the version between the bounds, whatever it is? An advisory that covers everything below
+   1.3.0 covers 1.3.0-rc.1 too, which no dependency would be given unasked. *)
+let in_range (c : constr) (v : t) : bool = List.for_all (holds v) c.parts
+
 (* the constraint a manifest gets for "at least this version": the version itself, caret form *)
 let caret_of (v : t) : constr = { text = to_string v; parts = [ Ge v; Lt (next_breaking { v with pre = [] }) ] }
 

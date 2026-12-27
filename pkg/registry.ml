@@ -325,7 +325,7 @@ let log_read (r : t) : (log_entry list, string) result =
           if l <> "" && !bad = None then begin
             incr n;
             match String.split_on_char '\t' l with
-            | [ seq; action; lname; lversion; lchecksum; who; date; h ] ->
+            | [ seq; action; lname; lversion; lchecksum; who; date; h ] when String.length h = 64 ->
                 let body = String.sub l 0 (String.length l - 65) in
                 if seq <> string_of_int !n || h <> Sha256.string (!prev ^ "\n" ^ body) then bad := Some (Printf.sprintf "line %d of the log does not follow from the line before it" !n)
                 else begin prev := h; out := { action; lname; lversion; lchecksum; who; date } :: !out end
