@@ -21,6 +21,8 @@ options:
   --json          print diagnostics as JSON (section 19.4)
   -o <path>       output path for build
   --cc <cmd>      C compiler to use (default: $CC or cc)
+  --native        compile the program with the native backend (x86-64 Linux); the C compiler
+                  then only builds the runtime and links
   --keep-c        keep the generated C file
   --explain-copies  list where a write may copy a shared value, and where a loop raises a count
   --profile-copies  count those at run time and print the totals when the program ends
@@ -417,6 +419,7 @@ let () =
     | "--release" :: rest -> release := true; parse_opts acc rest
     | "--json" :: rest -> json := true; parse_opts acc rest
     | "--keep-c" :: rest -> keep := true; parse_opts acc rest
+    | "--native" :: rest -> Backend.native := true; parse_opts acc rest
     | "--explain-copies" :: rest -> explain := Some (ref []); parse_opts acc rest
     | "--profile-copies" :: rest -> profile := true; parse_opts acc rest
     | "--no-implicit-copies" :: rest -> Cgen.no_implicit_copies := true; parse_opts acc rest

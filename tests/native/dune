@@ -1,0 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+(executable
+ (name ndev)
+ (libraries stn_native unix))

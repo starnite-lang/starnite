@@ -1,0 +1,15 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+(library
+ (name stn_native)
+ (libraries unix)
+ (flags (:standard -w +a-4-9-26-27-32..42-44-45-69-70 -warn-error -a)))
+
+(rule
+ (targets prologue_src.ml)
+ (deps prologue.h)
+ (action
+  (with-stdout-to %{targets}
+   (progn
+    (echo "(* Generated from prologue.h; do not edit. *)\nlet text = {stnpro|")
+    (cat prologue.h)
+    (echo "|stnpro}\n")))))
