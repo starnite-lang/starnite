@@ -188,6 +188,39 @@ let run (m : Isel.mfunc) : X.insn list =
         if b >= 32 then hint b a
     | _ -> ()
   done;
+  (* The calls each register lives across, exactly: an interval is one stretch from a register's
+     first place to its last, and may pass calls the register holds nothing over. *)
+  let across : (int * float) list array = Array.make nreg [] in       (* by register: the calls, and how often each runs *)
+  let at_call : (int, int list) Hashtbl.t = Hashtbl.create 16 in       (* by call: the registers *)
+  let lv = Array.make nreg false in
+  for b = 0 to nb - 1 do
+    let s = starts.(b) and e = bend b in
+    let has_call = ref false in
+    for k = s to e - 1 do
+      match code.(k).ins with
+      | (X.Call _ | X.CallInd _) when not (k + 1 < n && code.(k + 1).ins = X.Ud2) -> has_call := true
+      | _ -> ()
+    done;
+    if !has_call then begin
+      let live = Hashtbl.create 32 in
+      let add x = if not lv.(x) then begin lv.(x) <- true; Hashtbl.replace live x () end in
+      let del x = if lv.(x) then begin lv.(x) <- false; Hashtbl.remove live x end in
+      bs_iter (fun g -> add gname.(g)) live_out.(b);
+      for k = e - 1 downto s do
+        let mi = code.(k) in
+        let u, d = du mi.ins in
+        (match mi.ins with
+         | (X.Call _ | X.CallInd _) when not (k + 1 < n && code.(k + 1).ins = X.Ud2) ->
+             let l = Hashtbl.fold (fun x () acc -> x :: acc) live [] in
+             Hashtbl.replace at_call k l;
+             List.iter (fun x -> across.(x) <- (k, mi.freq) :: across.(x)) l
+         | _ -> ());
+        List.iter (fun x -> if x >= 32 then del x) d;
+        List.iter (fun x -> if x >= 32 then add x) u
+      done;
+      Hashtbl.iter (fun x () -> lv.(x) <- false) live
+    end
+  done;
   let fixed = Array.map (fun l -> Array.of_list (List.sort compare l)) fixed in
   (* whether a machine register is free of its own uses over all of [s, e] *)
   let fixed_free p s e =
@@ -227,9 +260,8 @@ let run (m : Isel.mfunc) : X.insn list =
       let ok p = holder.(p) = None && fixed_free p cur.start cur.stop in
       (* what holding a register costs beyond the register itself: saved and brought back around
          each call lived across, or, for one the callee must preserve, pushed and popped once *)
-      let ca, cb = crossed cur in
       let around = ref 0.0 in
-      for c = ca to cb - 1 do around := !around +. 2.0 *. snd calls.(c) done;
+      List.iter (fun (_, w) -> around := !around +. 2.0 *. w) across.(cur.vreg);
       let price p = if is_callee_saved p then (if used.(p) then 0.0 else 2.0) else !around in
       let best = ref (-1) and best_price = ref infinity in
       Array.iter (fun p -> if ok p && price p < !best_price then begin best := p; best_price := price p end) order;
@@ -266,12 +298,8 @@ let run (m : Isel.mfunc) : X.insn list =
   let saves : (int, interval list) Hashtbl.t = Hashtbl.create 16 in
   List.iter (fun i ->
       if i.phys >= 0 && not (is_callee_saved i.phys) then begin
-        let ca, cb = crossed i in
-        for c = ca to cb - 1 do
-          let k = (fst calls.(c) - 1) / 2 in
-          Hashtbl.replace saves k (i :: (try Hashtbl.find saves k with Not_found -> []))
-        done;
-        if cb > ca then begin spill_slot.(i.vreg) <- nslots + List.length !extra; extra := i.vreg :: !extra end
+        List.iter (fun (k, _) -> Hashtbl.replace saves k (i :: (try Hashtbl.find saves k with Not_found -> []))) across.(i.vreg);
+        if across.(i.vreg) <> [] then begin spill_slot.(i.vreg) <- nslots + List.length !extra; extra := i.vreg :: !extra end
       end) intervals;
   List.iter (fun i -> if i.spilled then begin spill_slot.(i.vreg) <- nslots + List.length !extra; extra := i.vreg :: !extra end) intervals;
   let total = nslots + List.length !extra in
