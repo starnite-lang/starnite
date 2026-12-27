@@ -221,7 +221,7 @@ type lexer = {
   mutable tline : int;        (* the line of the token last read *)
   mutable bol : bool;         (* nothing but white space since the line began *)
   mutable tbol : bool;        (* the token last read was the first of its line *)
-  lfile : string;
+  mutable lfile : string;
   mutable conds : cond list;
   syms : symtab;
 }
@@ -753,7 +753,31 @@ and directive st lx =
        let i = lx.pos in
        let j = to_eol lx.src lx.len i in
        raise (Error ("#error" ^ String.sub lx.src i (j - i), lx.line))
-     | "pragma" | "line" | "warning" | "ident" -> lx.pos <- to_eol lx.src lx.len lx.pos
+     | "line" ->
+       (* #line N "file": the next line is line N of that file, for __LINE__, __FILE__ and positions *)
+       let j = to_eol lx.src lx.len lx.pos in
+       let text = String.sub lx.src lx.pos (j - lx.pos) in
+       let n = String.length text in
+       let i = ref 0 in
+       while !i < n && (text.[!i] = ' ' || text.[!i] = '\t') do incr i done;
+       let d = !i in
+       while !i < n && text.[!i] >= '0' && text.[!i] <= '9' do incr i done;
+       if !i > d then begin
+         lx.line <- int_of_string (String.sub text d (!i - d)) - 1;
+         while !i < n && (text.[!i] = ' ' || text.[!i] = '\t') do incr i done;
+         if !i < n && text.[!i] = '"' then begin
+           let b = Buffer.create 32 in
+           incr i;
+           while !i < n && text.[!i] <> '"' do
+             if text.[!i] = '\\' && !i + 1 < n then incr i;
+             Buffer.add_char b text.[!i];
+             incr i
+           done;
+           lx.lfile <- Buffer.contents b
+         end
+       end;
+       lx.pos <- j
+     | "pragma" | "warning" | "ident" -> lx.pos <- to_eol lx.src lx.len lx.pos
      | name -> err st (Printf.sprintf "unknown directive #%s" name))
   | t -> err st (Printf.sprintf "unknown directive #%s" (spelling t))
 
