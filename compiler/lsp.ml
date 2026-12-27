@@ -108,6 +108,8 @@ type doc = {
   uri : string;
   path : string;
   mutable text : string;
+  mutable version : int option;                 (* the number the editor gave this text *)
+  mutable outline : Syntax.file option;         (* the last text that parsed, for the outline while this one does not *)
   mutable dirty : bool;                         (* changed since it was last checked *)
   mutable lines : string array option;
   mutable scanned : Fmt.line array option;
@@ -179,6 +181,8 @@ let word_at (d : doc) (line0 : int) (col : int) : (int * string) option =
       let hit = ref None in
       Array.iter (fun (t : Fmt.tok) -> if t.col <= col && col <= t.col + String.length t.text then (if !hit = None || t.k = Fmt.Word then hit := Some t)) l.Fmt.toks;
       match !hit with
+      (* a keyword is no name, but after a `.` any word is one (section 2.1) *)
+      | Some t when t.k = Fmt.Word && Lexer.is_kw t.text && not (t.col > 0 && text.[t.col - 1] = '.') -> None
       | Some t when t.k = Fmt.Word -> Some (t.col, t.text)
       | Some t when t.k = Fmt.Str && String.length t.text > 1 && t.text.[0] = 'f' -> by_chars ()
       | _ -> None
@@ -332,7 +336,7 @@ let roots (d : doc) : string list =
    so what one check no longer says another may still say. *)
 let reported : (string, (string * Json.t list) list) Hashtbl.t = Hashtbl.create 8
 
-let report_for (owner : doc) (now : (string * Json.t list) list) =
+let report_for ?(closing = false) (owner : doc) (now : (string * Json.t list) list) =
   let touched = List.sort_uniq compare (owner.published @ List.map fst now) in
   List.iter (fun uri ->
       let others = List.filter (fun (o, _) -> o <> owner.uri) (try Hashtbl.find reported uri with Not_found -> []) in
@@ -341,7 +345,12 @@ let report_for (owner : doc) (now : (string * Json.t list) list) =
       (* each one once, in a fixed order *)
       let seen = Hashtbl.create 8 in
       let merged = List.concat_map snd (List.sort compare all) |> List.filter (fun x -> let k = Json.to_string x in if Hashtbl.mem seen k then false else (Hashtbl.replace seen k (); true)) in
-      notify "textDocument/publishDiagnostics" (Json.Obj [ ("uri", Json.Str uri); ("diagnostics", Json.List merged) ])) touched;
+      (* said with the number of the text it is of, when the file is open *)
+      let version = match Hashtbl.find_opt docs uri with Some { version = Some v; _ } -> [ ("version", Json.Int v) ] | _ -> [] in
+      (* a document that is being closed leaves what the others said of its files to their next
+         check, which its closing asks for *)
+      if not (closing && others <> []) then
+        notify "textDocument/publishDiagnostics" (Json.Obj ([ ("uri", Json.Str uri) ] @ version @ [ ("diagnostics", Json.List merged) ]))) touched;
   owner.published <- List.map fst now
 
 let missing_module (code, _, msg) = code = "E0101" && String.length msg > 14 && String.sub msg 0 14 = "unknown module"
@@ -359,6 +368,7 @@ let check_doc (c : compiler) (d : doc) =
     | e -> log "the check of %s raised %s" d.path (Printexc.to_string e) in
   guarded (fun () ->
       d.syntax <- Some (c.parse d.path);
+      d.outline <- d.syntax;
       (* the root that worked last time, or the first from which every import is found *)
       let candidates = match d.root with Some r -> r :: List.filter (fun x -> x <> r) (roots d) | None -> roots d in
       let rec attempt first = function
@@ -378,7 +388,7 @@ let check_doc (c : compiler) (d : doc) =
         | Some o -> o
         | None ->
             (* a file that is not open: read for its lines only *)
-            { uri = uri_of_path file; path = file; text = (try Loader.read_file file with Sys_error _ -> ""); dirty = false; lines = None; scanned = None;
+            { uri = uri_of_path file; path = file; text = (try Loader.read_file file with Sys_error _ -> ""); version = None; outline = None; dirty = false; lines = None; scanned = None;
               syntax = None; analysis = None; root = None; published = []; resolved = None; typed = None; copies = None } in
       let line = if l.line <= 0 then 1 else min l.line (Array.length (lines_of target)) in
       let col = if l.line <= 0 || l.line > Array.length (lines_of target) then 1 else max 1 l.col in
@@ -462,23 +472,34 @@ let errors_of_call (c : compiler) (a : analysis) (x : Types.texpr) : string list
 
 (* The typed expression a name stands for: a variable, a call or a field that is written with it.
    A method or a field is recorded where its `.` stands. *)
-let typed_at (d : doc) (line0 : int) (col : int) (name : string) : Types.texpr option =
+let typed_at (a : analysis) (d : doc) (line0 : int) (col : int) (name : string) : Types.texpr option =
   match typed_of d with
   | None -> None
   | Some t ->
       let text = line_text d line0 in
       let at = Hashtbl.find_all t (line0 + 1, col + 1) in
       let dot = if col > 0 && text.[col - 1] = '.' then Hashtbl.find_all t (line0 + 1, col) else [] in
+      (* what is written with this name, and not what was put around it: the text of a value in an
+         f-string is a call of show at the place of the value *)
+      let starts_with n = String.length n >= String.length name && String.sub n 0 (String.length name) = name
+                          && (String.length n = String.length name || n.[String.length name] = '@') in
       let named (x : Types.texpr) =
         match x.e with
         | Types.XVar v -> v.vname = name
         | Types.XField (_, _, n) -> n = name
-        | Types.XFnRef _ | Types.XCall _ | Types.XStruct _ | Types.XVariant _ -> true
+        | Types.XCall (Types.CBuiltin (n, _), _, _) -> starts_with n
+        | Types.XCall (Types.CTrait (_, _, m, _, _), _, _) -> m = name
+        | Types.XCall ((Types.CFn _ as callee), _, _) -> (match sig_of_callee a callee with Some sg -> sg.sdisplay = name | None -> false)
+        | Types.XFnRef (u, _) -> (match Hashtbl.find_opt a.prog.Types.fns u with Some fn -> fn.fsig.sdisplay = name | None -> false)
+        | Types.XStruct (n, _, _) | Types.XVariant (n, _, _, _) ->
+            (* the name of the type, or of its module's type, or of one of its variants *)
+            n = name || (String.length n > String.length name && String.sub n (String.length n - String.length name - 1) (String.length name + 1) = "." ^ name)
+            || (match Hashtbl.find_opt a.prog.Types.decls n with
+                | Some { dbody = Types.DData vs; _ } -> List.exists (fun (v : Types.variant_info) -> v.vname_ = name) vs
+                | _ -> false)
         | _ -> false in
       let pick xs = match List.filter named xs with x :: _ -> Some x | [] -> None in
-      (match pick (List.rev dot) with
-       | Some x -> Some x
-       | None -> (match pick (List.rev at) with Some x -> Some x | None -> (match List.rev at with x :: _ -> Some x | [] -> None)))
+      (match pick (List.rev dot) with Some x -> Some x | None -> pick (List.rev at))
 
 let items_named (f : Syntax.file) (name : string) : loc option =
   List.find_map (function
@@ -528,8 +549,11 @@ let definition (c : compiler) (d : doc) (line0 : int) (col : int) : Json.t =
            (match in_module with
             | Some loc -> loc
             | None ->
-                let typed = match d.analysis, typed_at d line0 start name with
-                  | Some a, Some x ->
+                let typed = match d.analysis with
+                  | Some a ->
+                      (match typed_at a d line0 start name with
+                       | None -> None
+                       | Some x ->
                       (match x.e with
                        | Types.XCall (callee, _, _) ->
                            (match sig_of_callee a callee with
@@ -547,8 +571,8 @@ let definition (c : compiler) (d : doc) (line0 : int) (col : int) : Json.t =
                                  | Some dc when real_file dc.dloc -> Some (location dc.dloc.file dc.dloc.line dc.dloc.col name)
                                  | _ -> None)
                             | _ -> None)
-                       | _ -> None)
-                  | _ -> None in
+                       | _ -> None))
+                  | None -> None in
                 (match typed with
                  | Some loc -> loc
                  | None ->
@@ -590,8 +614,8 @@ let hover (c : compiler) (d : doc) (line0 : int) (col : int) : Json.t =
       (match variable with
        | Some text -> answer text
        | None ->
-           (match d.analysis, typed_at d line0 start name with
-            | Some a, Some x ->
+           (match (match d.analysis with Some a -> Option.map (fun x -> (a, x)) (typed_at a d line0 start name) | None -> None) with
+            | Some (a, x) ->
                 (match x.e with
                  | Types.XCall (callee, _, _) when (match sig_of_callee a callee with Some sg -> sg.sdisplay = name | None -> false) ->
                      let sg = Option.get (sig_of_callee a callee) in
@@ -599,7 +623,7 @@ let hover (c : compiler) (d : doc) (line0 : int) (col : int) : Json.t =
                  | Types.XFnRef (u, _) when Hashtbl.mem a.prog.Types.fns u ->
                      let sg = (Hashtbl.find a.prog.Types.fns u).fsig in
                      answer (with_doc (show_sig sg) sg.sloc)
-                 | Types.XCall (Types.CBuiltin (n, _), _, _) when (match builtin c n with Some (heads, _) -> heads <> [] && String.length n >= String.length name && String.sub n 0 (String.length name) = name | None -> false) ->
+                 | Types.XCall (Types.CBuiltin (n, _), _, _) when (match builtin c n with Some (heads, _) -> heads <> [] | None -> false) ->
                      let heads, _ = Option.get (builtin c n) in
                      (* a name the prelude declares more than once: each head, and what this call gives *)
                      answer (code (String.concat "\n" heads) ^ (if List.length heads > 1 then "\n\nHere it gives `" ^ Types.show_ty x.ty ^ "`." else ""))
@@ -704,7 +728,7 @@ let inlay_hints (c : compiler) (d : doc) (first0 : int) (last0 : int) : Json.t =
 
 let symbols (c : compiler) (d : doc) : Json.t =
   fresh c d;
-  match d.syntax with
+  match (if d.syntax <> None then d.syntax else d.outline) with
   | None -> Json.List []
   | Some syn ->
       let lines = lines_of d in
@@ -948,7 +972,7 @@ let main (c : compiler) (_args : string list) : int =
               | Some uri, Some text ->
                   (match path_of_uri uri with
                    | Some path ->
-                       let d = { uri; path; text = ""; dirty = true; lines = None; scanned = None; syntax = None; analysis = None; root = None;
+                       let d = { uri; path; text = ""; version = Json.int (Json.member "version" td); outline = None; dirty = true; lines = None; scanned = None; syntax = None; analysis = None; root = None;
                                  published = []; resolved = None; typed = None; copies = None } in
                        Hashtbl.replace docs uri d;
                        set_text d text
@@ -956,6 +980,7 @@ let main (c : compiler) (_args : string list) : int =
               | _ -> ())
          | "textDocument/didChange" ->
              with_doc (fun d ->
+                 d.version <- Json.int (Json.member "version" (Json.member "textDocument" params));
                  List.iter (fun change ->
                      match Json.str (Json.member "text" change), Json.member "range" change with
                      | Some text, Json.Null -> set_text d text
@@ -972,7 +997,7 @@ let main (c : compiler) (_args : string list) : int =
              with_doc (fun d ->
                  Hashtbl.remove docs d.uri;
                  Hashtbl.remove Loader.overlay (Loader.canonical d.path);
-                 report_for d [];
+                 report_for ~closing:true d [];
                  Hashtbl.iter (fun _ (o : doc) -> o.dirty <- true) docs)
          | "textDocument/hover" -> with_doc (fun d -> let line, col = position_of d params in reply id (hover c d line col))
          | "textDocument/definition" -> with_doc (fun d -> let line, col = position_of d params in reply id (definition c d line col))

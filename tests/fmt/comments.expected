@@ -1,0 +1,26 @@
+##A doc comment keeps its text: the examples in it are read by their indentation.
+##
+##    >>> twice(2)
+##    4
+fn twice(n: Int) -> Int:
+    n * 2  # doubled
+    #! not a shebang, left alone
+
+fn branches(n: Int) -> Int:
+    if n > 0:
+        return 1
+        # after the last line of the if
+    # before the else of nothing
+    let a = 1       # one
+    let bbbbbb = 2  # two
+    let c = 3
+
+    let d = 4  # alone
+    foo(a,
+        # inside the brackets
+        b)
+    a
+# at the margin, before the next item
+fn last():
+    pass()
+    # the end of the file, inside last

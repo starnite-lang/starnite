@@ -1,0 +1,10 @@
+diagnostics geometry/vec.stn
+  []
+hover geometry/vec.stn 13:10
+  "```starnite\nfn larger(a: Float, b: Float) -> Float\n```\n\nThe larger of two numbers."
+definition geometry/vec.stn 13:10
+  {"uri":"$ROOT/geometry/util.stn","range":{"start":{"line":2,"character":3},"end":{"line":2,"character":9}}}
+hover geometry/vec.stn 13:19
+  "```starnite\nx: Float\n```"
+symbols geometry/vec.stn
+  [{"name":"Vec3","kind":23,"range":{"start":{"line":4,"character":0},"end":{"line":4,"character":49}},"selectionRange":{"start":{"line":4,"character":5},"end":{"line":4,"character":9}}},{"name":"add","kind":12,"range":{"start":{"line":7,"character":0},"end":{"line":8,"character":41}},"selectionRange":{"start":{"line":7,"character":3},"end":{"line":7,"character":6}}},{"name":"largest","kind":12,"range":{"start":{"line":11,"character":0},"end":{"line":12,"character":43}},"selectionRange":{"start":{"line":11,"character":3},"end":{"line":11,"character":10}}}]

@@ -1,0 +1,19 @@
+# What is not a message, and what the server does not know: it says so and goes on.
+raw "Content-Length: 5\r\n\r\n{nope"
+request starnite/unknown {}
+request textDocument/hover {"textDocument":{"uri":"file:///nowhere.stn"},"position":{"line":0,"character":0}}
+open app.stn
+diagnostics app.stn
+request textDocument/hover {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"line":900,"character":5}}
+request textDocument/hover {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"line":10,"character":900}}
+request textDocument/definition {"textDocument":{"uri":"$ROOT/app.stn"}}
+request textDocument/rename {"textDocument":{"uri":"$ROOT/app.stn"},"position":{"line":15,"character":4}}
+raw "Content-Length: 44\r\n\r\n{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\"}"
+flush
+# a program nested deeper than the compiler follows, and a text that is not UTF-8
+edit app.stn 11:5-11:10 "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((n"
+diagnostics app.stn
+symbols app.stn
+edit app.stn 11:5-11:400 "n * 2"
+diagnostics app.stn
+hover app.stn 15:15

@@ -1,0 +1,4 @@
+# A write that may copy a shared value.
+open copies.stn
+diagnostics copies.stn
+hints copies.stn

@@ -1,0 +1,6 @@
+# Formatting a document.
+open messy.stn
+diagnostics messy.stn
+format messy.stn
+open app.stn
+format app.stn

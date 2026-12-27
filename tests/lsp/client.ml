@@ -20,6 +20,7 @@
      format FILE
      hints FILE
      raw TEXT                       the bytes of TEXT (a JSON string) as they are
+     flush                          prints what the server said that no line asked for
      request METHOD PARAMS          any request
      time FILE N                    N edits of FILE, each waited for: the time from an edit to its
                                     diagnostics, and the server's memory (printed; for bench runs)
@@ -78,17 +79,27 @@ let () =
     | Some m -> pending := m :: !pending; answer id in
   let request meth params = incr next_id; send (Json.Obj [ ("jsonrpc", Json.Str "2.0"); ("id", Json.Int !next_id); ("method", Json.Str meth); ("params", params) ]); answer !next_id in
   let notify meth params = send (Json.Obj [ ("jsonrpc", Json.Str "2.0"); ("method", Json.Str meth); ("params", params) ]) in
+  (* what the server says of a file for the text it now has: the diagnostics that carry the number
+     of that text, or, for a file that is not open, the next ones. Older ones are dropped. *)
+  let versions : (string, int) Hashtbl.t = Hashtbl.create 8 in
   let rec diagnostics_of u : Json.t =
     let mine m = Json.member "method" m = Json.Str "textDocument/publishDiagnostics" && Json.member "uri" (Json.member "params" m) = Json.Str u in
-    match List.partition mine (List.rev !pending) with
-    | m :: later, others -> pending := List.rev (others @ later); Json.member "diagnostics" (Json.member "params" m)
-    | [], _ -> (match recv () with None -> Json.Str "no diagnostics" | Some m -> pending := m :: !pending; diagnostics_of u) in
+    let current m = match Hashtbl.find_opt versions u with
+      | Some v -> Json.member "version" (Json.member "params" m) = Json.Int v
+      | None -> Json.member "version" (Json.member "params" m) = Json.Null in
+    let found = List.find_opt (fun m -> mine m && current m) (List.rev !pending) in
+    pending := List.filter (fun m -> not (mine m)) !pending;
+    match found with
+    | Some m -> Json.member "diagnostics" (Json.member "params" m)
+    | None -> (match recv () with None -> Json.Str "no diagnostics" | Some m -> pending := m :: !pending; diagnostics_of u) in
   let td file = ("textDocument", Json.Obj [ ("uri", Json.Str (uri file)) ]) in
   let pos s = Scanf.sscanf s "%d:%d" (fun l c -> Json.Obj [ ("line", Json.Int (l - 1)); ("character", Json.Int (c - 1)) ]) in
   ignore (request "initialize" (Json.Obj [ ("processId", Json.Null); ("rootUri", Json.Str ("file://" ^ root)); ("capabilities", Json.Obj []) ]));
   notify "initialized" (Json.Obj []);
-  let version = ref 1 in
-  let change file changes = incr version; notify "textDocument/didChange" (Json.Obj [ ("textDocument", Json.Obj [ ("uri", Json.Str (uri file)); ("version", Json.Int !version) ]); ("contentChanges", Json.List changes) ]) in
+  let change file changes =
+    let v = 1 + (try Hashtbl.find versions (uri file) with Not_found -> 1) in
+    Hashtbl.replace versions (uri file) v;
+    notify "textDocument/didChange" (Json.Obj [ ("textDocument", Json.Obj [ ("uri", Json.Str (uri file)); ("version", Json.Int v) ]); ("contentChanges", Json.List changes) ]) in
   let range_of s = Scanf.sscanf s "%d:%d-%d:%d" (fun a b c d -> Json.Obj [ ("start", pos (Printf.sprintf "%d:%d" a b)); ("end", pos (Printf.sprintf "%d:%d" c d)) ]) in
   List.iter (fun line ->
       let line = String.trim line in
@@ -97,10 +108,10 @@ let () =
         let rest k = String.concat " " (List.filteri (fun i _ -> i >= k) words) in
         let out v = print_endline (line ^ "\n  " ^ show v) in
         match words with
-        | [ "open"; f ] -> notify "textDocument/didOpen" (Json.Obj [ ("textDocument", Json.Obj [ ("uri", Json.Str (uri f)); ("languageId", Json.Str "starnite"); ("version", Json.Int 1); ("text", Json.Str (read_file f)) ]) ])
+        | [ "open"; f ] -> Hashtbl.replace versions (uri f) 1; notify "textDocument/didOpen" (Json.Obj [ ("textDocument", Json.Obj [ ("uri", Json.Str (uri f)); ("languageId", Json.Str "starnite"); ("version", Json.Int 1); ("text", Json.Str (read_file f)) ]) ])
         | "edit" :: f :: r :: _ -> change f [ Json.Obj [ ("range", range_of r); ("text", Json.parse (rest 3)) ] ]
         | [ "replace"; f; g ] -> change f [ Json.Obj [ ("text", Json.Str (read_file g)) ] ]
-        | [ "close"; f ] -> notify "textDocument/didClose" (Json.Obj [ td f ])
+        | [ "close"; f ] -> Hashtbl.remove versions (uri f); notify "textDocument/didClose" (Json.Obj [ td f ])
         | [ "diagnostics"; f ] -> out (diagnostics_of (uri f))
         | [ "hover"; f; p ] -> out (Json.member "value" (Json.member "contents" (request "textDocument/hover" (Json.Obj [ td f; ("position", pos p) ]))))
         | [ "definition"; f; p ] -> out (request "textDocument/definition" (Json.Obj [ td f; ("position", pos p) ]))
@@ -110,7 +121,13 @@ let () =
         | [ "format"; f ] -> out (request "textDocument/formatting" (Json.Obj [ td f; ("options", Json.Obj [ ("tabSize", Json.Int 4); ("insertSpaces", Json.Bool true) ]) ]))
         | [ "hints"; f ] -> out (request "textDocument/inlayHint" (Json.Obj [ td f; ("range", Json.Obj [ ("start", pos "1:1"); ("end", pos "100000:1") ]) ]))
         | "raw" :: _ -> (match Json.parse (rest 1) with Json.Str s -> send_raw s | _ -> ())
-        | "request" :: meth :: _ -> out (request meth (Json.parse (rest 2)))
+        | [ "flush" ] ->
+            (* what the server said that no line above asked for, diagnostics apart *)
+            let others = List.filter (fun m -> Json.member "method" m <> Json.Str "textDocument/publishDiagnostics") (List.rev !pending) in
+            pending := List.filter (fun m -> Json.member "method" m = Json.Str "textDocument/publishDiagnostics") !pending;
+            print_endline line;
+            List.iter (fun m -> print_endline ("  " ^ show m)) others
+        | "request" :: meth :: _ -> out (request meth (Json.parse (replace_all (rest 2) "$ROOT" ("file://" ^ root))))
         | [ "time"; f; n ] ->
             (* an edit that leaves the program as it was: a space put at the end of the first line, then taken out *)
             let n = int_of_string n in

@@ -1,0 +1,8 @@
+diagnostics unicode.stn
+  []
+hover unicode.stn 5:18
+  "```starnite\nname: Str\n```"
+definition unicode.stn 5:19
+  {"uri":"$ROOT/unicode.stn","range":{"start":{"line":3,"character":8},"end":{"line":3,"character":12}}}
+diagnostics unicode.stn
+  [{"range":{"start":{"line":4,"character":17},"end":{"line":4,"character":21}},"severity":1,"source":"starnite","message":"unknown name 'nope'","code":"E0101"}]

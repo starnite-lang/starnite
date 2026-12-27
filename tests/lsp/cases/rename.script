@@ -1,0 +1,23 @@
+# Renaming a variable or a parameter.
+open app.stn
+diagnostics app.stn
+prepare app.stn 16:5
+rename app.stn 16:5 doubled
+# a parameter, from a use
+rename app.stn 11:5 number
+# a variable assigned in a loop
+rename app.stn 26:9 acc
+# the variable of a loop that a comprehension's variable hides
+rename app.stn 25:9 item
+# refused: a name the function has, a keyword, an item's name, a name that is none
+rename app.stn 16:5 n
+rename app.stn 16:5 match
+rename app.stn 16:5 twice
+rename app.stn 16:5 Total
+# refused: what is not a variable
+prepare app.stn 15:15
+rename app.stn 15:15 thrice
+rename app.stn 5:6 Figure
+# refused: a program with an error
+edit app.stn 11:5-11:6 "q"
+rename app.stn 16:5 doubled

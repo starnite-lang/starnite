@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The program tests/lsp.sh asks the language server about.
+import geometry.vec
+
+type Shape = Circle(r: Float) | Square(s: Float)
+
+let LIMIT = 10
+
+## Doubles a number.
+fn twice(n: Int) -> Int:
+    n * 2
+
+fn load(text: Str) -> Int:
+    let n = parse_int(text)
+    let m = twice(n)
+    m + n
+
+fn area(s: Shape) -> Float:
+    match s:
+        Circle(r) -> r * r * 3.14
+        Square(side) -> side * side
+
+fn total(xs: Array[Int]) -> Int:
+    var sum = 0
+    for x in xs:
+        sum += x
+    let doubled = [x * 2 for x in xs if x < LIMIT]
+    sum + len(doubled)
+
+fn main():
+    var count = 0
+    for i in 0..3:
+        count += twice(i)
+    let v = vec.add(vec.Vec3(1.0, 0.0, 0.0), vec.Vec3(1.0, 0.0, 0.0))
+    print(f"{count} {v.x} {area(Circle(1.0))} {vec.largest(v)}")
+    match try load("12"):
+        Ok(n) -> print(f"{n}")
+        Err(e) -> print("bad")
+    let add_one = fn(k: Int): k + 1
+    print(f"{add_one(total([1, 2]))}")

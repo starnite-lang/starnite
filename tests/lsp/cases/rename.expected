@@ -1,0 +1,28 @@
+diagnostics app.stn
+  []
+prepare app.stn 16:5
+  {"start":{"line":15,"character":4},"end":{"line":15,"character":5}}
+rename app.stn 16:5 doubled
+  {"changes":{"$ROOT/app.stn":[{"range":{"start":{"line":14,"character":8},"end":{"line":14,"character":9}},"newText":"doubled"},{"range":{"start":{"line":15,"character":4},"end":{"line":15,"character":5}},"newText":"doubled"}]}}
+rename app.stn 11:5 number
+  {"changes":{"$ROOT/app.stn":[{"range":{"start":{"line":9,"character":9},"end":{"line":9,"character":10}},"newText":"number"},{"range":{"start":{"line":10,"character":4},"end":{"line":10,"character":5}},"newText":"number"}]}}
+rename app.stn 26:9 acc
+  {"changes":{"$ROOT/app.stn":[{"range":{"start":{"line":23,"character":8},"end":{"line":23,"character":11}},"newText":"acc"},{"range":{"start":{"line":25,"character":8},"end":{"line":25,"character":11}},"newText":"acc"},{"range":{"start":{"line":27,"character":4},"end":{"line":27,"character":7}},"newText":"acc"}]}}
+rename app.stn 25:9 item
+  {"changes":{"$ROOT/app.stn":[{"range":{"start":{"line":24,"character":8},"end":{"line":24,"character":9}},"newText":"item"},{"range":{"start":{"line":25,"character":15},"end":{"line":25,"character":16}},"newText":"item"}]}}
+rename app.stn 16:5 n
+  {"error":"'n' is already a name in this function (line 14)"}
+rename app.stn 16:5 match
+  {"error":"'match' is not a name a variable can have"}
+rename app.stn 16:5 twice
+  {"error":"'twice' is already a name in this function (line 15)"}
+rename app.stn 16:5 Total
+  {"error":"'Total' is not a name a variable can have"}
+prepare app.stn 15:15
+  null
+rename app.stn 15:15 thrice
+  {"error":"only a variable or a parameter can be renamed here yet"}
+rename app.stn 5:6 Figure
+  {"error":"'Figure' is not a name a variable can have"}
+rename app.stn 16:5 doubled
+  {"error":"the program has an error; a rename is checked against a program that compiles"}

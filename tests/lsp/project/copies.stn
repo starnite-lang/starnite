@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A write that may copy a shared value (section 4.5).
+fn main():
+    var a = [1, 2, 3]
+    let b = a
+    a[0] = 9
+    print(f"{a[0]} {b[0]}")

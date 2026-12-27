@@ -57,19 +57,22 @@ let module_doc (lines : string array) : string list =
   while !i < n && is_doc !i do incr i done;
   if !i > st && (!i >= n || String.trim lines.(!i) = "") then doc_above lines (!i + 1) else []
 
+(* A line of a doc comment as HTML: `text` between backquotes is code. *)
+let inline (b : Buffer.t) (s : string) =
+  let parts = String.split_on_char '`' s in
+  (* an odd count of backquotes leaves the last one as it is *)
+  let closed = List.length parts mod 2 = 1 in
+  List.iteri (fun i p ->
+      if i mod 2 = 1 && (closed || i < List.length parts - 1) then (Buffer.add_string b "<code>"; html_escape_to b p; Buffer.add_string b "</code>")
+      else begin
+        if i mod 2 = 1 then Buffer.add_char b '`';
+        html_escape_to b p
+      end) parts
+
 (* A doc comment as HTML: paragraphs, with the lines written four or more spaces in as they
-   stand (the examples), and `text` between backquotes as code. *)
+   stand (the examples). *)
 let doc_html (b : Buffer.t) (doc : string list) =
-  let inline s =
-    let parts = String.split_on_char '`' s in
-    (* an odd count of backquotes leaves the last one as it is *)
-    let closed = List.length parts mod 2 = 1 in
-    List.iteri (fun i p ->
-        if i mod 2 = 1 && (closed || i < List.length parts - 1) then (Buffer.add_string b "<code>"; html_escape_to b p; Buffer.add_string b "</code>")
-        else begin
-          if i mod 2 = 1 then Buffer.add_char b '`';
-          html_escape_to b p
-        end) parts in
+  let inline = inline b in
   let indented l = String.length l >= 4 && String.sub l 0 4 = "    " in
   let rec go = function
     | [] -> ()
@@ -316,12 +319,12 @@ let main ~(front_end : string -> Syntax.file * (string * Syntax.file) list * Typ
                Buffer.add_string b "<h1>Modules</h1>\n";
                List.iter (fun (name, file_name, sum, entries) ->
                    Printf.bprintf b "<h2><a href=\"%s\"><code>%s</code></a></h2>\n" (esc file_name) (esc name);
-                   if sum <> "" then (Buffer.add_string b "<p>"; html_escape_to b sum; Buffer.add_string b "</p>\n");
+                   if sum <> "" then (Buffer.add_string b "<p>"; inline b sum; Buffer.add_string b "</p>\n");
                    if entries <> [] then begin
                      Buffer.add_string b "<ul class=\"idx\">\n";
                      List.iter (fun e ->
                          Printf.bprintf b "<li><a href=\"%s#%s\"><code>%s</code></a>" (esc file_name) (esc e.id) (esc e.name);
-                         if e.sum <> "" then (Buffer.add_string b " "; html_escape_to b e.sum);
+                         if e.sum <> "" then (Buffer.add_string b " "; inline b e.sum);
                          Buffer.add_string b "</li>\n") entries;
                      Buffer.add_string b "</ul>\n"
                    end) (List.rev !index)));

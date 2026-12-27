@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>geometry.vec - Starnite documentation</title>
+<link rel="stylesheet" href="starnite-doc.css">
+</head>
+<body>
+<nav><a href="index.html">All modules</a></nav>
+<main>
+<h1>Module <code>geometry.vec</code></h1>
+<p>Vectors in three dimensions.</p>
+<p>Every operation gives a new vector; none changes the one it is given.</p>
+<h2>Functions</h2>
+<section id="fn.add">
+<h3><code>fn add*(a: Vec3, b: Vec3) -&gt; Vec3</code></h3>
+<p class="fx">Effects: none.</p>
+<p>Adds two vectors, part by part.</p>
+<pre>&gt;&gt;&gt; add(Vec3(1.0, 2.0, 3.0), Vec3(1.0, 1.0, 1.0)).x
+2.0</pre>
+</section>
+<section id="fn.parse">
+<h3><code>fn parse*(text: Str) -&gt; Float ! ParseError</code></h3>
+<p class="fx">Effects: can fail with <code>ParseError</code>.</p>
+<p>Reads the first part of a vector from <code>text</code>, as <code>parse_float</code> reads a number.</p>
+</section>
+<h2>Types</h2>
+<section id="type.Vec3">
+<pre><code>type Vec3* = struct(x: Float, y: Float, z: Float)</code></pre>
+<p class="fx">Implements: <code>Sized</code>.</p>
+<p>A point or a direction.</p>
+</section>
+<section id="type.Shape">
+<pre><code>type Shape* =
+    Dot
+    | Ball(r: Float)</code></pre>
+<p>What a shape can be.</p>
+</section>
+<h2>Traits</h2>
+<section id="trait.Sized">
+<h3><code>trait Sized*</code></h3>
+<p>Anything with a size: a &lt;b&gt;tag&lt;/b&gt; in a comment is text, not markup.</p>
+<pre><code>fn size(s: Self) -&gt; Float</code></pre>
+<p>The size, never negative.</p>
+</section>
+<h2>Constants</h2>
+<section id="const.PARTS">
+<pre><code>let PARTS* = 3</code></pre>
+<p>How many parts a vector has.</p>
+</section>
+</main>
+</body>
+</html>

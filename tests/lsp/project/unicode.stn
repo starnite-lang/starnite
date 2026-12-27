@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Columns are counted in UTF-16 units by the protocol and in bytes by the compiler.
+fn main():
+    let name = "Zoë"
+    print(f"é🙂 {name}")

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# A program and the module it imports, for tests/doc.sh.
+import geometry.vec
+
+## Doubles a number.
+##
+##     >>> twice(21)
+##     42
+##     >>> twice(-1)
+##     -2
+fn twice(n: Int) -> Int:
+    n * 2
+
+fn shout(s: Str,
+         times: Int = 1):
+    for i in 0..times:
+        print(s)
+
+## Reads a number and doubles it.
+fn load(text: Str) -> Int:
+    twice(parse_int(text))
+
+fn main():
+    print(f"{twice(2)} {vec.add(vec.Vec3(1.0, 0.0, 0.0), vec.Vec3(1.0, 0.0, 0.0)).x}")
+    shout("hi")
