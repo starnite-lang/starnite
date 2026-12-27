@@ -1,0 +1,6 @@
+# expect: E0904 3:5
+extern "C" from "c":
+    fn magnitude(x: I32) -> I32 = extern "abs); system(\"x\""
+
+fn main():
+    return

@@ -1,0 +1,44 @@
+# Effects and handlers (sections 7.3, 7.4): operations performed far from their handle, effects
+# inferred for a private function, a closure that performs one, and an arm that does not resume.
+effect Log:
+    fn log(msg: Str)
+
+effect Ask:
+    fn ask(what: Str) -> Int
+
+fn work(n: Int) -> Int ! Log, Ask:
+    log(f"working on {n}")
+    let k = ask("factor")
+    log(f"factor {k}")
+    n * k
+
+fn helper(n: Int) -> Int:
+    # private: its effects are inferred
+    work(n) + ask("extra")
+
+fn twice(f: fn(Int) -> Int) -> Int:
+    f(1) + f(2)
+
+fn main() ! io:
+    var count = 0
+    let r = handle helper(5):
+        log(msg) ->
+            print(f"[log] {msg}")
+            count += 1
+            resume
+        ask(what) ->
+            print(f"asked {what}")
+            if what == "factor":
+                resume 3
+            else:
+                resume 10
+    print(f"r = {r}, {count} lines logged")
+    # a closure performs the effect of the handler around it
+    let t = handle twice(fn(x): x + ask("more")):
+        ask(what) -> resume 100
+    print(f"t = {t}")
+    # an arm that does not resume ends the handle with its value
+    let a = handle work(7):
+        log(msg) -> resume
+        ask(what) -> -1
+    print(f"a = {a}")

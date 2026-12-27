@@ -1323,3 +1323,34 @@ fn shuffle*[T](mut r: Rng, mut xs: Array[T]):
         xs[i] = xs[j]
         xs[j] = t
         i -= 1
+
+# ---- resources (section 6.3) ----
+# What is done to a resource that a `with` block is left holding (section 6.3). A resource type
+# that writes none has the derived one: each field that is a resource is abandoned, the last
+# declared first, and the rest is dropped. An impl that performs no io says `! pure`.
+trait Abandon*:
+    fn abandon(take self: Self) ! io
+# A state of a resource in which it has no safe cleanup: `impl NoAbandon for Txn[Committing]`.
+# No way out of a block may find a resource in such a state.
+trait NoAbandon*
+
+# ---- foreign code (section 18) ----
+# A pointer C gave, or takes: an address and nothing more. Only trusted code works with one.
+type Ptr*[T] = struct(addr: Int)
+# Text as C reads it, with a NUL after its last byte: text.to_cstr() makes one for a call.
+type CStr* = struct(bytes: Str)
+
+fn to_cstr*(s: Str) -> CStr
+fn ptr_null*[T]() -> Ptr[T]:
+    Ptr(0)
+fn is_null*[T](p: Ptr[T]) -> Bool:
+    p.addr == 0
+# the same address, taken to hold values of another type
+fn cast*[T, U](p: Ptr[T]) -> Ptr[U]:
+    Ptr(p.addr)
+# the address of the n-th value after the one p points at
+fn offset*[T](p: Ptr[T], n: Int) -> Ptr[T]
+fn read*[T](p: Ptr[T]) -> T
+fn write*[T](p: Ptr[T], v: T)
+# a copy of the text that p points at, up to its NUL
+fn to_str*(p: Ptr[U8]) -> Str

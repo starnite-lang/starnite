@@ -51,6 +51,13 @@ and gen = {
 exception Gen_cancelled
 
 exception Failed of ty * value
+
+(* the memory that the stand-ins for C functions work on: what was written at each address, the
+   blocks malloc gave and their sizes, and the next address it gives *)
+let c_mem : (int64, value) Hashtbl.t = Hashtbl.create 64
+let c_blocks : (int64, int) Hashtbl.t = Hashtbl.create 16
+let c_next = ref 0x10000L
+let c_files : (int64, [ `In of in_channel | `Out of out_channel ]) Hashtbl.t = Hashtbl.create 8
 exception Partial of value list * exn
 (* raised by a lend statement: the lent place, as get and set functions (section 4.6) *)
 exception Lent of ((unit -> value) * (value -> unit))
@@ -809,6 +816,8 @@ and eval env (te : texpr) : value =
       | v -> VVariant (0, [| v |])
       | exception Failed (t, v) ->
           let ety = match repr (tsub env te.ty) with TNamed ("Result", [ _; e ]) -> e | _ -> t in
+          (* what an arm hands its handle goes by a try that was written (section 7.4) *)
+          if is_abort t && not (match repr ety with TErr es -> List.exists is_abort es | e -> is_abort e) then raise (Failed (t, v));
           let v = match repr ety with TErr _ -> VErr (t, v) | _ -> v in
           VVariant (1, [| v |]))
   | XConv a -> convert env (tsub env a.ty) (tsub env te.ty) (eval env a) te.l
@@ -978,6 +987,7 @@ and exec_ env (s : tstmt) : unit =
   | SAssertFails (t, e) -> (
       match eval env e with
       | _ -> raise (Assert_failed ("expected a failure with " ^ show_ty t ^ ", but the expression succeeded", s.sl))
+      | exception (Failed (t', _) as e) when is_abort t' -> raise e
       | exception Failed (t', _) when ty_equal (tsub env t) t' -> ()
       | exception Failed (t', v) ->
           raise (Assert_failed (Printf.sprintf "expected a failure with %s, got %s: %s" (show_ty t) (show_ty t') (show_value env t' v), s.sl)))
@@ -1053,9 +1063,172 @@ and set_add env k ks key = match set_find env k ks key with Some _ -> ks | None 
 
 (* ---------- built-in functions ---------- *)
 
+(* The C functions the interpreter stands in for (section 18.1). It cannot call C, so a foreign
+   declaration runs here only when it names one of these functions of the C library, which act
+   on values of the interpreter and on a memory of its own: an address is a number that malloc
+   gave, and what is written at an address is read back from that address. A program that calls
+   any other C function runs as a C build. *)
+and c_text = function
+  | VStruct [| VStr s |] -> (match String.index_opt s '\000' with Some i -> String.sub s 0 i | None -> s)
+  | _ -> failwith "interp: a C string"
+
+and c_ptr (a : int64) = VStruct [| VInt a |]
+
+and c_put_text (s : string) : int64 =
+  let a = !c_next in
+  c_next := Int64.add a (Int64.of_int ((String.length s + 16) land lnot 15));
+  Hashtbl.replace c_blocks a (String.length s + 1);
+  String.iteri (fun i ch -> Hashtbl.replace c_mem (Int64.add a (Int64.of_int i)) (VInt (Int64.of_int (Char.code ch)))) s;
+  Hashtbl.replace c_mem (Int64.add a (Int64.of_int (String.length s))) (VInt 0L);
+  a
+
+and extern_emul _env (sym : string) (vals : value list) loc : value * value list =
+  let pure v = (v, vals) in
+  let i32 x = VInt (Int64.of_int32 (Int64.to_int32 x)) in
+  let ch f = function VInt c -> i32 (if c >= 0L && c < 256L then Int64.of_int (f (Char.chr (Int64.to_int c))) else c) | _ -> failwith "interp: a character" in
+  let flag f = ch (fun c -> if f c then 1 else 0) in
+  match sym, vals with
+  | ("abs" | "labs" | "llabs"), [ VInt x ] -> pure (VInt (Int64.abs x))
+  | "strlen", [ s ] -> pure (VInt (Int64.of_int (String.length (c_text s))))
+  | "strcmp", [ a; b ] -> pure (i32 (Int64.of_int (compare (c_text a) (c_text b))))
+  | ("atoi" | "atol" | "atoll"), [ s ] ->
+      let t = String.trim (c_text s) in
+      let n = String.length t in
+      let neg = n > 0 && t.[0] = '-' in
+      let i = ref (if n > 0 && (t.[0] = '-' || t.[0] = '+') then 1 else 0) in
+      let v = ref 0L in
+      while !i < n && t.[!i] >= '0' && t.[!i] <= '9' do v := Int64.add (Int64.mul !v 10L) (Int64.of_int (Char.code t.[!i] - 48)); incr i done;
+      let v = if neg then Int64.neg !v else !v in
+      pure (if sym = "atoi" then i32 v else VInt v)
+  | "toupper", [ c ] -> pure (ch (fun c -> Char.code (Char.uppercase_ascii c)) c)
+  | "tolower", [ c ] -> pure (ch (fun c -> Char.code (Char.lowercase_ascii c)) c)
+  | "isdigit", [ c ] -> pure (flag (fun c -> c >= '0' && c <= '9') c)
+  | "isalpha", [ c ] -> pure (flag (fun c -> (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) c)
+  | "isupper", [ c ] -> pure (flag (fun c -> c >= 'A' && c <= 'Z') c)
+  | "islower", [ c ] -> pure (flag (fun c -> c >= 'a' && c <= 'z') c)
+  | "isspace", [ c ] -> pure (flag (fun c -> c = ' ' || (c >= '\t' && c <= '\r')) c)
+  | "sqrt", [ VFloat x ] -> pure (VFloat (sqrt x))
+  | "fabs", [ VFloat x ] -> pure (VFloat (Float.abs x))
+  | "floor", [ VFloat x ] -> pure (VFloat (floor x))
+  | "ceil", [ VFloat x ] -> pure (VFloat (ceil x))
+  | "pow", [ VFloat x; VFloat y ] -> pure (VFloat (x ** y))
+  | "fmod", [ VFloat x; VFloat y ] -> pure (VFloat (Float.rem x y))
+  | "putchar", [ VInt c ] -> Buffer.add_char out (Char.chr (Int64.to_int c land 255)); pure (i32 c)
+  | "puts", [ s ] -> Buffer.add_string out (c_text s); Buffer.add_char out '\n'; pure (VInt 0L)
+  | "write", [ VInt fd; VArr bytes; VInt n ] ->
+      let n = min (Int64.to_int n) (Array.length bytes) in
+      let b = Buffer.create n in
+      for i = 0 to n - 1 do (match bytes.(i) with VInt c -> Buffer.add_char b (Char.chr (Int64.to_int c land 255)) | _ -> ()) done;
+      if fd = 2L then begin flush_out (); prerr_string (Buffer.contents b); flush stderr end
+      else if fd = 1L then Buffer.add_buffer out b
+      else trap "foreign call" loc "the interpreter's write reaches only standard output and standard error";
+      pure (VInt (Int64.of_int n))
+  | ("malloc" | "calloc"), _ ->
+      let n = match vals with [ VInt n ] -> n | [ VInt a; VInt b ] -> Int64.mul a b | _ -> failwith "interp: malloc" in
+      if n < 0L || n > 0x40000000L then pure (c_ptr 0L)
+      else begin
+        let a = !c_next in
+        c_next := Int64.add a (Int64.logand (Int64.add (max n 1L) 15L) (Int64.lognot 15L));
+        Hashtbl.replace c_blocks a (Int64.to_int n);
+        pure (c_ptr a)
+      end
+  | "free", [ VStruct [| VInt a |] ] ->
+      if a <> 0L then begin
+        match Hashtbl.find_opt c_blocks a with
+        | Some n ->
+            Hashtbl.remove c_blocks a;
+            (* small blocks forget what was written in them; a large one is left, which no test reads *)
+            if n <= 65536 then for i = 0 to n - 1 do Hashtbl.remove c_mem (Int64.add a (Int64.of_int i)) done
+        | None -> trap "foreign call" loc "free of an address that malloc did not give, or that was freed already"
+      end;
+      pure VUnit
+  (* files, as stdio has them: a FILE* is an address that stands for a channel *)
+  | "fopen", [ path; mode ] ->
+      let path = c_text path and mode = c_text mode in
+      let opened =
+        try
+          if mode <> "" && mode.[0] = 'r' then Some (`In (open_in_bin path))
+          else if mode <> "" && mode.[0] = 'w' then Some (`Out (open_out_bin path))
+          else if mode <> "" && mode.[0] = 'a' then Some (`Out (open_out_gen [ Open_append; Open_creat; Open_binary ] 0o644 path))
+          else None
+        with Sys_error _ -> None in
+      (match opened with
+       | Some ch ->
+           let a = !c_next in
+           c_next := Int64.add a 16L;
+           Hashtbl.replace c_files a ch;
+           pure (c_ptr a)
+       | None -> pure (c_ptr 0L))
+  | "fclose", [ VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`In ch) -> close_in ch; Hashtbl.remove c_files a; pure (VInt 0L)
+       | Some (`Out ch) -> close_out ch; Hashtbl.remove c_files a; pure (VInt 0L)
+       | None -> trap "foreign call" loc "fclose of an address that fopen did not give, or that was closed already")
+  | "fwrite", [ VStr text; VInt count; VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`Out ch) -> for _ = 1 to Int64.to_int count do output_string ch text done; pure (VInt count)
+       | _ -> trap "foreign call" loc "fwrite to an address that is not a file open for writing")
+  | "fputs", [ text; VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`Out ch) -> output_string ch (c_text text); pure (VInt 0L)
+       | _ -> trap "foreign call" loc "fputs to an address that is not a file open for writing")
+  | "getline", [ VStruct [| VInt line |]; VInt _; VStruct [| VInt a |] ] ->
+      (match Hashtbl.find_opt c_files a with
+       | Some (`In ch) ->
+           (match (try Some (input_line ch) with End_of_file -> None) with
+            | Some text ->
+                (* input_line took the newline off: it is there unless the file ended first *)
+                let text = if pos_in ch > 0 && (seek_in ch (pos_in ch - 1); input_char ch = '\n') then text ^ "\n" else text in
+                if line <> 0L then Hashtbl.remove c_blocks line;
+                let at = c_put_text text in
+                (VInt (Int64.of_int (String.length text)), [ c_ptr at; VInt (Int64.of_int (String.length text + 1)); VStruct [| VInt a |] ])
+            | None -> pure (VInt (-1L)))
+       | _ -> trap "foreign call" loc "getline from an address that is not a file open for reading")
+  | "getenv", [ name ] ->
+      pure (c_ptr (match Sys.getenv_opt (c_text name) with Some v -> c_put_text v | None -> 0L))
+  | _ ->
+      raise (Syntax.Unsupported (Printf.sprintf "the interpreter cannot call the C function '%s': it stands in for a few functions of the C library only. Build the program, with 'starnite build' or 'starnite run', to call it" sym, loc))
+
 and builtin env name (tys : ty list) (vals : value list) loc : value * value list =
   let pure v = (v, vals) in
+  let c_size t = match repr (tsub env t) with
+    | TInt k -> Int64.of_int (ikind_bits k / 8)
+    | TFloat -> 8L | TF32 -> 4L | TBool -> 1L
+    | TNamed ("Ptr", _) -> 8L
+    | t -> raise (Syntax.Unsupported (Printf.sprintf "a Ptr is read, written and moved by a number or a Ptr at a time, and this one points at %s" (show_ty t), loc)) in
   match (name, vals) with
+  | _ when String.length name > 7 && String.sub name 0 7 = "extern@" ->
+      let rest = String.sub name 7 (String.length name - 7) in
+      let i = String.index rest '@' in
+      let v, vals' = extern_emul env (String.sub rest (i + 1) (String.length rest - i - 1)) vals loc in
+      (* as the declaration has what C returned *)
+      ((match tys, v with
+        | [ t ], VInt n when repr (tsub env t) = TBool -> VBool (n <> 0L)
+        | _ -> v), vals')
+  | "to_cstr@Str", [ VStr s ] ->
+      if String.contains s '\000' then trap "C string" loc "text with a NUL character in it cannot be passed to C as a string";
+      pure (VStruct [| VStr (s ^ "\000") |])
+  | "to_str@Ptr", [ VStruct [| VInt a |] ] ->
+      if a = 0L then trap "null pointer" loc "to_str of a null pointer";
+      let b = Buffer.create 16 in
+      let rec go a = match Hashtbl.find_opt c_mem a with
+        | Some (VInt 0L) | None -> ()
+        | Some (VInt c) -> Buffer.add_char b (Char.chr (Int64.to_int c land 255)); go (Int64.add a 1L)
+        | Some _ -> () in
+      go a;
+      pure (VStr (Buffer.contents b))
+  | "read@Ptr", [ VStruct [| VInt a |] ] ->
+      if a = 0L then trap "null pointer" loc "read of a null pointer";
+      ignore (c_size (List.hd tys));
+      pure (match Hashtbl.find_opt c_mem a with
+          | Some v -> v
+          | None -> (match repr (tsub env (List.hd tys)) with TFloat | TF32 -> VFloat 0.0 | TBool -> VBool false | TNamed ("Ptr", _) -> c_ptr 0L | _ -> VInt 0L))
+  | "write@Ptr", [ VStruct [| VInt a |]; v ] ->
+      if a = 0L then trap "null pointer" loc "write to a null pointer";
+      ignore (c_size (List.hd tys));
+      Hashtbl.replace c_mem a v;
+      pure VUnit
+  | "offset@Ptr", [ VStruct [| VInt a |]; VInt n ] -> pure (c_ptr (Int64.add a (Int64.mul n (c_size (List.hd tys)))))
   | "assert_snapshot_text@Str", [ VStr s ] -> !snapshot s loc; pure VUnit
   | "print@Str", [ VStr s ] -> Buffer.add_string out s; Buffer.add_char out '\n';
       if Buffer.length out > 60000 then flush_out ();

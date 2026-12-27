@@ -1,0 +1,18 @@
+# expect: E0506 17:5
+effect Ask:
+    fn ask(what: Str) -> Int
+
+effect Log:
+    fn log(msg: Str)
+    fn flush()
+
+fn work() -> Int ! Ask:
+    ask("x") + 1
+
+fn noisy() ! Log:
+    log("a")
+    flush()
+
+fn main():
+    handle noisy():
+        log(msg) -> resume

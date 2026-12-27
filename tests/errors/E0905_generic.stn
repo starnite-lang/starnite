@@ -1,0 +1,6 @@
+# expect: E0905 3:5
+extern "C" from "c":
+    fn id[T](x: T) -> T
+
+fn main():
+    return

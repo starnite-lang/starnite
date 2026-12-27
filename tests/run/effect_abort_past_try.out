@@ -1,0 +1,11 @@
+closed door 1
+across = -5
+inside 2: 11
+abandoned door 2
+a = 11
+inside 3: -1
+abandoned door 3
+b = -1
+abandoned door 4
+c = 77
+exit 0

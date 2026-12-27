@@ -129,6 +129,39 @@ the compiler's own check (`STN_CHECK_UNIQUE`) stopped the build. The read-ahead 
 variables the body names (`each_caught`) while it runs. No benchmark's C changed.
 `tests/run/each_loop_unique.stn`.
 
+## Milestone 4: resources, effects, foreign functions
+
+Branch `claude/project-thread-ux1vfs`. The README says what a program can write; this is how it is built.
+
+- **Resources, typestate and `with`** are a pass over the typed tree, `compiler/resource.ml`, which
+  `main.ml` hooks in as `Typecheck.after_check`. A state is a type named `'X`, a change of state
+  `'->[A, B]`; `unify` takes two states as equal, and the pass follows each resource in evaluation
+  order (`Live`, `Moved`, `Maybe`), joins at branches and loops, and checks the points where a
+  function can be left. It rewrites `with` into nodes the backends already have (cleanup before each
+  way out, a `match try` for the failure path, a flag where the resource is consumed on some paths,
+  a state variable where the cleanup differs by state), then erases every state to `Unit`. A program
+  that declares no resource and no effect is not touched.
+- **Effects** are evidence passing. An effect in an effect list is a marker type `!Name` among the
+  errors; each operation is a function whose body calls a hidden parameter `__h$Effect$op`, which
+  `call_sig` passes at every call of a function with the marker; a `handle` binds its arms as local
+  functions under those names. An arm's `resume e` is its value; any other end is `fail` of a type
+  made for that handle (`0Abort_...`), which the handle catches with a `match try`. A written `try`
+  lets such a failure by: `cgen.ml` gives those error ids a bit (`abort_bit`) and tests it after the
+  fail label (`pass_aborts`), and the interpreter re-raises. `resource.ml` counts a call that is
+  handed a handler as a point of failure that a written `try` does not capture. `calls_param` in
+  `cgen.ml` gives a function an instance for the handler it hands on.
+- **Foreign functions**: `expand_externs` turns each declaration into a function whose body is
+  `$extern(lib, symbol, parameters)`, a built-in call `extern@lib@symbol`. `extern_call` in `cgen.ml`
+  declares the C function under an alias with the symbol's name as its assembler label, so that the
+  declaration cannot disagree with a header, and `backend.ml` links `Types.extern_libs`. `Ptr[T]` and
+  `CStr` are structs of the prelude (an address; a text ending in NUL); a call whose signature
+  mentions `Ptr` is refused outside a `trusted fn`. The interpreter's stand-ins are `extern_emul`.
+- New error codes: E0410 to E0415 and E0420 (resources), E0503, E0505 to E0507 (effects), E0901 to
+  E0905 (foreign functions).
+- Tests: ten programs in `tests/run` (`resource_*`, `effect_*`, `foreign_c_library`,
+  `file_copy_with`), the rejection programs of those codes in `tests/errors`, and the fuzzer writes
+  `with`, handles and seven new violations. `bench/m4/run.sh` has the costs.
+
 ## Next work
 
 1. A region for a whole call (section 10.3), which the value stack's marks stand in for now; with

@@ -1,0 +1,13 @@
+# expect: E0506 13:30
+effect Ask:
+    fn ask(what: Str) -> Int
+
+effect Log:
+    fn log(msg: Str)
+    fn flush()
+
+fn work() -> Int ! Ask:
+    ask("x") + 1
+
+fn main():
+    let x = handle work() by 5

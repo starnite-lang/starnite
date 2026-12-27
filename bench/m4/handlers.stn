@@ -1,0 +1,159 @@
+# What the constructs of milestone 4 cost at run time, a case at a time (run.sh): an operation
+# performed and resumed, an arm that gives its handle a value, a `with`, and a call of a C function.
+# Each case has its counterpart in handlers.c.
+
+effect Tick:
+    fn tick(x: Int)
+
+effect Counter:
+    fn get() -> Int
+    fn put(v: Int)
+
+effect Stop:
+    fn stop(x: Int) -> Int
+
+type Halt = struct(x: Int)
+
+fn drive(n: Int) ! Tick:
+    for i in 0..n:
+        tick(i)
+
+fn count_up(n: Int) ! Counter:
+    for i in 0..n:
+        put(get() + i)
+
+# the same loop over a closure it is handed: what an operation is made of
+fn call_each(n: Int, f: fn(Int)):
+    for i in 0..n:
+        f(i)
+
+fn deep3(x: Int) -> Int ! Stop:
+    stop(x) + 1
+
+fn deep2(x: Int) -> Int ! Stop:
+    deep3(x) + 1
+
+fn deep1(x: Int) -> Int ! Stop:
+    deep2(x) + 1
+
+fn failing3(x: Int) -> Int ! Halt:
+    if x >= 0:
+        fail(Halt(x))
+    x
+
+fn failing2(x: Int) -> Int ! Halt:
+    failing3(x) + 1
+
+fn failing1(x: Int) -> Int ! Halt:
+    failing2(x) + 1
+
+resource type Token = struct(id: Int)
+
+fn make(id: Int) -> Token:
+    Token(id)
+
+fn peek(t: Token) -> Int:
+    t.id
+
+fn done(take t: Token):
+    let Token(id) = t
+
+impl Abandon for Token:
+    fn abandon(take self: Token):
+        done(self)
+
+extern "C" from "c":
+    fn lrand48() -> I64
+
+# each case in a function of its own, with a total of its own
+fn op_case(n: Int) -> Int:
+    var total = 0
+    handle drive(n):
+        tick(x) ->
+            total += x
+            resume
+    total
+
+fn state_case(n: Int) -> Int:
+    var total = 0
+    handle count_up(n):
+        get() -> resume total
+        put(v) ->
+            total = v
+            resume
+    total
+
+fn closure_case(n: Int) -> Int:
+    var total = 0
+    call_each(n, fn(x: Int): total += x)
+    total
+
+fn resume_case(n: Int) -> Int:
+    var total = 0
+    for i in 0..n:
+        total += handle deep1(i):
+            stop(x) -> resume x
+    total
+
+fn abort_case(n: Int) -> Int:
+    var total = 0
+    for i in 0..n:
+        total += handle deep1(i):
+            stop(x) -> x
+    total
+
+fn fail_case(n: Int) -> Int:
+    var total = 0
+    for i in 0..n:
+        match try failing1(i):
+            Ok(v) -> total += v
+            Err(e) -> total += e.x
+    total
+
+fn with_case(n: Int) -> Int:
+    var total = 0
+    for i in 0..n:
+        with t = make(i):
+            total += peek(t)
+    total
+
+fn manual_case(n: Int) -> Int:
+    var total = 0
+    for i in 0..n:
+        let t = make(i)
+        total += peek(t)
+        done(t)
+    total
+
+fn ffi_case(n: Int) -> Int ! io:
+    var total = 0
+    for i in 0..n:
+        total += Int(lrand48()) % 128
+    total
+
+fn main() ! io:
+    let which = args()[0]
+    var n = 0
+    match try parse_int(args()[1]):
+        Ok(v) -> n = v
+        Err(e) -> n = 0
+    var total = 0
+    if which == "op":
+        total = op_case(n)
+    elif which == "state":
+        total = state_case(n)
+    elif which == "closure":
+        total = closure_case(n)
+    elif which == "resume":
+        total = resume_case(n)
+    elif which == "abort":
+        total = abort_case(n)
+    elif which == "fail":
+        total = fail_case(n)
+    elif which == "with":
+        total = with_case(n)
+    elif which == "manual":
+        total = manual_case(n)
+    elif which == "ffi":
+        total = ffi_case(n)
+    print(f"{total}")

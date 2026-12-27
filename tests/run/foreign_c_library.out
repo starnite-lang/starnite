@@ -1,0 +1,10 @@
+hi
+wrote 3
+abs = 42
+strlen = 5
+atoi = 123
+toupper = 65
+pow = 1024.0, root = 9.0
+sum = 42
+unset
+exit 0

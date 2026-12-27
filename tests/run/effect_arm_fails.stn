@@ -1,0 +1,23 @@
+# An arm that fails: the failure is the function's that the handle is written in, and goes by a
+# try written where the operation was performed, as the value of an arm does.
+effect Ask:
+    fn ask(what: Str) -> Int
+type Bad = struct(n: Int, m: Int)
+type Txt = struct(s: Str, xs: Array[Int])
+fn boom() -> Int ! Txt:
+    fail(Txt("some text here", [1, 2, 3]))
+fn work(n: Int) -> Int ! Ask, Bad:
+    if n > 5:
+        fail(Bad(1, 2))
+    ask("x") + n
+fn g(n: Int) -> Str ! Ask:
+    match try work(n):
+        Ok(v) -> f"ok {v}"
+        Err(e) -> f"caught Bad({e.n + 1}, {e.m})"
+fn mid(n: Int) -> Str ! Txt:
+    handle g(n):
+        ask(what) -> resume boom()
+fn main() ! io:
+    match try mid(1):
+        Ok(v) -> print(v)
+        Err(e) -> print(f"txt {e.s}")

@@ -1,0 +1,47 @@
+# An operation is a point where a function can be left: a `with` around one abandons its
+# resource when the arm does not resume (sections 6.5, 7.3).
+effect Ask:
+    fn ask(what: Str) -> Int
+
+resource type Door[S] = struct(id: Int)
+
+impl[S] Abandon for Door[S]:
+    fn abandon(take self: Door[S]) ! io:
+        let Door(id) = self
+        print(f"abandoned door {id}")
+
+fn open_door(id: Int) -> Door[Open]:
+    Door(id)
+
+fn close(take d: Door[Open]) ! io:
+    let Door(id) = d
+    print(f"closed door {id}")
+
+fn peek(d: Door[Open]) -> Int:
+    d.id
+
+fn visit(id: Int) -> Int ! io, Ask:
+    with d = open_door(id):
+        let n = ask("how many") + peek(d)
+        print(f"visited {id}: {n}")
+        n
+
+fn visit_close(id: Int) -> Int ! io, Ask:
+    with d = open_door(id):
+        let n = ask("how many") + peek(d)
+        close(d)
+        n
+
+fn main() ! io:
+    let a = handle visit(1):
+        ask(what) -> resume 10
+    print(f"a = {a}")
+    let b = handle visit(2):
+        ask(what) -> 0 - 1
+    print(f"b = {b}")
+    let c = handle visit_close(3):
+        ask(what) -> resume 5
+    print(f"c = {c}")
+    let d = handle visit_close(4):
+        ask(what) -> 0 - 2
+    print(f"d = {d}")

@@ -1,0 +1,22 @@
+# expect: E0501 18:5
+effect Ask:
+    fn ask(what: Str) -> Int
+
+effect Log:
+    fn log(msg: Str)
+    fn flush()
+
+fn work() -> Int ! Ask:
+    ask("x") + 1
+
+trait Num:
+    fn num(self: Self) -> Int
+
+type A = struct(x: Int)
+
+impl Num for A:
+    fn num(self: A) -> Int ! Ask:
+        ask("a")
+
+fn main():
+    return

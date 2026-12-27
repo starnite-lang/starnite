@@ -857,12 +857,22 @@ let release_fn name before drops =
     Printf.sprintf "static void %s(void* p) { if (--stn_release_left < 0) { stn_release_defer(p, %s); return; } %s stn_free(p); }\n" name name before
   else Printf.sprintf "static void %s(void* p) { if (stn_release_enter(p, %s)) return; %s %s stn_free(p); stn_release_leave(); }\n" name name before drops
 
+let abort_bit = 0x40000000
+
+(* the C functions declared so far, by what they are declared as, and the name each is called by *)
+let extern_protos : (string, string) Hashtbl.t = Hashtbl.create 8
+
+(* a try that was written catches the failures of what it tries, and not what an arm of a handle
+   around it hands that handle (section 7.4): only the try a handle or a with is made of takes those *)
+let takes_aborts (err_t : ty) = match repr err_t with TErr es -> List.exists is_abort es | t -> is_abort t
+
 let err_id st t =
   let key = mangle t in
   match Hashtbl.find_opt st.errtypes key with
   | Some (id, _) -> id
   | None ->
-      let id = Hashtbl.length st.errtypes + 1 in
+      (* what an arm of a handle hands its handle has a bit of its own: a try between the two lets it by *)
+      let id = (Hashtbl.length st.errtypes + 1) lor (if is_abort t then abort_bit else 0) in
       Hashtbl.replace st.errtypes key (id, t);
       let c = cty st t in
       pr st.protos "typedef struct { StnErrBox base; %s value; } errbox_%s;\nstatic StnError errmake_%s(%s v);\n" c key key c;
@@ -2646,10 +2656,19 @@ and spec_instance ?(bounds = []) st uname tys (targs : targ list) (codes : (int 
 (* whether the body of [tf] calls its parameter [pv] *)
 and calls_param (tf : tfn) (pv : var) : bool =
   let found = ref false in
-  walk_texpr (fun (x : texpr) -> match x.e with
+  (* The handler of an effect (section 7.4) is handed from function to function until the
+     operation calls it: a function that hands it on has an instance for it too, so that the
+     operation is a call by name at the end, which the C compiler writes in place. A large
+     function is left to call through the value: each handle would have a copy of it. *)
+  let handler = String.length pv.vname > 4 && String.sub pv.vname 0 4 = "__h$" in
+  let nodes = ref 0 in
+  walk_texpr (fun (x : texpr) ->
+      incr nodes;
+      match x.e with
       | XCall (CClosure { e = XVar v; _ }, _, _) when v.vid = pv.vid -> found := true
-      | _ -> ()) (fun _ -> ()) tf.fbody;
-  !found
+      | XCall (CFn _, args, _) when handler && List.exists (fun (a : targ) -> match a.a.e with XVar v -> v.vid = pv.vid | _ -> false) args -> found := true
+      | _ -> ()) (fun _ -> incr nodes) tf.fbody;
+  !found && (not handler || !nodes <= 400)
 
 (* a named function used as a value: a constant closure block (section 13.1) *)
 and fn_closure fc uname tys : string =
@@ -3206,6 +3225,15 @@ and conv fc (e : texpr) (a : texpr) target : r =
       { c = Printf.sprintf "((uint32_t)%s)" av; owned = false }
   | _ -> { c = Printf.sprintf "((%s)%s)" (ct fc target) av; owned = false }
 
+and pass_aborts fc err_t ev =
+  if !effects_declared && not (takes_aborts err_t) then begin
+    line fc "if (__builtin_expect((%s.type_id & %du) != 0, 0)) {" ev abort_bit;
+    fc.ind <- fc.ind + 1;
+    propagate fc ev;
+    fc.ind <- fc.ind - 1;
+    line fc "}"
+  end
+
 and try_ fc t (a : texpr) : r =
   let st = fc.st in
   let res = fresh st "_r" and ev = fresh st "_te" and lbl = fresh st "try_fail" and done_ = fresh st "try_done" in
@@ -3225,6 +3253,7 @@ and try_ fc t (a : texpr) : r =
   fc.ind <- fc.ind - 1;
   line fc "}";
   line fc "%s:;" lbl;
+  pass_aborts fc err_t ev;
   line fc "{";
   fc.ind <- fc.ind + 1;
   let payload =
@@ -3492,6 +3521,7 @@ and match_try ?tail fc t rty (a : texpr) (ok_arm : tarm) (err_arm : tarm) : r =
   fc.ind <- fc.ind - 1;
   line fc "}";
   line fc "%s:;" lbl;
+  pass_aborts fc err_t ev;
   line fc "{";
   fc.ind <- fc.ind + 1;
   let payload =
@@ -6241,6 +6271,98 @@ and named_closure fc (v : var) (lam : lambda) =
 
 (* ---------- built-in functions ---------- *)
 
+(* The call of a C function (section 18.1). Numbers are passed as they are, a Bool as bool, text
+   made by to_cstr as a pointer to its bytes, an array lent as a Slice as a pointer to its elements
+   and their number, a Ptr as void*, and a mut number or Ptr as a pointer to the caller's variable.
+   The function is declared under a name of the compiler's own that stands for the C symbol, so
+   that the declaration cannot disagree with one in a header the runtime includes. *)
+and extern_call fc (e : texpr) lib sym (targs : targ list) : r =
+  let st = fc.st in
+  let t = ts fc e.ty in
+  let is_ptr t = match repr t with TNamed ("Ptr", _) -> true | _ -> false in
+  let scalar_c t = match repr t with
+    | TBool -> "bool"
+    | TInt _ | TFloat | TF32 -> cty st t
+    | TUnit | TNever -> "void"
+    | t when is_ptr t -> "void*"
+    | t -> unsupported e.l "a value of type %s cannot cross to C" (show_ty t) in
+  let after = ref [] in
+  let parts =
+    List.map (fun (a : targ) ->
+        let at = ts fc a.a.ty in
+        match a.amode, repr at with
+        | MMut, TArray el ->
+            let lv = place_lvalue_of_expr fc a.a in
+            line fc "stn_array_make_unique(&%s);" lv;
+            ([ scalar_c el ^ "*"; "size_t" ], [ Printf.sprintf "(%s*)(%s)->data" (scalar_c el) lv; Printf.sprintf "(size_t)stn_len(%s)" lv ])
+        | _, TArray el ->
+            let x = borrow fc (expr fc a.a) a.a.ty in
+            ([ "const " ^ scalar_c el ^ "*"; "size_t" ], [ Printf.sprintf "(const %s*)(%s)->data" (scalar_c el) x; Printf.sprintf "(size_t)stn_len(%s)" x ])
+        | MMut, _ when is_ptr at ->
+            let lv = place_lvalue_of_expr fc a.a in
+            let p = fresh st "_p" in
+            line fc "void* %s = (void*)(intptr_t)(%s).f_addr;" p lv;
+            after := Printf.sprintf "(%s).f_addr = (int64_t)(intptr_t)%s;" lv p :: !after;
+            ([ "void**" ], [ "&" ^ p ])
+        | MMut, TBool ->
+            let lv = place_lvalue_of_expr fc a.a in
+            let p = fresh st "_p" in
+            line fc "bool %s = (%s) != 0;" p lv;
+            after := Printf.sprintf "%s = (uint8_t)%s;" lv p :: !after;
+            ([ "bool*" ], [ "&" ^ p ])
+        | MMut, _ ->
+            let lv = place_lvalue_of_expr fc a.a in
+            ([ scalar_c at ^ "*" ], [ Printf.sprintf "&(%s)" lv ])
+        | _, TNamed ("CStr", _) ->
+            let x = borrow fc (expr fc a.a) a.a.ty in
+            let sv = fresh st "_cs" in
+            line fc "StnStr %s = (%s).f_bytes;" sv x;
+            ([ "const char*" ], [ Printf.sprintf "stn_str_ptr(&%s)" sv ])
+        | _, TStr ->
+            let x = borrow fc (expr fc a.a) a.a.ty in
+            let sv = fresh st "_cs" in
+            line fc "StnStr %s = %s;" sv x;
+            ([ "const char*"; "size_t" ], [ Printf.sprintf "stn_str_ptr(&%s)" sv; Printf.sprintf "(size_t)stn_str_len(%s)" sv ])
+        | _, _ when is_ptr at ->
+            let x = borrow fc (expr fc a.a) a.a.ty in
+            ([ "void*" ], [ Printf.sprintf "(void*)(intptr_t)(%s).f_addr" x ])
+        | _, _ ->
+            let x = borrow fc (expr fc a.a) a.a.ty in
+            ([ scalar_c at ], [ Printf.sprintf "(%s)(%s)" (scalar_c at) x ])) targs in
+  let ptys = List.concat_map fst parts and pargs = List.concat_map snd parts in
+  let rc_ = scalar_c t in
+  let key = Printf.sprintf "%s %s(%s)" rc_ sym (String.concat ", " ptys) in
+  let alias =
+    match Hashtbl.find_opt extern_protos key with
+    | Some a -> a
+    | None ->
+        if not (Hashtbl.mem extern_protos "#sym") then begin
+          Hashtbl.replace extern_protos "#sym" "";
+          pr st.protos "#define STN_XSTR2(x) #x\n#define STN_XSTR(x) STN_XSTR2(x)\n#define STN_SYM(s) __asm__(STN_XSTR(__USER_LABEL_PREFIX__) s)\n#include <stdbool.h>\n"
+        end;
+        let a = Printf.sprintf "stn_x%d_%s" (Hashtbl.length extern_protos) sym in
+        Hashtbl.replace extern_protos key a;
+        pr st.protos "extern %s %s(%s) STN_SYM(\"%s\");\n" rc_ a (if ptys = [] then "void" else String.concat ", " ptys) sym;
+        a in
+  if not (List.mem lib !extern_libs) then extern_libs := !extern_libs @ [ lib ];
+  let call = Printf.sprintf "%s(%s)" alias (String.concat ", " pargs) in
+  let res =
+    match repr t with
+    | TUnit | TNever -> line fc "%s;" call; "0"
+    | TBool -> tmp fc t (Printf.sprintf "(uint8_t)%s" call)
+    | _ when is_ptr t -> tmp fc t (Printf.sprintf "(%s){ .f_addr = (int64_t)(intptr_t)%s }" (cty st t) call)
+    | _ -> tmp fc t call in
+  List.iter (fun s -> line fc "%s" s) (List.rev !after);
+  { c = res; owned = false }
+
+(* what a Ptr[T] points at, as C has it *)
+and pointee fc (e : texpr) (t : ty) : string =
+  match repr t with
+  | TBool -> "bool"
+  | TInt _ | TFloat | TF32 -> cty fc.st t
+  | TNamed ("Ptr", _) -> "void*"
+  | t -> unsupported e.l "a Ptr is read, written and moved by a number or a Ptr at a time, and this one points at %s" (show_ty t)
+
 and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   let st = fc.st in
   let t = ts fc e.ty in
@@ -6260,6 +6382,42 @@ and builtin fc (e : texpr) name tys (targs : targ list) convs : r =
   let owned c = { c = tmp fc t c; owned = true } in
   let elt () = match tys with [ x ] -> x | _ -> TUnit in
   match name with
+  | _ when String.length name > 7 && String.sub name 0 7 = "extern@" ->
+      let rest = String.sub name 7 (String.length name - 7) in
+      let i = String.index rest '@' in
+      extern_call fc e (String.sub rest 0 i) (String.sub rest (i + 1) (String.length rest - i - 1)) targs
+  | "to_cstr@Str" ->
+      if not (Hashtbl.mem extern_protos "#cstr") then begin
+        Hashtbl.replace extern_protos "#cstr" "";
+        pr st.helpers "%s" "static StnStr stn_x_cstr(const StnStr* s, const char* file, int line, int col) {\n  int64_t n = stn_str_len(*s); const char* p = stn_str_ptr(s);\n  if (memchr(p, 0, (size_t)n)) stn_trap(\"C string\", file, line, col, \"text with a NUL character in it cannot be passed to C as a string\");\n  char small[64]; char* buf = n < 63 ? small : (char*)malloc((size_t)n + 1);\n  if (!buf) stn_trap(\"out of memory\", file, line, col, \"no memory for a C string\");\n  memcpy(buf, p, (size_t)n); buf[n] = 0;\n  StnStr r = stn_str_new(buf, n + 1);\n  if (buf != small) free(buf);\n  return r;\n}\n"
+      end;
+      owned (Printf.sprintf "(%s){ .f_bytes = stn_x_cstr(%s, %s) }" (cty st t) (sref fc (b 0)) la)
+  | "to_str@Ptr" ->
+      let p = tmp fc (TInt IInt) (Printf.sprintf "(%s).f_addr" (b 0)) in
+      line fc "if (%s == 0) stn_trap(\"null pointer\", %s, \"to_str of a null pointer\");" p la;
+      owned (Printf.sprintf "stn_str_from_bytes((const char*)(intptr_t)%s, (int64_t)strlen((const char*)(intptr_t)%s))" p p)
+  | "read@Ptr" ->
+      let ct_ = pointee fc e (elt ()) in
+      let p = tmp fc (TInt IInt) (Printf.sprintf "(%s).f_addr" (b 0)) in
+      line fc "if (%s == 0) stn_trap(\"null pointer\", %s, \"read of a null pointer\");" p la;
+      (match repr (elt ()) with
+       | TNamed ("Ptr", _) -> value (Printf.sprintf "((%s){ .f_addr = (int64_t)(intptr_t)*(void**)(intptr_t)%s })" (cty st t) p)
+       | TBool -> value (Printf.sprintf "((uint8_t)*(bool*)(intptr_t)%s)" p)
+       | _ -> value (Printf.sprintf "(*(%s*)(intptr_t)%s)" ct_ p))
+  | "write@Ptr" ->
+      let ct_ = pointee fc e (elt ()) in
+      let p = tmp fc (TInt IInt) (Printf.sprintf "(%s).f_addr" (b 0)) in
+      let v = b 1 in
+      line fc "if (%s == 0) stn_trap(\"null pointer\", %s, \"write to a null pointer\");" p la;
+      (match repr (elt ()) with
+       | TNamed ("Ptr", _) -> line fc "*(void**)(intptr_t)%s = (void*)(intptr_t)(%s).f_addr;" p v
+       | _ -> line fc "*(%s*)(intptr_t)%s = (%s)(%s);" ct_ p ct_ v);
+      unit_ ()
+  | "offset@Ptr" ->
+      let ct_ = pointee fc e (elt ()) in
+      let p = b 0 in
+      let n = b 1 in
+      value (Printf.sprintf "((%s){ .f_addr = (int64_t)((uint64_t)(%s).f_addr + (uint64_t)(%s) * (uint64_t)sizeof(%s)) })" (cty st t) p n ct_)
   | "print@Str" -> line fc "stn_print(%s);" (sref fc (b 0)); unit_ ()
   | "write@Str" -> line fc "stn_write(%s);" (sref fc (b 0)); unit_ ()
   | "read_line@" ->
@@ -7438,6 +7596,7 @@ let rec emit ?(check_only = false) ?explain ?(profile = false) (prog : tprog) ~d
     Fun.protect ~finally:(fun () -> u_inferring := false) (fun () -> pass 12)
   end;
   unroll_fns := prog.fns;
+  Hashtbl.reset extern_protos; extern_libs := [];
   let st = {
     prog; fwd = Buffer.create 1024; typedefs = Buffer.create 4096; boxed_bodies = Buffer.create 1024;
     protos = Buffer.create 4096; helpers = Buffer.create 4096; funcs = Buffer.create 16384;

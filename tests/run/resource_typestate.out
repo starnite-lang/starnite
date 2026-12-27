@@ -1,0 +1,23 @@
+make 0
+open 0
+shut 0
+scrap 0
+make 1
+open 1
+shut 1
+scrap 1
+ok 2
+make 2
+open 2
+shut 2
+abandon 2
+ok 4
+make 3
+open 3
+abandon 3
+err too big
+make 4
+open 4
+abandon 4
+err too big
+exit 0

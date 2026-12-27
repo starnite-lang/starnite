@@ -1,0 +1,16 @@
+# expect: E0903 13:9
+extern "C" from "c":
+    fn malloc(n: U64) -> Ptr[U8]
+type Cell = struct(p: Ptr[I64])
+trusted fn cell() -> Cell ! io:
+    let p: Ptr[I64] = cast(malloc(U64(8)))
+    write(p, I64(41))
+    Cell(p)
+trusted fn val(c: Cell) -> Int:
+    Int(read(c.p))
+fn main() ! io:
+    var c = cell()
+    let Ptr(addr) = c.p
+    print(f"{addr > 0}")
+    c.p.addr = 4096
+    print(f"{val(c)}")

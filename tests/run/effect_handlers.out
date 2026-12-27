@@ -1,0 +1,8 @@
+[log] working on 5
+asked factor
+[log] factor 3
+asked extra
+r = 25, 2 lines logged
+t = 203
+a = -1
+exit 0

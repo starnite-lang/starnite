@@ -1,0 +1,85 @@
+# A handler is handed down a recursion, direct and through another function, and through a
+# function too large to be copied for each handle: the operation reaches the same arm.
+
+effect Emit:
+    fn emit(x: Int)
+
+effect Ask:
+    fn ask(depth: Int) -> Int
+
+type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
+
+fn insert(t: Tree, x: Int) -> Tree:
+    match t:
+        Leaf -> Node(Leaf, x, Leaf)
+        Node(l, v, r) ->
+            if x < v:
+                Node(insert(l, x), v, r)
+            else:
+                Node(l, v, insert(r, x))
+
+fn walk(t: Tree) ! Emit:
+    match t:
+        Leaf -> return
+        Node(l, v, r) ->
+            walk(l)
+            emit(v)
+            walk(r)
+
+fn even(n: Int) -> Int ! Ask:
+    if n == 0:
+        return 0
+    odd(n - 1) + ask(n)
+
+fn odd(n: Int) -> Int ! Ask:
+    if n == 0:
+        return 0
+    even(n - 1) - ask(n)
+
+fn countdown(n: Int) -> Int ! Ask:
+    if n == 0:
+        return ask(0)
+    countdown(n - 1) + 1
+
+fn sorted(xs: Array[Int]) -> Array[Int]:
+    var t: Tree = Leaf
+    for x in xs:
+        t = insert(t, x)
+    var out: Array[Int] = []
+    handle walk(t):
+        emit(x) ->
+            out.push(x)
+            resume
+    out
+
+fn sum_of(xs: Array[Int]) -> Int:
+    var t: Tree = Leaf
+    for x in xs:
+        t = insert(t, x)
+    var total = 0
+    handle walk(t):
+        emit(x) ->
+            total += x
+            resume
+    total
+
+fn main() ! io:
+    let xs = [5, 3, 8, 1, 4, 7, 9, 2, 6]
+    print(f"{sorted(xs)}")
+    print(f"{sum_of(xs)}")
+    let a = handle even(10):
+        ask(d) -> resume d
+    print(f"a = {a}")
+    let b = handle even(10):
+        ask(d) ->
+            if d < 4:
+                100
+            else:
+                resume 1
+    print(f"b = {b}")
+    let c = handle countdown(2000):
+        ask(d) -> resume 7
+    print(f"c = {c}")
+    let d = handle countdown(2000):
+        ask(d) -> 0 - 1
+    print(f"d = {d}")

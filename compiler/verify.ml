@@ -41,6 +41,7 @@ let c_names = [
   "INT64_C"; "UINT64_C"; "INT32_C"; "UINT32_C"; "memcpy"; "memcmp"; "memmove"; "memset"; "offsetof";
   "fmod"; "fmodf"; "sqrt"; "sqrtf"; "floor"; "floorf"; "ceil"; "ceilf"; "fabs"; "fabsf"; "trunc"; "truncf";
   "round"; "roundf"; "pow"; "powf"; "exp"; "log"; "sin"; "cos"; "tan"; "isnan"; "isinf"; "isfinite";
+  "memchr"; "strlen"; "free";
 ]
 
 (* names whose call is a count increment, which an inplace function must not make *)
@@ -75,6 +76,10 @@ let reason name =
   | "stn_args" | "stn_sys_list_dir" -> "it builds an array of strings"
   | "stn_sys_write_file" | "stn_sys_remove" | "stn_sys_make_dir" | "stn_sys_rename" | "stn_sys_kind_of" -> "it copies a path for the system"
   | "stn_parse_float" -> "it copies a long number before reading it"
+  | "malloc" | "stn_x_cstr" -> "it copies a text for C"
+  | "stn_str_from_bytes" -> "it reads into a new string"
+  (* a C function declared in an extern block (section 18.1), under the name the call is made by *)
+  | n when String.length n > 6 && String.sub n 0 5 = "stn_x" && n.[5] >= '0' && n.[5] <= '9' -> "it calls a C function, which is not known to be free of allocation"
   | "(pointer)" -> "it calls through a closure or an `any` value, which can reach any function"
   | "_body" -> "it calls the body of the loop that runs over this function, which can do anything"
   | n when String.length n > 9 && String.sub n 0 9 = "stn_show_" -> "it builds a string"

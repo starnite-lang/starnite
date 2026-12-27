@@ -33,6 +33,32 @@ and eff = { errs : ty list; io : bool; poly : bool }
 
 and tvar = Unbound of int | Link of ty
 
+(* ---------- names that are not written by programs ----------
+
+   A state of a resource (section 6.4) is a type named with a quote before it, 'Open, and the
+   change of one, `A -> B` in the type of a mut parameter, is '->[A, B]. They say nothing of how a
+   value is laid out: once the resources of a function have been followed through it
+   (resource.ml) every one of them is written Unit, so a resource has one type in the backends
+   whatever state it is in.
+
+   An effect that a program declares (section 7.3) stands in an effect list as a type named with
+   an exclamation mark, !Log, so that it is collected, passed on and checked with the errors;
+   it is taken out of every list when checking is done. An I/O sub-effect (section 7.5) is one
+   too, !io.fs.
+
+   The value an operation's arm gives its handle when it does not resume is carried as an error of
+   a type made for that handle. Its name starts with a digit, as no name of a program does. *)
+let is_state_name n = n <> "" && n.[0] = '\''
+let state_arrow = "'->"
+let is_marker_name n = n <> "" && n.[0] = '!'
+let abort_prefix = "0Abort_"
+let is_abort_name n = String.length n > String.length abort_prefix && String.sub n 0 (String.length abort_prefix) = abort_prefix
+
+let is_marker t = match t with TNamed (n, _) -> is_marker_name n | _ -> false
+let is_abort t = match t with TNamed (n, _) -> is_abort_name n | _ -> false
+(* whether a program declares an effect: its functions then have parameters for the handlers *)
+let effects_declared = ref false
+
 let no_eff = { errs = []; io = false; poly = false }
 let poly_eff = { errs = []; io = false; poly = true }
 
@@ -103,6 +129,10 @@ let rec show_ty t =
       | TErr (_ :: _ as es) ->
           "Iter[" ^ show_ty t ^ "] ! " ^ String.concat " | " (List.map (fun e -> match repr e with TNamed ("#io", []) -> "io" | _ -> show_ty e) es)
       | _ -> "Iter[" ^ show_ty t ^ "]")
+  | TNamed (n, [ a; b ]) when n = state_arrow -> show_ty a ^ " -> " ^ show_ty b
+  | TNamed (n, _) when is_abort_name n -> "the value an arm hands its handle"
+  | TNamed (n, []) when is_state_name n || is_marker_name n -> String.sub n 1 (String.length n - 1)
+  | TNamed (n, ts) when is_marker_name n -> String.sub n 1 (String.length n - 1) ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"
   | TNamed (n, []) -> n
   | TNamed (n, ts) -> n ^ "[" ^ String.concat ", " (List.map show_ty ts) ^ "]"
   | TFn f ->
@@ -204,6 +234,9 @@ let rec ty_equal_eff a b =
        | _ -> List.length xs = List.length ys && List.for_all2 ty_equal_eff xs ys)
   | x, y -> ty_equal x y
 
+(* how many function types the types being unified are inside *)
+let in_fn_type = ref 0
+
 let rec unify a b =
   let a = repr a and b = repr b in
   if a == b then ()
@@ -218,13 +251,25 @@ let rec unify a b =
     | TTuple xs, TTuple ys ->
         if List.length xs <> List.length ys then raise Mismatch;
         List.iter2 unify xs ys
+    (* the state of a resource changes as the function runs, which a variable's one type cannot
+       say: types that differ only in a state unify, and the states are checked where the
+       resources are followed (resource.ml) *)
+    | TNamed (n, xs), TNamed (m, ys) when is_state_name n && is_state_name m ->
+        (* inside the type of a function nothing runs: there the states say what the function
+           takes and gives, and they must be the same *)
+        if !in_fn_type > 0 then begin
+          if n <> m || List.length xs <> List.length ys then raise Mismatch;
+          List.iter2 unify xs ys
+        end
     | TNamed (n, xs), TNamed (m, ys) | TAny (n, xs), TAny (m, ys) ->
         if n <> m || List.length xs <> List.length ys then raise Mismatch;
         List.iter2 unify xs ys
     | TFn f, TFn g ->
         if List.length f.fps <> List.length g.fps then raise Mismatch;
-        List.iter2 (fun (m, x) (n, y) -> if m <> n then raise Mismatch; unify x y) f.fps g.fps;
-        unify f.fret g.fret
+        incr in_fn_type;
+        Fun.protect ~finally:(fun () -> decr in_fn_type) (fun () ->
+            List.iter2 (fun (m, x) (n, y) -> if m <> n then raise Mismatch; unify x y) f.fps g.fps;
+            unify f.fret g.fret)
     | TParam x, TParam y -> if x <> y then raise Mismatch
     | TErr xs, TErr ys ->
         if List.length xs <> List.length ys then raise Mismatch;
@@ -357,6 +402,17 @@ and ts =
 and place = { root : var; via : texpr option; path : proj list; pty : ty }
 
 and proj = PField of int * string | PTupleIx of int | PIndex of texpr
+
+(* ---------- resources (section 6.3) ---------- *)
+
+(* the types declared `resource type`, by the key of their declaration *)
+let resource_decls : (string, unit) Hashtbl.t = Hashtbl.create 8
+(* the variables that a `with` binds: each is abandoned on any way out of its block *)
+let with_vars : (int, unit) Hashtbl.t = Hashtbl.create 8
+
+(* the foreign libraries whose functions the program as generated calls (section 18.1, rule 4),
+   in the order met: what the C build links *)
+let extern_libs : string list ref = ref []
 
 (* ---------- declarations ---------- *)
 

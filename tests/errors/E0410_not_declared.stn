@@ -1,0 +1,21 @@
+# expect: E0410 18:1
+resource type Door[S] = struct(id: Int)
+type Oops = struct(why: Str)
+fn make(id: Int) -> Door[Shut]:
+    Door(id)
+fn open(mut d: Door[Shut -> Wide]):
+    ()
+fn shut(mut d: Door[Wide -> Shut]):
+    ()
+fn scrap(take d: Door[Shut]):
+    let Door(_) = d
+fn peek[S](d: Door[S]) -> Int:
+    d.id
+fn risky(n: Int) -> Int ! Oops:
+    if n > 2:
+        fail(Oops("too big"))
+    n * 2
+type Pair = struct(a: Door[Shut], n: Int)
+fn main():
+    let Pair(a, _) = Pair(make(1), 2)
+    scrap(a)

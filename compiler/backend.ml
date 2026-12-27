@@ -128,8 +128,11 @@ let build o (prog : Types.tprog) (exe : string) =
   let flags = if Sys.getenv_opt "STN_CHECK_UNIQUE" <> None then flags ^ " -DSTN_CHECK_UNIQUE" else flags in
   let runtime = runtime_object o flags dir in
   let cmd =
-    Printf.sprintf "%s -std=c11 %s -w -I%s -o %s %s %s -lm" (cc_cmd o) flags (Filename.quote dir) (Filename.quote exe)
-      (Filename.quote cfile) (Filename.quote runtime)
+    (* the libraries of the foreign functions the program calls (section 18.1): the C library and
+       the math library are always there *)
+    let libs = String.concat "" (List.map (fun l -> " -l" ^ Filename.quote l) (List.filter (fun l -> l <> "c" && l <> "m") !Types.extern_libs)) in
+    Printf.sprintf "%s -std=c11 %s -w -I%s -o %s %s %s -lm%s" (cc_cmd o) flags (Filename.quote dir) (Filename.quote exe)
+      (Filename.quote cfile) (Filename.quote runtime) libs
   in
   let status = Sys.command cmd in
   List.iter (fun f -> try Sys.remove (Filename.concat dir f) with _ -> ()) [ "stn_runtime.h"; "stn_runtime.c"; "main.c" ];

@@ -1,0 +1,6 @@
+# expect: E0902 3:13
+extern "C" from "c":
+    fn free(take p: Ptr[U8])
+
+fn main():
+    return

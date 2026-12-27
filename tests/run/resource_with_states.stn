@@ -1,0 +1,109 @@
+# A `with` whose block changes the state of its resource: a failure, a return, a break and the
+# end of the block each abandon it in the state it is in there (sections 6.4, 6.5).
+# typestate through try, with and loops
+resource type Sock[S] = struct(id: Int, log: Array[Str])
+
+type NetError = Refused(Int) | Dropped(Int)
+
+fn sock(id: Int) -> Sock[Closed] ! io:
+    print(f"socket {id}")
+    Sock(id, [])
+
+fn connect(mut s: Sock[Closed -> Connected], fail_it: Bool) ! io, NetError:
+    if fail_it:
+        fail(Refused(s.id))
+    s.log.push("connected")
+    print(f"connect {s.id}")
+
+fn send(mut s: Sock[Connected], data: Str, fail_it: Bool) ! io, NetError:
+    if fail_it:
+        fail(Dropped(s.id))
+    s.log.push(data)
+    print(f"send {s.id} {data}")
+
+fn close(take s: Sock[Connected]) ! io:
+    let Sock(id, log) = s
+    print(f"close {id} after {len(log)}")
+
+fn discard(take s: Sock[Closed]) ! io:
+    let Sock(id, _) = s
+    print(f"discard {id}")
+
+impl Abandon for Sock[Closed]:
+    fn abandon(take self: Sock[Closed]) ! io:
+        let Sock(id, _) = self
+        print(f"abandon closed {id}")
+
+impl Abandon for Sock[Connected]:
+    fn abandon(take self: Sock[Connected]) ! io:
+        let Sock(id, log) = self
+        print(f"abandon connected {id} after {len(log)}")
+
+fn show(e: NetError) -> Str:
+    match e:
+        Refused(i) -> f"refused {i}"
+        Dropped(i) -> f"dropped {i}"
+
+# outside with: the outcome of a call that changes the state is matched
+fn by_hand(id: Int, refuse: Bool) ! io:
+    var s = sock(id)
+    match try connect(mut s, refuse):
+        Ok(_) -> close(s)
+        Err(e) ->
+            print(show(e))
+            discard(s)
+
+# inside with nothing more is needed
+fn scoped(id: Int, refuse: Bool, drop_at: Int) -> Int ! io, NetError:
+    with s = sock(id):
+        connect(mut s, refuse)
+        for i in 0..3:
+            send(mut s, f"m{i}", i == drop_at)
+        len(s.log)
+
+fn early(id: Int, n: Int) -> Int ! io, NetError:
+    with s = sock(id):
+        connect(mut s, false)
+        var i = 0
+        while true:
+            if i == n:
+                break
+            if i == 5:
+                return 50
+            if i == 7:
+                close(s)
+                return 70
+            i += 1
+            send(mut s, "x", false)
+        i
+
+fn nested(a: Int, b: Int, refuse_b: Bool) ! io, NetError:
+    with x = sock(a):
+        connect(mut x, false)
+        with y = sock(b):
+            connect(mut y, refuse_b)
+            send(mut x, "to x", false)
+            send(mut y, "to y", false)
+            close(y)
+        send(mut x, "again", false)
+
+fn attempt(what: Str, r: Result[Int, NetError]) ! io:
+    match r:
+        Ok(v) -> print(f"{what}: {v}")
+        Err(e) -> print(f"{what}: {show(e)}")
+
+fn main() ! io:
+    by_hand(1, false)
+    by_hand(2, true)
+    attempt("scoped", try scoped(3, false, 9))
+    attempt("scoped", try scoped(4, true, 9))
+    attempt("scoped", try scoped(5, false, 1))
+    attempt("early", try early(6, 2))
+    attempt("early", try early(7, 9))
+    attempt("early", try early(8, 8))
+    match try nested(10, 11, false):
+        Ok(_) -> print("nested ok")
+        Err(e) -> print(show(e))
+    match try nested(12, 13, true):
+        Ok(_) -> print("nested ok")
+        Err(e) -> print(show(e))

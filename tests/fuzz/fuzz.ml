@@ -384,6 +384,71 @@ fn y_seen(n: Int, bad: Int) -> Int ! io, YBad:
         print(f"seen {x}")
         s = s +% x
     s
+
+# resources, typestate and with (sections 6.3 to 6.5), effects and handlers (7.3)
+type FzErr = struct(n: Int)
+resource type FzTok[S] = struct(id: Int, marks: Int)
+
+impl[S] Abandon for FzTok[S]:
+    fn abandon(take self: FzTok[S]) ! io:
+        let FzTok(id, marks) = self
+        print(f"abandon {id} {marks}")
+
+fn fz_token(id: Int) -> FzTok[Fresh]:
+    FzTok(id, 0)
+
+fn fz_peek[S](t: FzTok[S]) -> Int:
+    t.id +% t.marks
+
+fn fz_stamp(mut t: FzTok[Fresh -> Used]):
+    t.marks = t.marks +% 1
+
+fn fz_close(take t: FzTok[Used]) ! io:
+    let FzTok(id, marks) = t
+    print(f"close {id} {marks}")
+
+fn fz_shaky(n: Int) -> Int ! FzErr:
+    if n % 3 == 0:
+        fail(FzErr(n))
+    n
+
+fn fz_visit(id: Int, n: Int, close_it: Bool) -> Int ! io, FzErr:
+    with t = fz_token(id):
+        let before = fz_shaky(n +% 1)
+        fz_stamp(mut t)
+        let r = fz_shaky(n)
+        let seen = fz_peek(t)
+        if close_it:
+            fz_close(t)
+        seen +% r +% before
+
+fn fz_first(ids: Array[Int]) -> Int ! io:
+    for id in ids:
+        with t = fz_token(id):
+            if id % 2 == 0:
+                continue
+            fz_stamp(mut t)
+            if id % 5 == 0:
+                break
+            if id % 7 == 0:
+                return fz_peek(t)
+            fz_close(t)
+    0 -% 1
+
+effect FzAsk:
+    fn fz_ask(q: Int) -> Int
+
+fn fz_ask_sum(n: Int) -> Int ! FzAsk:
+    fz_ask(n) +% fz_ask(n +% 1)
+
+fn fz_guarded(id: Int) -> Int ! io, FzAsk:
+    with t = fz_token(id):
+        fz_ask(fz_peek(t)) +% 1
+
+fn fz_caught(n: Int) -> Int ! FzAsk:
+    match try fz_shaky(fz_ask(n)):
+        Ok(v) -> v
+        Err(e) -> 0 -% e.n
 |}
 
 (* The text of a program is one file, with a comment line between the prelude and what is generated.
@@ -725,6 +790,36 @@ let cstmt g ind : string list =
    leaves a cell behind on each turn, or a cell made after a nested block put a string or an array
    on the value stack, keeps the heap. Either way the program must do what the interpreter does,
    also when it leaves the loop early and when the value stack is written over after the scope. *)
+(* resources bound by `with` and effects with their handles (milestone 4): a with whose block
+   consumes its token on one path only, a failure inside a with that is caught outside it, a with
+   in a loop left by continue, break and return, and handles whose arms resume, do not, or choose,
+   around operations performed directly, under a with, through a closure and inside a try *)
+let rstmt g ind : string list =
+  let p = String.make (4 * ind) ' ' in
+  let ln fmt = Printf.ksprintf (fun x -> p ^ x) fmt in
+  let e () = expr g "Int" 1 in
+  let arm () =
+    match int g 4 with
+    | 0 -> [ ln "    fz_ask(q) -> resume q +%% %s" (small g) ]
+    | 1 -> [ ln "    fz_ask(q) -> %s" (small g) ]
+    | 2 -> [ ln "    fz_ask(q) ->"; ln "        if q %% 2 == 0:"; ln "            resume q"; ln "        else:"; ln "            (%s)" (small g) ]
+    | _ -> [ ln "    fz_ask(q) -> resume %s" (small g) ] in
+  match int g 8 with
+  | 0 ->
+      let t = fresh g "t" in
+      [ ln "with %s = fz_token(%s):" t (e ()); ln {|    print(f"{fz_peek(%s)}")|} t; ln "    match try fz_shaky(%s):" (e ());
+        ln {|        Ok(v) -> print(f"{v}")|}; ln {|        Err(e) -> print("shaky")|} ]
+  | 1 ->
+      let t = fresh g "t" in
+      [ ln "with %s = fz_token(%s):" t (e ()); ln "    fz_stamp(mut %s)" t; ln "    if %s:" (expr g "Bool" 1); ln "        fz_close(%s)" t ]
+  | 2 ->
+      [ ln "match try fz_visit(%s, %s, %s):" (e ()) (e ()) (expr g "Bool" 1); ln {|    Ok(v) -> print(f"{v}")|}; ln {|    Err(e) -> print(f"left {e.n}")|} ]
+  | 3 -> [ ln {|print(f"{fz_first(%s)}")|} (expr g "Array[Int]" 1) ]
+  | 4 -> let v = fresh g "h" in (ln "let %s = handle fz_ask_sum(%s):" v (e ()) :: arm ()) @ [ ln {|print(f"{%s}")|} v ]
+  | 5 -> let v = fresh g "h" in (ln "let %s = handle fz_guarded(%s):" v (e ()) :: arm ()) @ [ ln {|print(f"{%s}")|} v ]
+  | 6 -> let v = fresh g "h" in (ln "let %s = handle h_apply(fn(x): x +%% fz_ask(x), %s):" v (small g) :: arm ()) @ [ ln {|print(f"{%s}")|} v ]
+  | _ -> let v = fresh g "h" in (ln "let %s = handle fz_caught(%s):" v (e ()) :: arm ()) @ [ ln {|print(f"{%s}")|} v ]
+
 let dstmt g ind : string list =
   let p = String.make (4 * ind) ' ' in
   let ln fmt = Printf.ksprintf (fun x -> p ^ x) fmt in
@@ -818,6 +913,7 @@ and stmt g ind d =
   if d > 0 && chance g 0.12 then ystmt g ind d ~stmts
   else if chance g 0.08 then cstmt g ind
   else if chance g 0.05 then dstmt g ind
+  else if chance g 0.06 then rstmt g ind
   else if k <= 1 || d <= 0 then begin
     let t = choice g all_types in
     let n = fresh g "v" in
@@ -1178,7 +1274,7 @@ let is_split text =
 
 (* a top-level function, type or trait, with a star after its name: the module exports it *)
 let export_decl l =
-  match List.find_opt (fun k -> is_prefix k l) [ "fn "; "inplace fn "; "type "; "trait " ] with
+  match List.find_opt (fun k -> is_prefix k l) [ "fn "; "inplace fn "; "resource type "; "type "; "trait "; "effect " ] with
   | None -> l
   | Some k ->
       let j = ref (String.length k) in
@@ -1211,8 +1307,14 @@ let top_names lines =
                     (split_str " | " (String.sub l (p + 3) (String.length l - p - 3)))
               | None -> ()
           end)
-        [ "fn "; "inplace fn "; "type "; "trait " ])
+        [ "fn "; "inplace fn "; "resource type "; "type "; "trait "; "effect " ])
     lines;
+  (* the operations of an effect are functions of the module too *)
+  let in_effect = ref false in
+  Array.iter (fun l ->
+      if is_prefix "effect " l then in_effect := true
+      else if l <> "" && l.[0] <> ' ' then in_effect := false
+      else if !in_effect && is_prefix "    fn " l then add (ident_at l 7)) lines;
   !names
 
 (* [text] with each of [names] that is not a member (after a dot) written with [modname] and a dot before it.
@@ -1377,7 +1479,8 @@ let statement_lines lines =
   Array.iteri
     (fun i l ->
       let t = String.trim l in
-      if i >= first && i <= last && indent_of l >= 4 && t <> "" && t.[0] <> '(' && (not (ends_with ":" t)) && not (contains t "->") then
+      (* nor is the resume that ends a path of an arm: what came after it would end the arm in its place *)
+      if i >= first && i <= last && indent_of l >= 4 && t <> "" && t.[0] <> '(' && (not (ends_with ":" t)) && (not (contains t "->")) && not (is_prefix "resume" t) then
         r := (i, indent_of l) :: !r)
     lines;
   List.rev !r
@@ -1440,7 +1543,39 @@ let taker t = if t = "Str" then "eat" else "eat_ints"
 let one_of rng candidates = match pick rng candidates with Some f -> f () | None -> None
 
 let mutations : mutation list =
-  [ { kind = "use after take";
+  [ (* a resource is consumed exactly once, in the state a function asks for (sections 6.3, 6.4) *)
+    { kind = "resource consumed twice";
+      expect = Code "E0302";
+      in_context = (fun _ _ -> None);
+      own = [ Items [ "fn neg_twice():"; "    var neg_tok = fz_token(1)"; "    fz_stamp(mut neg_tok)"; "    fz_close(neg_tok)"; "    fz_close(neg_tok)"; "" ] ] };
+    { kind = "resource not consumed";
+      expect = Code "E0412";
+      in_context = (fun _ _ -> None);
+      own = [ Items [ "fn neg_kept() -> Int:"; "    let neg_tok = fz_token(1)"; "    fz_peek(neg_tok)"; "" ];
+              Items [ "fn neg_one_path(c: Bool):"; "    var neg_tok = fz_token(1)"; "    fz_stamp(mut neg_tok)"; "    if c:"; "        fz_close(neg_tok)"; "" ] ] };
+    { kind = "resource in the wrong state";
+      expect = Code "E0415";
+      in_context = (fun _ _ -> None);
+      own = [ Items [ "fn neg_unstamped():"; "    let neg_tok = fz_token(1)"; "    fz_close(neg_tok)"; "" ] ] };
+    { kind = "failing call while a resource is live";
+      expect = Code "E0414";
+      in_context = (fun _ _ -> None);
+      own = [ Items [ "fn neg_leak(n: Int) -> Int ! io, FzErr:"; "    var neg_tok = fz_token(1)"; "    let neg_r = fz_shaky(n)"; "    fz_stamp(mut neg_tok)"; "    fz_close(neg_tok)"; "    neg_r"; "" ] ] };
+    (* an effect is listed by an exported function that performs it, and resume belongs to an arm (section 7.3) *)
+    { kind = "effect not listed";
+      expect = Code "E0503";
+      in_context = (fun _ _ -> None);
+      own = [ Items [ "fn neg_asks*(n: Int) -> Int:"; "    fz_ask_sum(n)"; "" ] ] };
+    { kind = "resume outside an arm";
+      expect = Code "E0507";
+      in_context = (fun _ _ -> None);
+      own = [ Items [ "fn neg_resume() -> Int:"; "    resume 1"; "" ] ] };
+    { kind = "handle without an arm for an operation";
+      expect = Code "E0506";
+      in_context = (fun _ _ -> None);
+      own = [ Items [ "effect NegTwo:"; "    fn neg_a() -> Int"; "    fn neg_b() -> Int"; ""; "fn neg_both() -> Int ! NegTwo:"; "    neg_a() +% neg_b()"; "";
+                      "fn neg_half() -> Int:"; "    handle neg_both():"; "        neg_a() -> resume 1"; "" ] ] };
+    { kind = "use after take";
       expect = Code "E0302";
       in_context =
         (fun rng lines ->

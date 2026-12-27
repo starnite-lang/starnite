@@ -1,0 +1,108 @@
+# Resources inside other values: a struct, a data type, an Option, a tuple and an array of them
+# are resources too, each consumed exactly once (section 6.3).
+# resources inside other values: derived abandon, options, arrays, data types
+resource type Pipe[S] = struct(name: Str)
+
+impl[S] Abandon for Pipe[S]:
+    fn abandon(take self: Pipe[S]) ! io:
+        let Pipe(name) = self
+        print(f"abandon {name}")
+
+fn pipe(name: Str) -> Pipe[Dry] ! io:
+    print(f"pipe {name}")
+    Pipe(name)
+
+fn fill(mut p: Pipe[Dry -> Wet]) ! io:
+    print(f"fill {p.name}")
+
+fn drain(take p: Pipe[Wet]) ! io:
+    let Pipe(name) = p
+    print(f"drain {name}")
+
+fn scrap(take p: Pipe[Dry]) ! io:
+    let Pipe(name) = p
+    print(f"scrap {name}")
+
+# a resource that holds two: its abandon is derived, the last field first
+resource type Loop = struct(feed: Pipe[Wet], back: Pipe[Dry], turns: Int)
+
+# pipes in either state share a collection through a data type
+resource type AnyPipe = IsDry(Pipe[Dry]) | IsWet(Pipe[Wet])
+
+fn end_it(take p: AnyPipe) ! io:
+    match p:
+        IsDry(d) -> scrap(d)
+        IsWet(w) -> drain(w)
+
+type Burst = struct(at: Int)
+
+fn stress(n: Int) -> Int ! Burst:
+    if n >= 3:
+        fail(Burst(n))
+    n
+
+fn build(turns: Int) -> Loop ! io, Burst:
+    with feed = pipe("feed"):
+        fill(mut feed)
+        with back = pipe("back"):
+            let t = stress(turns)
+            Loop(feed, back, t)
+
+fn run(turns: Int) -> Int ! io, Burst:
+    with l = build(turns):
+        print(f"running {l.turns}")
+        stress(l.turns + 1)
+
+fn maybe(n: Int) -> Pipe[Dry]? ! io:
+    if n > 0: Some(pipe(f"maybe{n}")) else: None
+
+fn width[S](p: Pipe[S]) -> Int:
+    len(p.name)
+
+fn main() ! io:
+    match try run(1):
+        Ok(v) -> print(f"ran {v}")
+        Err(b) -> print(f"burst at {b.at}")
+    match try run(2):
+        Ok(v) -> print(f"ran {v}")
+        Err(b) -> print(f"burst at {b.at}")
+    match try run(5):
+        Ok(v) -> print(f"ran {v}")
+        Err(b) -> print(f"burst at {b.at}")
+    # an option that holds one is taken apart to consume it
+    match maybe(1):
+        Some(p) ->
+            print(f"width {width(p)}")
+            scrap(p)
+        None -> print("none")
+    match maybe(0):
+        Some(p) -> scrap(p)
+        None -> print("none")
+    # an array of resources: each is moved in, and moved out again
+    var pipes: Array[AnyPipe] = []
+    for i in 0..4:
+        var p = pipe(f"p{i}")
+        if i % 2 == 0:
+            pipes.push(IsDry(p))
+        else:
+            fill(mut p)
+            pipes.push(IsWet(p))
+    print(f"{len(pipes)} pipes")
+    match pipes.pop():
+        Some(p) -> end_it(p)
+        None -> print("empty")
+    # the rest, and the array with them
+    for p in take pipes:
+        end_it(p)
+    # a tuple of two is taken apart the same way
+    let (a, b) = (pipe("a"), pipe("b"))
+    scrap(b)
+    scrap(a)
+    # the whole of a struct with a with: the derived abandon runs for both fields
+    with l = Loop(wet("x"), pipe("y"), 0):
+        print("holding a loop")
+
+fn wet(name: Str) -> Pipe[Wet] ! io:
+    var p = pipe(name)
+    fill(mut p)
+    p
