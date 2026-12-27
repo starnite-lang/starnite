@@ -1412,7 +1412,9 @@ STN_DIV_U(uint8_t, u8)
    a ref is good, the generated code says so by calling the _sure form: plain C. A debug build, and
    any build with STN_CHECK_RANGES, makes the test all the same and stops if it fails: that is a
    fault of the compiler, not of the program, as for STN_ASSUME_UNIQUE. */
-_Noreturn void stn_range_fault(const char* file, int line, int col);
+_Noreturn static inline void stn_range_fault(const char* file, int line, int col) {
+    stn_trap("compiler fault", file, line, col, "a check the compiler removed would have failed");
+}
 #if defined(STN_DEBUG) || defined(STN_CHECK_RANGES)
 #define STN_SURE_NOT(cond, f, l, c) do { if (cond) stn_range_fault(f, l, c); } while (0)
 #define STN_ARITH_SURE(T, N)                                                                 \

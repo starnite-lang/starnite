@@ -85,17 +85,6 @@ void* stn_alloc(size_t size) {
     return h;
 }
 
-/* ---- the buffers of a pool (section 12) ---- */
-void* stn_raw_realloc(void* p, size_t bytes) {
-    void* q = realloc(p, bytes ? bytes : 1);
-    if (!q) { fputs("trap: out of memory\n", stderr); exit(2); }
-    return q;
-}
-void stn_raw_free(void* p) { free(p); }
-#ifdef STN_DEBUG
-uint64_t stn_pool_ids = 0;
-#endif
-
 /* ---- releasing large structures (section 9.7) ---- */
 int32_t stn_release_depth = 0;
 int64_t stn_release_left = INT64_MAX;
@@ -223,9 +212,6 @@ _Noreturn void stn_trap(const char* kind, const char* file, int line, int col, c
     stn_flush();
     fprintf(stderr, "trap: %s at %s:%d:%d\n%s\n", kind, file, line, col, msg);
     exit(2);
-}
-_Noreturn void stn_range_fault(const char* file, int line, int col) {
-    stn_trap("compiler fault", file, line, col, "a check the compiler removed would have failed");
 }
 _Noreturn void stn_overflow(const char* file, int line, int col) {
     stn_trap("integer overflow", file, line, col, "the result does not fit its type");
@@ -3059,3 +3045,14 @@ uint8_t stn_iter_next_slow(StnIter* root, StnIter* a, uint8_t r, void* out) {
         r = a->resume(a, out);
     }
 }
+
+/* ---- the buffers of a pool (section 12): at the end, so that nothing before them moves ---- */
+void* stn_raw_realloc(void* p, size_t bytes) {
+    void* q = realloc(p, bytes ? bytes : 1);
+    if (!q) { fputs("trap: out of memory\n", stderr); exit(2); }
+    return q;
+}
+void stn_raw_free(void* p) { free(p); }
+#ifdef STN_DEBUG
+uint64_t stn_pool_ids = 0;
+#endif
